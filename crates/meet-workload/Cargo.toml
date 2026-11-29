@@ -1,0 +1,24 @@
+[package]
+name = "meet-workload"
+description = "Synthetic Google Meet call: matching UDP traffic, measured per direction and per second"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.4", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = "0.3"
+
+[lib]
+name = "meet_workload"
+path = "src/lib.rs"
+
+[[bin]]
+name = "meet-workload"
+path = "src/main.rs"

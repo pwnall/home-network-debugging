@@ -2,6 +2,7 @@
 
 members = [
   "crates/dev-runner",
+  "crates/meet-workload",
   "crates/nest-wifi-pro-ethernet",
   "crates/netgear-cm3000-config",
   "crates/trendnet-teg3102ws-config",
