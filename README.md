@@ -17,8 +17,7 @@ For more details on the context and methodology, see:
 Depending on the testing phase, the network operates in one of the following configurations:
 
 * `prompt/live-setup.md` - The final home networking setup.
-* `prompt/lab-setup.md` - The lab network designed for isolating and analyzing the switch.
-* `prompt/direct-setup.md` - The lab network designed for directly analyzing the Nest WiFi Pro.
+* `prompt/direct-setup.md` - A temporary setup for directly analyzing a Nest WiFi Pro unit.
 
 ## Collected Information and Documentation
 
@@ -27,19 +26,22 @@ We have gathered extensive documentation and performed analyses on the network h
 ### Hardware Analyses
 * `docs/switch-basics.md` - Basic information about the managed switch.
 * `docs/switch-analysis.md` - In-depth analysis of the switch's admin interface and API.
-* `docs/modem-basics.md` - Basic information and architecture of the cable modem.
-* `docs/modem-analysis.md` - In-depth analysis of the modem's admin interface.
+* `docs/gateway-basics.md` - Basic information about the AT&T Fiber gateway.
+* `docs/gateway-analysis.md` - Analysis of the gateway's admin interface.
+* `docs/modem-basics.md`, `docs/modem-analysis.md` - The previous ISP's cable modem, no longer in use.
 * `docs/nest-wifi-analysis.md` - Analysis of Ethernet packet data emitted by the Nest WiFi Pro.
 
 ### Manuals
-The original PDF manuals were converted into clean Markdown using [marker](https://github.com/datalab-to/marker).
-* **Switch:** `docs/switch-manual/all.pdf` (Original) | `docs/switch-manual/all.md` (Markdown)
-* **Modem:** `docs/modem-manual/all.pdf` (Original) | `docs/modem-manual/all.md` (Markdown)
+Manuals are copyrighted, so they are not distributed. Download links are in the `-basics.md` files.
+* **Switch:** `docs/switch-manual/all.pdf` (original) | `docs/switch-manual/all.txt` (`pdftotext -layout` output)
+* **Gateway:** not collected yet.
 
 ## Utility Code (Rust Crates)
 
 The project directory is a Cargo workspace hosting custom tools to interact with and monitor the network hardware:
 
+* [`crates/dev-runner`](crates/dev-runner/README.md) - Runs the other tools with packet capture privileges, without sudo.
+* [`crates/meet-workload`](crates/meet-workload/README.md) - A synthetic Google Meet call, to measure the network without a real one.
 * [`crates/nest-wifi-pro-ethernet`](crates/nest-wifi-pro-ethernet/README.md) - A tool for detecting and analyzing packets from the Nest WiFi Pro.
-* [`crates/netgear-cm3000-config`](crates/netgear-cm3000-config/README.md) - A configuration utility for the Netgear cable modem.
+* [`crates/netgear-cm3000-config`](crates/netgear-cm3000-config/README.md) - A configuration utility for the previous ISP's Netgear cable modem.
 * [`crates/trendnet-teg3102ws-config`](crates/trendnet-teg3102ws-config/README.md) - A configuration utility and API client for the TRENDnet switch.

@@ -55,6 +55,28 @@ While analyzing traffic, two other broadcast types from Google MACs were frequen
 *   **TP-Link Smart Home Discovery:** UDP broadcasts to Port 9999 containing JSON (`{"system":{"get_sysinfo":{}}}`). This is Google Assistant proactively scanning for local smart plugs.
 *   **Google NPE Audio Sync:** UDP broadcasts to Ports 9478/9487 containing hex-encoded ASCII (`GoogleNPE_...`). This is used for multi-room Cast audio synchronization.
 
+### 9. Local Status API
+
+Each Nest WiFi Pro unit answers `GET http://<unit-ip>/api/v1/status` without authentication. The
+response is JSON. It worked on software version 3.78.518349. Fields that matter here:
+
+| Field | Meaning |
+| :--- | :--- |
+| `system.groupRole` | `root` for the router, `leaf` for the other units |
+| `system.uptime` | Seconds since boot |
+| `system.lan0Link` | Named like a LAN port link; unreliable, see below |
+| `wan.ethernetLink` | Named like a WAN port link; unreliable, see below |
+| `wan.localIpAddress` | The WAN address; on the root this shows whether double NAT exists |
+| `meshInfo.mesh-interface`, `meshInfo.mesh-channel` | Radio and channel used by the mesh |
+
+Do not use the two link fields to decide whether a leaf is wired. Observed in November 2026: the root
+had links on both ports, one leaf had `lan0Link` true, and two leaves reported no Ethernet link on
+either field. In the switch's MAC table, though, each of the four units was learned on its own port,
+every one of those ports had a 1G link, and each had received BPDUs. The table also listed WiFi clients
+behind the leaves' ports. So the leaves that reported no link are cabled. What the fields do measure is
+unknown. All units reported a `mesh-6000mhz` mesh interface, which also does not rule out wired
+backhaul. To check the wiring, use the `ports` and `mac-table` commands of `trendnet-teg3102ws-config`.
+
 ## Detection Guide for AI Agents
 
 To detect Nest WiFi Pro backhaul probing, the recommended method is to use the `nest-check` tool provided in this repository.
@@ -64,8 +86,8 @@ A Rust-based utility (`crates/nest-wifi-pro-ethernet`) is available to identify 
 
 **Execution:**
 ```bash
-# Recommended duration is at least 60 seconds to catch infrequent probes
-./target/debug/nest-check --interface [interface] --duration 60
+# Captures for 65 seconds, to catch infrequent probes
+just nest-check [interface]
 ```
 
 **Example Baseline Output:**
@@ -119,14 +141,14 @@ When the Nest WiFi Pro and the monitoring host are connected through an Ethernet
 *   **STP Priority (The Split-Brain Problem)**: A critical issue occurs if the switch priority is set too high (e.g., `61440`). The Nest Router dynamically changes its STP priority between `30976` and `31488`. Meanwhile, secondary points might maintain a priority of `31232`. If the switch has a priority of `61440`, it will elect the point with `31232` as the Root Bridge over Ethernet. However, over the Wi-Fi mesh, the Router might advertise itself as the Root. This creates a split-brain topology where the Ethernet Root is different from the Wi-Fi Root, causing points to block their Ethernet ports and fall back to "Wireless" backhaul.
     *   **Resolution**: To permanently fix this and force all Nest units to use wired backhaul, **the Ethernet Switch must be configured as the Global Root Bridge**. Set the switch's STP Priority to `4096`. This extremely low priority guarantees the switch wins the root election against all Nest units. As a result, all Nest units will see the switch as the Root Bridge and select their Ethernet ports as their Root Ports, guaranteeing wired backhaul.
 *   **Loop Prevention, Edge Ports, & Path Cost**: Because Nest units maintain a wireless mesh, managed switches will detect a loop between the wired and wireless paths. Secondary Nest units advertise a superior Root Path Cost via their wireless connection compared to the default wired path cost provided by a switch (e.g., 20000 for a 1G link). This causes the switch to yield and place ports connected to secondary units in an `Alternate/Discarding` state. 
-    *   **Resolution**: First, configure all ports intended for secondary Nest units as **Edge Ports** (Admin Edge). Second, and most critically, artificially lower the switch's perceived distance to the Root Bridge by setting the **Path Cost** of the switch's Root Port (the uplink to the primary Nest router) to `1`. This near-zero path cost forces the switch to become the Designated bridge for all secondary links, causing the secondary Nest units to prefer the wired connection and block their wireless backhaul.
+    *   **Resolution**: First, configure all ports intended for secondary Nest units as **Edge Ports** (Admin Edge). Second, and most critically, artificially lower the switch's perceived distance to the Root Bridge by setting the **Path Cost** of the ports connected to Nest units to `1`. (This matters when a Nest unit is the Root Bridge. A switch at priority `4096` is the Root Bridge itself.) This near-zero path cost forces the switch to become the Designated bridge for all secondary links, causing the secondary Nest units to prefer the wired connection and block their wireless backhaul.
 *   **Network Restart Requirement**: Nest WiFi units cache their topological state (like the known Root Path Cost and established wireless backhaul links). If the switch is reconfigured while the units are running, they will often fail to dynamically renegotiate their backhaul to the new, superior wired path and remain stuck in a "Wireless" state.
     *   **Resolution**: **Always restart the entire Nest WiFi network** (or reboot all units simultaneously) *after* the switch's STP Priority and Path Cost settings have been correctly applied and saved. This forces the mesh to build its topology from scratch and discover the superior wired switch paths during its initial boot sequence.
 *   **mDNS and SSDP (Multicast)**: With IGMP Snooping disabled, the switch successfully flooded multicast traffic (`_matter`, `_googlecast` on port 5353, and SSDP on port 1900) to all ports, including the monitoring host.
 *   **DHCP/RAs/ARP (Broadcast & IPv6 Multicast)**: These packets (including the `gwifi_rouge_dhcp_detection` probe and standard ARP requests) were observed passing through the switch as expected since they are flooded to the broadcast domain.
 
 ### 2. Detection Strategies for Switched Environments
-*   **RSTP Port Roles**: The `rstp-ports` command on the TRENDnet switch is a highly reliable indicator. If the port connected to the Nest unit is in the **Root** role, it confirms the switch has accepted the Nest unit as the Spanning Tree Root.
+*   **RSTP Port Roles**: The `rstp-ports` command on the TRENDnet switch is a highly reliable indicator. With the switch at priority `4096`, ports to Nest units should be **Designated**. A port in the **Root** role means the switch accepted that Nest unit as the Spanning Tree Root, so it lost the election.
 *   **Tooling**: The `nest-check` tool correctly identifies the relationship between the Switch (acting as a bridge) and the Nest Router (acting as the Root).
 
 ### 3. Switch-Induced Artifacts
@@ -141,7 +163,7 @@ When the Nest WiFi Pro and the monitoring host are connected through an Ethernet
 | `b8:7b:d4:00:00:02` | `192.168.86.47` | Bridge / Internal Interface |
 
 ## Analysis Methodology
-Findings were derived by monitoring the `eth-main` interface (`enx020000000004`) on the primary host while connected directly to the Nest WiFi Pro. Traffic was captured using `tcpdump` and analyzed for non-standard or Google-specific signatures.
+Findings were derived by monitoring the `eth-main` interface (`enx020000000004`) on the primary host while connected directly to the Nest WiFi Pro. The interface name is that of the adapter used then, and differs from today's. Traffic was captured using `tcpdump` and analyzed for non-standard or Google-specific signatures.
 
 *   **First Pass (Mesh Node):** Analyzed the Nest WiFi Pro acting as a secondary mesh node. Raw captures are available in `data/nest_backhaul.pcap` and `data/nest_backhaul_large.pcap`.
 *   **Second Pass (Router Mode):** Analyzed the Nest WiFi Pro acting as the primary router, directly connected to a cable modem. A new raw capture was collected, available in `data/router_mode.pcap`, and analyzed to identify additional packets like SSDP and ARP.

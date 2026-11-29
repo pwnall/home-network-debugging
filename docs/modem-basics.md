@@ -1,5 +1,8 @@
 # Modem Basics: Netgear CM3000
 
+**Retired.** This modem belonged to the previous ISP. The network now uses the AT&T gateway described
+in [`gateway-basics.md`](gateway-basics.md). This document is kept as reference.
+
 ## Product Information
 
 *   **Model:** Netgear Nighthawk CM3000

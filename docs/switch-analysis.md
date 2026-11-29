@@ -4,7 +4,7 @@
 - **Model**: TRENDnet TEG-3102WS (10-Port Multi-Gig Web Smart Switch)
 - **Web UI**: React-based frontend (Single Page Application).
 - **API**: REST-like API exposed at `/api/`.
-- **CLI**: Standard networking CLI accessible via SSH (port 22) or Console.
+- **CLI**: Standard networking CLI accessible via SSH (port 22).
 
 ## Interaction Methods
 
@@ -58,13 +58,13 @@ Authentication is session-based using a JSON Web Token (JWT).
 
 The following features were evaluated for their impact on Nest WiFi Pro wired backhaul:
 
-1. **Spanning Tree Protocol (STP)**: **High Relevance**. Essential for loop prevention and wired backhaul detection. Must be enabled with high priority (61440) to allow Nest units to be Root.
+1. **Spanning Tree Protocol (STP)**: **High Relevance**. Essential for loop prevention and wired backhaul detection. Must be enabled with a low priority value (`4096`), below every Nest unit's (about 30976-31488), so the switch is the Root Bridge. The lowest possible value is 0.
 2. **DHCP Snooping**: **High Relevance**. Could block critical Nest DHCP traffic if misconfigured. Currently disabled globally.
 3. **Storm Control**: **Medium Relevance**. Could throttle Nest's noisy discovery traffic. Currently disabled (0) on all ports.
 4. **DoS Protection**: **Medium Relevance**. Could misinterpret Nest heartbeats as attacks. Currently disabled.
 5. **IGMP Snooping / Multicast Filtering**: **Medium Relevance**. Nest uses multicast for discovery. Currently disabled, which is safe as it defaults to flooding behavior.
 6. **Jumbo Frames**: **Low Relevance**. Currently 1522 bytes, sufficient for standard backhaul.
-7. **EEE (802.3az)**: **Low Relevance**. Can cause link stability issues. Currently disabled on all ports.
+7. **EEE (802.3az)**: **High Relevance**. Caused packet loss on two of the four ports connected to Nest units. Must stay disabled. Disabled on all ports of both switches, and saved to flash. See [Energy Efficient Ethernet](#energy-efficient-ethernet-eee).
 8. **LLDP**: **Low Relevance**. Currently disabled.
 
 #### Data Pattern
@@ -75,6 +75,7 @@ The following features were evaluated for their impact on Nest WiFi Pro wired ba
     - **Avoid the `body` key**: Including a `{"body": ...}` wrapper often results in the switch returning success (errCode 0) but silently ignoring the update.
 - **Extended Endpoints**: The web UI often uses `_extended` versions of endpoints for updates (e.g., `/api/system/settings/jumboframe_extended`, `/api/ports/eee_extended`). These usually accept the simplified payload formats.
 - Always check the `errCode` in the response (0 is success).
+- **Configuration Backup**: `GET /api/system/config/backup` returns a `backupURL`. Download it with the same bearer token. It holds the configuration in flash, not the running one: an EEE change appeared in it only after `save`. The file is a 64-byte header and a tar archive that also contains password data, so keep it out of the repository. Compare a backup from before and after `save` to see what it wrote.
 
 ### Factory Reset and System Settings Anomalies
 
@@ -119,7 +120,7 @@ The Nest WiFi Pro relies on the **Spanning Tree Protocol (STP)** to detect wired
 - **BPDU Inspection**: Use `tcpdump -e -i <interface> stp` to see the source MAC addresses.
   - If the source MAC belongs to the switch (`78:2d:7e...`), the switch is participating in STP.
   - If the source MAC belongs to Google (`b8:7b:d4...`), the switch is transparently flooding BPDUs (or the Nest is the Root).
-- **Bridge Priority**: To force all Nest WiFi Pro units to use wired backhaul and avoid split-brain topologies, the switch priority must be set to the highest precedence (lowest value) of **4096**.
+- **Bridge Priority**: To force all Nest WiFi Pro units to use wired backhaul and avoid split-brain topologies, the switch priority must be set to the low value of **4096**.
 - **Recommendation**: To ensure Nest backhaul works seamlessly, **Enable STP** (preferably RSTP) on the switch, set the priority to `4096`, and configure all ports connected to Nest units as **Edge Ports** with Path Cost `1`.
 
 #### STP Port Blocking Issue
@@ -128,7 +129,7 @@ In a mesh environment, Nest WiFi Pro units maintain a wireless backhaul while si
 - **Solution**: 
   1. **Critical Step**: Artificially lower the wired Path Cost by setting the **Path Cost** to `1` on **ALL switch ports connected to any Nest WiFi unit** (both primary and secondary units). Because any Nest unit might win the STP Root Bridge election (e.g., due to lower priority or MAC address), setting all of them to `1` ensures that no matter which unit is Root, the switch always advertises a near-zero Root Path Cost to the other units. This guarantees the switch becomes the Designated or Root bridge for all links, forcing secondary Nest units to prefer the wired backhaul and block their wireless links.
   2. Configure all ports on the switch connected to Nest units as **RSTP Edge Ports** (`adminEdge=true`). This ensures the switch ports rapidly transition to `Forwarding` without waiting for standard STP timers.
-- **Verification**: Run `cargo run -p trendnet-teg3102ws-config -- rstp-ports`. Ensure none of the Nest unit ports are in an `Alternate/Discarding` state. Depending on which unit won the Root election, one port should be the `Root` port (Forwarding), and the others should be `Designated` (Forwarding).
+- **Verification**: Run `cargo run -p trendnet-teg3102ws-config -- rstp-ports`. Ensure none of the Nest unit ports are in an `Alternate/Discarding` state. With the priority at `4096` the switch should be the Root Bridge, which has no `Root` port, so all Nest ports should be `Designated` (Forwarding). A `Root` port facing a Nest unit means the switch lost the election to that unit.
 
 ## Automation Tool: `trendnet-teg3102ws-config`
 
@@ -145,38 +146,32 @@ A Rust-based utility is available in the `crates/` directory to automate switch 
 cargo run -p trendnet-teg3102ws-config -- status
 cargo run -p trendnet-teg3102ws-config -- mac-table
 
-# Enable STP with RSTP protocol and lowest priority (61440)
-cargo run -p trendnet-teg3102ws-config -- set-stp --enable true --protocol rstp --priority 61440
+# Enable STP with RSTP protocol and the winning priority (4096)
+cargo run -p trendnet-teg3102ws-config -- set-stp --enable true --protocol rstp --priority 4096
 
-# Check per-port roles (ensure port to Nest is 'Root')
+# Check per-port roles (with priority 4096, ports to Nest units should be 'Designated' and Forwarding)
 cargo run -p trendnet-teg3102ws-config -- rstp-ports
 
 # Save changes to persistent flash
 cargo run -p trendnet-teg3102ws-config -- save
 ```
 
-## Lab Verification (May 2026)
+## Observed Packet Propagation
 
-The configuration recommended above was applied to a new TRENDnet TEG-3102WS switch to verify reproducibility.
+The following was observed while developing the switch client, on a test network that no longer
+exists. Loopback Detection and IGMP Snooping were disabled.
 
-### Configuration Applied
-- **STP Protocol**: RSTP (Rapid Spanning Tree)
-- **Bridge Priority**: 61440
-- **LBD**: Disabled
-- **IGMP Snooping**: Disabled (default)
+- **STP BPDUs**: The switch originated its own BPDUs (from its `78:2d:7e` MAC) that named the
+  Nest router as the Root Bridge. The switch's priority was `61440`, so it lost the election. Do not
+  copy that value; see the priority guidance above.
+- **DHCP Rouge Probes**: `gwifi_rouge_dhcp_detection` packets were flooded to the admin host.
+- **mDNS/IPv6**: Multicast traffic from Nest units was delivered to the admin host without any IGMP
+  join. This depends on IGMP Snooping being disabled.
+- **SSDP and ARP**: Packets from a Nest unit acting as the router were delivered through the switch.
+- **`eapPassthrough`**: Changing it made no difference to the `nest-check` results.
 
-### Observed Results
-1. **Root Bridge Identification**: Upon enabling RSTP, the switch correctly identified the Nest WiFi Pro Router (`b8:7b:d4:00:00:03`) as the Root Bridge.
-2. **Packet Propagation**: 
-   - **STP BPDUs**: The switch originated its own BPDUs (from MAC `78:2d:7e:00:00:02`) identifying the Nest Router as the Root.
-   - **DHCP Rouge Probes**: Successfully observed `gwifi_rouge_dhcp_detection` packets being flooded to the admin host.
-   - **mDNS/IPv6**: Multicast traffic from Nest units was correctly delivered to the monitoring port without requiring explicit IGMP join.
-   - **SSDP and ARP**: When the Nest WiFi Pro was acting as a router connected to the cable modem, it was observed emitting SSDP (UDP port 1900) discovery packets and ARP requests to query connected devices. These were also successfully delivered through the switch.
-
-### Key Learning
-While `eapPassthrough` was investigated to see if it affected the detection of additional units, it did not change the results of the `nest-check` tool in this environment. The most critical setting for backhaul stability remains the **STP Priority** to ensure the switch does not contest the Root Bridge role.
-
-**Capture Duration**: When running diagnostic tools like `nest-check` or manual captures (e.g., `tcpdump`) to debug switch traffic, ensure the capture duration is at least 65 seconds. This guarantees capturing all periodic broadcast and multicast packets, particularly SSDP probes which are emitted exactly every 60 seconds.
+**Capture Duration**: When running diagnostic tools such as `nest-check` or manual captures, capture
+for at least 65 seconds. SSDP probes are emitted every 60 seconds.
 
 ## Reverse Engineering the Switch API
 
@@ -244,13 +239,32 @@ The UI uses a centralized helper function (often named `va`) to handle all API c
 
 ## Resource and Power Management
 
-To minimize the odds of overheating-induced failures and reduce CPU utilization, you can leverage the switch's built-in power-saving features and disable unnecessary per-packet processing.
+To minimize the odds of overheating-induced failures and reduce CPU utilization, disable unnecessary per-packet processing. Do not use the switch's Energy Efficient Ethernet feature, which caused packet loss.
 
 ### Energy Efficient Ethernet (EEE)
 The switch supports Energy Efficient Ethernet (IEEE 802.3az). When enabled on a per-port basis, the switch will dynamically scale down power consumption during periods of low network traffic.
+
+**Keep EEE disabled on every port. It caused packet loss between the switch and the Nest WiFi Pro units.** An earlier version of this document recommended enabling it. It was on for ports 1-8 of both switches until November 2026.
+
+The loss was measured with unicast ARP probes from a wired host, five per second to each Nest unit. The EEE-on column is a two-minute sample and the EEE-off column a ten-minute one:
+
+| Link | EEE on | EEE off |
+|---|---|---|
+| Router | 2.3% (14 of 600) | 0 of 3000 |
+| First leaf | 3.0% (18 of 600) | 0 of 3000 |
+| Second leaf | 0 of 600 | 0 of 3000 |
+| Third leaf | 0 of 600 | 0 of 3000 |
+
+- With EEE off on the router's port only, the router's loss stopped, and the first leaf kept losing 3.0% (18 of 600). Its loss stopped when EEE was turned off on its own port.
+- The loss at the router's port affected every device on the leaves, because their Internet traffic crosses it. It was found while investigating poor Google Meet calls.
+- The port counters showed no errors or discards on these ports. Do not use the counters to rule out EEE.
+- Two ports with EEE on lost nothing, so EEE does not always cause loss. The reason for the difference is not known. Changing EEE also resets the link, and a reset was not tested on its own.
+
+Changing EEE resets the port. Each change to a Nest unit's port caused up to 40 seconds of patchy loss between devices on the mesh. Change one port at a time, and check that the unit's address is on the same switch port again (`mac-table`).
+
 - **Support**: Available on all standard copper ports (1-8).
-- **Configuration Tool**: Use `cargo run -p trendnet-teg3102ws-config -- set-eee --port <ID> --enable true` to manage this setting programmatically.
-- **Recommendation**: Ensure EEE is enabled globally to maintain a cooler operating temperature for the networking equipment.
+- **Configuration Tool**: Use `cargo run -p trendnet-teg3102ws-config -- set-eee --port <ID> --enable false`, check it with `show-eee`, and then run `save`. Without `save`, a reboot restores the old value.
+- **Recommendation**: Leave EEE disabled on all ports of both switches. The power saved is not worth the loss. After a factory reset, or when adding a switch, disable it again.
 
 ### Per-Packet Processing Features
 The switch offers several features that require deep inspection or filtering of individual packets (snooping, QoS, Storm Control, DoS protection, etc.). If these features are not actively required for the network topology, they should be disabled to conserve CPU resources and lower the operating temperature.
@@ -267,7 +281,7 @@ The following features have been verified as **Disabled** in this environment to
 
 ### Physical Port Management
 While explicitly disabling disconnected ports (`cargo run -p trendnet-teg3102ws-config -- set-port --id <ID> --enable false`) completely eliminates idle PHY power draw, it breaks plug-and-play functionality because the port will not detect when a cable is inserted.
-- **Recommendation**: To maintain convenience without sacrificing too much efficiency, leave all unused physical ports **Enabled** and rely on the globally configured **Energy Efficient Ethernet (EEE)** feature to automatically place idle ports into a low-power standby state.
+- **Recommendation**: To maintain convenience without sacrificing too much efficiency, leave all unused physical ports **Enabled**. Their power draw with EEE disabled was not measured.
 - **Note**: Logical trunk/aggregation ports (t1-t8) cannot be disabled via the port API and will return API errors if attempted.
 
 ### Thermal Mitigation and PoE Scheduling

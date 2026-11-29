@@ -1,5 +1,8 @@
 # Modem Analysis: Netgear CM3000
 
+**Retired.** See the note in [`modem-basics.md`](modem-basics.md). The diagnostic findings below do not
+apply to the current network.
+
 ## HTML Pages Inventory
 
 ### Core Pages

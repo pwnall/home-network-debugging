@@ -1,5 +1,8 @@
 # Direct-to-Nest network topology
 
+This is a temporary setup. Create it by moving one Ethernet cable, when the live network cannot answer a
+question about a single Nest unit. The network normally runs as described in `live-setup.md`.
+
 ## High-level description
 
 You are running on an Ubuntu system called the primary host.

@@ -100,8 +100,8 @@ cargo run -p trendnet-teg3102ws-config -- set-rstp-port --id 1,2,3,5 --edge true
 # Show EEE configuration
 cargo run -p trendnet-teg3102ws-config -- show-eee
 
-# Set EEE configuration for a port
-cargo run -p trendnet-teg3102ws-config -- set-eee --port 1 --enable true
+# Disable EEE on a port. It caused packet loss; see docs/switch-analysis.md
+cargo run -p trendnet-teg3102ws-config -- set-eee --port 1 --enable false
 ```
 
 **Loopback Detection (LBD)**
