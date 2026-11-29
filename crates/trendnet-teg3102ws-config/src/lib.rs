@@ -339,7 +339,12 @@ impl SwitchClient {
     pub fn new(ip: &str) -> Result<Self> {
         let base_url = Url::parse(&format!("http://{}/api/", ip))?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            // The switch is on the LAN, so proxies don't apply. Its API has no redirects, and reqwest
+            // would repeat a redirected PATCH, including a login's password, at the new address.
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
             base_url,
             token: None,
         })
@@ -486,13 +491,14 @@ impl SwitchClient {
                         }
                     Ok(())
                 }
-                Err(e) => Err(anyhow::anyhow!("Request error: {}", e)),
+                Err(e) => Err(anyhow::Error::new(e).context("Request error")),
             }
         };
 
         let poll_task = async {
             let new_url = format!("http://{}/", new_ip);
             let client = reqwest::Client::builder()
+                .no_proxy()
                 .timeout(std::time::Duration::from_secs(1))
                 .build()
                 .unwrap();
@@ -526,7 +532,7 @@ impl SwitchClient {
                 Err(e)
             } else {
                 Err(anyhow::anyhow!(
-                    "Failed to verify IP change. Patch error: {}",
+                    "Failed to verify IP change. Patch error: {:#}",
                     e
                 ))
             }
@@ -1051,6 +1057,27 @@ mod tests {
         let error = client.login("admin", "wrong").await.unwrap_err();
         assert!(error.to_string().contains("2603"), "{error}");
         assert_eq!(client.token, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_redirects_do_not_repeat_the_password() -> Result<()> {
+        for status in [301, 302, 307, 308] {
+            let target = MockServer::start().await;
+            let mock_server = MockServer::start().await;
+            Mock::given(method("PATCH"))
+                .and(path("/api/system/login"))
+                .respond_with(
+                    ResponseTemplate::new(status).insert_header("location", target.uri().as_str()),
+                )
+                .mount(&mock_server)
+                .await;
+
+            let mut client = SwitchClient::new(&mock_server.address().to_string())?;
+            assert!(client.login("admin", "password123").await.is_err());
+            assert_eq!(client.token, None);
+            assert_eq!(target.received_requests().await.unwrap().len(), 0);
+        }
         Ok(())
     }
 

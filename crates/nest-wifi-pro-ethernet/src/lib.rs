@@ -1,4 +1,4 @@
-use etherparse::SlicedPacket;
+use etherparse::{LaxNetSlice, LaxSlicedPacket};
 use std::collections::{HashMap, HashSet};
 
 /// Represents the types of network packets monitored from Nest WiFi Pro devices.
@@ -135,7 +135,10 @@ impl NestScanner {
     /// Processes a raw Ethernet packet, extracting relevant information if it originates
     /// from or relates to a Nest WiFi Pro device.
     pub fn process_packet(&mut self, data: &[u8], log_details: bool) {
-        let Ok(value) = SlicedPacket::from_ethernet(data) else {
+        // The strict parser rejects a frame when any length in it is wrong, for example because the
+        // capture cut it short. This parser keeps what comes before the problem, so a frame whose
+        // headers are cut short still counts as a sighting of the device.
+        let Ok(value) = LaxSlicedPacket::from_ethernet(data) else {
             return;
         };
         let src_mac = match value.link {
@@ -245,12 +248,12 @@ impl NestScanner {
     }
 
     /// Checks if a packet is an SSDP discovery packet on port 1900 and extracts the server.
-    fn check_ssdp(value: &SlicedPacket) -> Option<SsdpInfo> {
+    fn check_ssdp(value: &LaxSlicedPacket) -> Option<SsdpInfo> {
         let Some(etherparse::TransportSlice::Udp(ref udp)) = value.transport else {
             return None;
         };
         if udp.destination_port() == 1900 {
-            let payload = value.payload;
+            let payload = udp.payload();
             if let Ok(text) = std::str::from_utf8(payload) {
                 let mut server = "Unknown".to_string();
                 for line in text.lines() {
@@ -337,13 +340,13 @@ impl NestScanner {
     }
 
     /// Checks if a UDP packet is a DHCP Discover containing the "gwifi_rouge_dhcp_detection" string.
-    fn check_dhcp_rouge(value: &SlicedPacket) -> Option<DhcpInfo> {
+    fn check_dhcp_rouge(value: &LaxSlicedPacket) -> Option<DhcpInfo> {
         if let Some(etherparse::TransportSlice::Udp(ref udp)) = value.transport {
             let sport = udp.source_port();
             let dport = udp.destination_port();
 
             if (sport == 67 || sport == 68) && (dport == 67 || dport == 68) {
-                let payload = value.payload;
+                let payload = udp.payload();
                 if payload.len() >= 44 + 26 {
                     let sname = &payload[44..44 + 26];
                     if sname.starts_with(b"gwifi_rouge_dhcp_detection") {
@@ -358,11 +361,11 @@ impl NestScanner {
     }
 
     /// Identifies specific mDNS services advertised by the device.
-    fn check_mdns(value: &SlicedPacket) -> HashSet<String> {
+    fn check_mdns(value: &LaxSlicedPacket) -> HashSet<String> {
         let mut services = HashSet::new();
         if let Some(etherparse::TransportSlice::Udp(ref udp)) = value.transport {
             if udp.destination_port() == 5353 {
-                let payload = value.payload;
+                let payload = udp.payload();
                 let known_services = [
                     ("_googlecast", "Google Cast"),
                     ("_matter", "Matter"),
@@ -388,11 +391,11 @@ impl NestScanner {
     }
 
     /// Checks if an ICMPv6 packet is a Router Advertisement and extracts the source address.
-    fn check_ipv6_ra(value: &SlicedPacket) -> Option<IPv6Info> {
+    fn check_ipv6_ra(value: &LaxSlicedPacket) -> Option<IPv6Info> {
         if let Some(etherparse::TransportSlice::Icmpv6(ref icmp)) = value.transport {
             if icmp.type_u8() == 134 {
-                if let Some(etherparse::InternetSlice::Ipv6(ref ip6, _)) = value.ip {
-                    let source = std::net::Ipv6Addr::from(ip6.source());
+                if let Some(LaxNetSlice::Ipv6(ref ip6)) = value.net {
+                    let source = std::net::Ipv6Addr::from(ip6.header().source());
                     return Some(IPv6Info {
                         source: source.to_string(),
                     });
@@ -454,7 +457,7 @@ mod tests {
     fn test_check_dhcp_rouge() {
         let hex_dhcp = "ffffffffffffb87bd4000003080045000110000000000211b7de00000000ffffffff0044004300fc5fb2010106006a1290560001800000000000000000000000000000000000b87bd40000030000000000000000000067776966695f726f7567655f646863705f646574656374696f6e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000063825363350101ff";
         let data = hex::decode(hex_dhcp).unwrap();
-        let value = SlicedPacket::from_ethernet(&data).unwrap();
+        let value = LaxSlicedPacket::from_ethernet(&data).unwrap();
         let info = NestScanner::check_dhcp_rouge(&value).unwrap();
         assert_eq!(info.xid, 0x6a129056);
     }
@@ -463,7 +466,7 @@ mod tests {
     fn test_check_mdns() {
         let hex_mdns = "01005e0000fbb87bd400000308004500008d14c84000ff116ef2c0a85601e00000fb14e914e90079a3af00008400000000020000000021303030303030303030303030303030312d30303030303030303030303030303032075f6d6174746572045f746370056c6f63616c00002180010000007800150000000015a40c303230303030303030303039c03bc05200018001000000780004c0a85601";
         let data = hex::decode(hex_mdns).unwrap();
-        let value = SlicedPacket::from_ethernet(&data).unwrap();
+        let value = LaxSlicedPacket::from_ethernet(&data).unwrap();
         let services = NestScanner::check_mdns(&value);
         assert!(!services.is_empty());
         assert!(services.contains("Matter"));
@@ -474,7 +477,7 @@ mod tests {
         // Truncated but valid headers for detection
         let hex_ipv6 = "333300000001b87bd400000386dd60079f1800203afffe80000000000000ba7bd4fffe000003ff0200000000000000000000000000018600f3a840420e1000000000000000011802401800000708fd00000000000001";
         let data = hex::decode(hex_ipv6).unwrap();
-        let value = SlicedPacket::from_ethernet(&data).unwrap();
+        let value = LaxSlicedPacket::from_ethernet(&data).unwrap();
         let info = NestScanner::check_ipv6_ra(&value).unwrap();
         assert!(info.source.contains("fe80:"));
     }
@@ -484,7 +487,7 @@ mod tests {
         // Hex dump of an SSDP packet containing SERVER: Debian/rodete...
         let hex_ssdp = "01005e7ffffab87bd40000030800450001981405400002115cacc0a85601effffffab691076c0184dcc14e4f54494659202a20485454502f312e310d0a484f53543a203233392e3235352e3235352e3235303a313930300d0a43414348452d434f4e54524f4c3a206d61782d6167653d3132300d0a4c4f434154494f4e3a20687474703a2f2f3139322e3136382e38362e313a353030302f726f6f74446573632e786d6c0d0a5345525645523a2044656269616e2f726f646574652055506e502f312e31204d696e6955506e50642f312e390d0a4e543a2075706e703a726f6f746465766963650d0a55534e3a20757569643a30303030303030302d303030302d343030302d383030302d3030303030303030303030313a3a75706e703a726f6f746465766963650d0a4e54533a20737364703a616c6976650d0a4f50543a2022687474703a2f2f736368656d61732e75706e702e6f72672f75706e702f312f302f223b206e733d30310d0a30312d4e4c533a20310d0a424f4f5449442e55504e502e4f52473a20310d0a434f4e46494749442e55504e502e4f52473a20313333370d0a0d0a";
         let data = hex::decode(hex_ssdp).unwrap();
-        let value = SlicedPacket::from_ethernet(&data).unwrap();
+        let value = LaxSlicedPacket::from_ethernet(&data).unwrap();
         let info = NestScanner::check_ssdp(&value).unwrap();
         assert_eq!(info.server, "Debian/rodete UPnP/1.1 MiniUPnPd/1.9");
     }
@@ -496,6 +499,23 @@ mod tests {
         let info = NestScanner::check_arp(&data).unwrap();
         assert_eq!(info.sender_ip, "192.168.86.1");
         assert_eq!(info.target_ip, "192.168.86.28");
+    }
+
+    #[test]
+    fn test_frames_cut_short() {
+        // An mDNS frame, cut off after the service name.
+        let hex_mdns = "01005e0000fbb87bd400000108004500008d14c84000ff110000c0a85601e00000fb14e914e900790000000084000000000200000000075f6d6174746572";
+        let data = hex::decode(hex_mdns).unwrap();
+        let mac = [0xb8, 0x7b, 0xd4, 0x00, 0x00, 0x01];
+
+        let mut scanner = NestScanner::new();
+        scanner.process_packet(&data, false);
+        assert!(scanner.devices[&mac].mdns_services.contains("Matter"));
+
+        // Cut inside the UDP header.
+        let mut scanner = NestScanner::new();
+        scanner.process_packet(&data[..40], false);
+        assert!(scanner.devices[&mac].seen_packets.is_empty());
     }
 
     #[test]

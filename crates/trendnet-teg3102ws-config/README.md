@@ -23,7 +23,7 @@ A Rust-based library and CLI tool for programmatically managing the TRENDnet TEG
 
 ## Building
 
-This crate uses `rustls-tls` to avoid dependencies on system OpenSSL libraries.
+This crate only uses plain HTTP, so it needs no TLS library.
 
 ```bash
 cargo build -p trendnet-teg3102ws-config
