@@ -3,6 +3,7 @@ name = "meet-workload"
 description = "Synthetic Google Meet call: matching UDP traffic, measured per direction and per second"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 
 [dependencies]

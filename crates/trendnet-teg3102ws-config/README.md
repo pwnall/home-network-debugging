@@ -18,7 +18,7 @@ A Rust-based library and CLI tool for programmatically managing the TRENDnet TEG
 
 ## Prerequisites
 
-- **Rust**: Ensure you have the Rust toolchain installed.
+- **Rust**: Ensure you have the Rust toolchain installed, version 1.100.1 or later.
 - **Connectivity**: The switch must be reachable over the network on port 80 (HTTP).
 
 ## Building

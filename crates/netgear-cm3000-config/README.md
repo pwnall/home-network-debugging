@@ -12,7 +12,7 @@ A Rust-based CLI tool and library for programmatically interacting with the Netg
 
 ## Prerequisites
 
-- **Rust**: Ensure you have the Rust toolchain installed.
+- **Rust**: Ensure you have the Rust toolchain installed, version 1.100.1 or later.
 - **Connectivity**: The modem must be reachable over the network (typically at `192.168.100.1` by default).
 
 ## Building
