@@ -35,9 +35,12 @@ struct RestfulRes<T> {
 
 #[derive(Deserialize)]
 struct LoginResponse {
-    token: String,
+    /// Absent when the login fails.
+    token: Option<String>,
     #[serde(rename = "errCode")]
     err_code: i32,
+    #[serde(default)]
+    message: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -357,12 +360,17 @@ impl SwitchClient {
 
         if resp.restful_res.err_code != 0 {
             return Err(anyhow!(
-                "Login failed with error code: {}",
-                resp.restful_res.err_code
+                "Login failed with error code: {} {}",
+                resp.restful_res.err_code,
+                resp.restful_res.message
             ));
         }
 
-        self.token = Some(resp.restful_res.token);
+        let token = resp
+            .restful_res
+            .token
+            .ok_or_else(|| anyhow!("Login succeeded but the response has no token"))?;
+        self.token = Some(token);
         Ok(())
     }
 
@@ -1020,6 +1028,29 @@ mod tests {
         let mut client = SwitchClient::new(&mock_server.address().to_string())?;
         client.login("admin", "password123").await?;
         assert_eq!(client.token, Some("test-token".to_string()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_login_failure_reports_the_error_code() -> Result<()> {
+        let mock_server = MockServer::start().await;
+
+        // Failed logins carry no token.
+        Mock::given(method("PATCH"))
+            .and(path("/api/system/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "restful_res": {
+                    "errCode": 2603,
+                    "message": "error password"
+                }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
+        let error = client.login("admin", "wrong").await.unwrap_err();
+        assert!(error.to_string().contains("2603"), "{error}");
+        assert_eq!(client.token, None);
         Ok(())
     }
 
