@@ -5,6 +5,9 @@
 # Rust build.
 /target/
 
+# Capability-bearing runner; installed by `just bless-dev-runner`.
+/.dev-bin/
+
 # Private network information.
 data/network.json
 data/nest_backhaul.pcap

@@ -29,31 +29,21 @@ This tool detects and reports on specific packets emitted by Nest WiFi Pro units
 cargo run -p nest-wifi-pro-ethernet -- --pcap data/nest_backhaul.pcap
 ```
 
-### Live Capture (Requires Sudo)
+### Live Capture
 ```bash
-sudo ./target/debug/nest-check --interface enx020000000004 --duration 65
+just nest-check <interface>
 ```
 
 You can optionally add the `--log-details` flag to print real-time debugging information about every MAC address (and its OUI vendor) observed on the network.
 
 ```bash
-sudo ./target/debug/nest-check --interface enx020000000004 --duration 65 --log-details
+just nest-check <interface> 65 --log-details
 ```
 
-### Running without Sudo (Recommended for Local Dev)
-On Linux, you can grant the binary specific capabilities (`CAP_NET_RAW` and `CAP_NET_ADMIN`) so you don't have to use `sudo` every time.
+### Privileges
 
-1. Build the tool:
-   ```bash
-   cargo build -p nest-wifi-pro-ethernet
-   ```
-2. Grant capabilities to the binary:
-   ```bash
-   sudo setcap cap_net_raw,cap_net_admin=eip ./target/debug/nest-check
-   ```
-3. Run normally:
-   ```bash
-   ./target/debug/nest-check --interface enx020000000004
-   ```
+Packet capture needs `CAP_NET_RAW`. The [`dev-runner`](../dev-runner/README.md) supplies it, so no
+sudo is needed for each build. Install it once with `just bless-dev-runner`.
 
-**Note:** You must re-run the `setcap` command every time you rebuild the binary, as the filesystem metadata is lost when the file is overwritten.
+Building needs the libpcap linker name, from `libpcap-dev`. `just build` falls back to a symlink to
+the runtime library if that package is missing.

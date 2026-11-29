@@ -1,0 +1,12 @@
+[package]
+name = "netdebug-dev-runner"
+description = "Blessed capability launcher: file caps -> ambient caps -> exec a binary under this workspace's target/"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Deliberately dependency-thin. Everything linked here runs with privilege, and every rebuild
+# that changes the bytes costs another `sudo setcap`. std + rustix, nothing else.
+[dependencies]
+rustix = { version = "1.1.4", default-features = false, features = ["std", "thread"] }
