@@ -68,8 +68,8 @@ address, and take a path that a Meet call would not. IPv6 neighbor discovery doe
 
 Prefer a wired interface for the server. With the server on WiFi, the test also measures the server's
 own link, and its background scans show up as bursts of delay every few minutes. An interface that is
-set up without IPv6 can be given a link-local address until the next reconnect, with no effect on
-routes: `nmcli device modify <interface> ipv6.method link-local`. Then run the server with
+set up without IPv6 can be given a link-local address until the next reconnect, without adding a
+default route: `nmcli device modify <interface> ipv6.method link-local`. Then run the server with
 `--listen '[fe80::...%<interface>]:19305'`.
 
 Traffic only crosses what lies between the two machines. With the server inside the house, the test

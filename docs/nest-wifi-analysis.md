@@ -77,6 +77,52 @@ behind the leaves' ports. So the leaves that reported no link are cabled. What t
 unknown. All units reported a `mesh-6000mhz` mesh interface, which also does not rule out wired
 backhaul. To check the wiring, use the `ports` and `mac-table` commands of `trendnet-teg3102ws-config`.
 
+## Three-Second Stalls on WiFi Clients (November 2026)
+
+WiFi clients of two leaves stop receiving or sending for tens of milliseconds, sometimes 100-200 ms, on
+a 3.000 s cycle. Almost nothing is lost: the packets arrive late. **The cause is not known.** No effect
+on a real Google Meet call has been shown.
+
+Found with `meet-workload` from a Linux laptop on a leaf's 5 GHz radio (channel 149), and then with pings
+and ARP probes sent from a wired host to devices on every unit:
+
+| Target | Cycle |
+| :--- | :--- |
+| Linux laptop, first leaf, 5 GHz | Yes. In a 30-minute call the fitted period was 3.0001 s, and 18 of 20 upload freezes fell in the same third of the cycle. The download had it too, but weaker |
+| Three Google devices, first leaf | Yes, in the same slot as the laptop |
+| Three devices, second leaf | Yes, in the same slot as the first leaf |
+| MacBook, first leaf, awake and idle | No, in 217 s. One gap over 40 ms in the slot in 72 cycles, when the laptop had one in most cycles. Its band was not known |
+| A fourth device, second leaf | No, but it sleeps, so this says little |
+| Two devices, third leaf | No. Their bands are not known |
+| Linux host, router, 6 GHz | No |
+| The router and the leaves themselves, over the wire | No |
+
+- The slot is 2.35 to 2.5 s into each cycle of the host's clock, with weaker slots near 0.95, 1.6 and
+  1.85 s. It drifts by about 40 ppm, so it is not locked to wall-clock time.
+- About half of the cycles delayed the laptop's ping replies by 40 ms or more.
+- The time of the stalls is shared by two units, but their severity in a given cycle mostly is not. That
+  fits both synchronised work by the units and activity on the channel they share. Neither has been
+  shown.
+- Ruled out: the tool's polling of `iw` (a call without it had the cycle), any program on the laptop (its
+  ping replies had it with no call running), the laptop and the first leaf on their own, the wired path, and
+  a broadcast or multicast seen on the wire. A 5-minute call from the host on 6 GHz had no upload freeze
+  and no cycle.
+- Not tested: the router's 5 GHz radio, and anything that only exists in the air. An over-the-air capture
+  on channel 149 would tell the open explanations apart.
+
+Separate bursts of delay, every few minutes and some seconds long, match the WiFi scans of the test
+machines. They are not part of this cycle.
+
+### Probing a Device That Ignores Pings
+
+A MacBook ignores pings but answers unicast ARP, so it can be watched from a wired host during a real
+call, with nothing to run on it. Use sender address `0.0.0.0`, which leaves its ARP cache alone. Two
+precautions:
+
+- Some Google devices answer such a probe with a broadcast, which every radio then has to send. Probe
+  those with ICMP instead.
+- A sleeping laptop answers every 100-200 ms or not at all. Only its awake time can be judged.
+
 ## Detection Guide for AI Agents
 
 To detect Nest WiFi Pro backhaul probing, the recommended method is to use the `nest-check` tool provided in this repository.
