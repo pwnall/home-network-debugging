@@ -66,6 +66,12 @@ If the server has several network interfaces on the same LAN, use its IPv6 link-
 (`arp_ignore=0`), so IPv4 traffic can arrive at a different interface from the one that owns the
 address, and take a path that a Meet call would not. IPv6 neighbor discovery does not do this.
 
+Prefer a wired interface for the server. With the server on WiFi, the test also measures the server's
+own link, and its background scans show up as bursts of delay every few minutes. An interface that is
+set up without IPv6 can be given a link-local address until the next reconnect, with no effect on
+routes: `nmcli device modify <interface> ipv6.method link-local`. Then run the server with
+`--listen '[fe80::...%<interface>]:19305'`.
+
 Traffic only crosses what lies between the two machines. With the server inside the house, the test
 covers WiFi, the mesh and the switch, and not the Internet connection. To cover that as well, run the
 server on a machine outside and start it with `--allow-public`.
