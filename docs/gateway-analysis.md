@@ -23,7 +23,20 @@ Pages are server-rendered HTML tables under `/cgi-bin/<name>.ha`. There is no JS
 
 ### Behind the Access Code
 
-`dhcpserver`, `ippass`, `nattable` and `speed` returned a login page.
+`dhcpserver`, `ippass`, `nattable`, `speed`, `routerpasswd` (changes the code) and `reset` return a
+login page. All but `reset`, which was not tried, were read after logging in.
+
+Logging in:
+
+1.  Request a protected page twice. The first response only sets the `SessionID` cookie. The second
+    has the login form, with a `nonce`.
+2.  `POST` to `/cgi-bin/login.ha` with the cookie and the fields `nonce`, `password` (one `*` per
+    character of the code), `hashpassword` (hex MD5 of the code followed by the nonce) and
+    `Continue=Continue`.
+3.  Success is a redirect (302) to the protected page. The login is tied to the cookie: a client
+    without it still gets the login page. No logout link was found.
+
+Try a code once. It is not known whether the gateway locks out repeated failures.
 
 ## Reading a Page
 

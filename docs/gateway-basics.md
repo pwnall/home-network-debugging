@@ -9,9 +9,15 @@ Netgear CM3000 cable modem described in [`modem-basics.md`](modem-basics.md).
 *   **Software Version:** 6.40.4 (November 2026)
 *   **WAN:** XGS-PON fiber, through an SFP module
 *   **Admin Console URL:** `http://192.168.1.254` (redirects to `/cgi-bin/home.ha`)
-*   **Credentials:** a single "Device Access Code", printed on the device label. There is no
-    username. Most read-only status pages need no access code; see
-    [`gateway-analysis.md`](gateway-analysis.md).
+*   **Credentials:** a single "Device Access Code". There is no username. Most read-only status pages
+    need no access code; see [`gateway-analysis.md`](gateway-analysis.md). `data/network.json` has two
+    codes under `gateway`:
+    *   `access-code` is the current code. It was changed, and is not the one on the label.
+    *   `default-access-code` is the code printed on the side or bottom of the device. It does not
+        need to be read off the device again after a reset.
+*   **Resetting the code:** `routerpasswd` (Device > Access Code) has a "Use Default Access Code"
+    button. The page is behind the current code. The login page also has a "Forgot your Access
+    Code?" link, which has not been tried.
 
 ## Operating Mode
 

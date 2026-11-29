@@ -67,7 +67,9 @@ keys:
 
 * `gateway` - object representing the AT&T gateway, with keys:
     * `ip` - IPv4 address, reached by routing through the main router
-    * `access-code` - Device Access Code from the label. Only needed for changes and protected pages
+    * `access-code` - current Device Access Code. Only needed for changes and protected pages
+    * `default-access-code` - Device Access Code printed on the device. Not in use. The admin console can
+      reset the code to this value
 
 * `wifi` - object with keys:
     * `ap-name` - the Nest WiFi Pro's SSID
