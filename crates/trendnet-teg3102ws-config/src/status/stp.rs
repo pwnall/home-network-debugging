@@ -87,8 +87,6 @@ impl SpanningTree {
 pub struct StpPort {
     /// The port.
     pub port: PortId,
-    /// Whether the port takes part in spanning tree.
-    pub enabled: Option<bool>,
     /// `Designated`, `Root`, `Alternate`, `Backup` or `Disabled`.
     pub role: Option<String>,
     /// `Forwarding`, `Learning`, `Discarding` or the like.
@@ -113,7 +111,6 @@ impl StpPort {
     pub fn parse(value: &Value) -> Option<Self> {
         Some(Self {
             port: PortId::from_json(value.get("portID")?)?,
-            enabled: value.flag("enable"),
             role: value.text("portRole"),
             state: value.text("portState"),
             cost_configured: value.number("pathCost"),

@@ -14,7 +14,7 @@ use trendnet_teg3102ws_config::actions::PingSummary;
 use trendnet_teg3102ws_config::health::{Facts, Severity, judge};
 use trendnet_teg3102ws_config::monitor::{Interval, Sample};
 use trendnet_teg3102ws_config::settings::Differences;
-use trendnet_teg3102ws_config::status::LogKind;
+use trendnet_teg3102ws_config::status::{LogKind, Wide};
 use trendnet_teg3102ws_config::{Area, Config, Error, Mac, Snapshot, Store, Switch, parse_ports};
 
 use super::{Command, HEALTH_PROBLEM, MonitorArgs, Session, SettingsCommand, change, print};
@@ -72,7 +72,7 @@ async fn one_switch(session: &mut Session, command: Command) -> Result<ExitCode>
             let before = switch.sample().await?;
             tokio::time::sleep(Duration::from_secs(seconds.max(1))).await;
             let after = switch.sample().await?;
-            print::traffic(&Interval::between(&before, &after, false), json)?;
+            print::traffic(&Interval::between(&before, &after, Wide::default()), json)?;
         }
         Command::MacTable { port } => {
             let mut entries = switch.mac_table().await?;
@@ -263,7 +263,7 @@ async fn monitor(switches: &mut [Switch], args: &MonitorArgs, json: bool) -> Res
     let mut ticks = tokio::time::interval(every);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut previous: BTreeMap<String, Sample> = BTreeMap::new();
-    let mut wide: BTreeMap<String, bool> = BTreeMap::new();
+    let mut wide: BTreeMap<String, Wide> = BTreeMap::new();
     let mut taken = 0;
     let mut given_up: BTreeMap<String, String> = BTreeMap::new();
     while args.count.is_none_or(|count| taken < count) {
@@ -302,7 +302,7 @@ async fn monitor(switches: &mut [Switch], args: &MonitorArgs, json: bool) -> Res
                 writeln!(log, "{}", serde_json::to_string(&sample)?)?;
             }
             let wide = wide.entry(key.clone()).or_default();
-            *wide |= sample.has_wide_counters() == Some(true);
+            *wide = wide.or(sample.wide_counters());
             let interval = previous
                 .get(&key)
                 .map(|previous| Interval::between(previous, &sample, *wide));

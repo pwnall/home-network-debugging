@@ -652,7 +652,7 @@ fn meaning(code: i64) -> Option<&'static str> {
         2718 | 6015 | 8115 => "the port belongs to a trunk",
         5625 | 5626 => "the switch does not allow this password",
         5700..=5703 => "the EEE setting of a port failed",
-        6004 => "spanning tree is in RSTP mode",
+        6004 | 6100 => "spanning tree is in RSTP mode",
         8500..=8506 => "the frame size could not be set",
         _ => return None,
     })

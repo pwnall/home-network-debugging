@@ -14,7 +14,7 @@ mod system;
 pub use log::{LogEntry, LogKind};
 pub use macs::MacEntry;
 pub use neighbors::{Group, Igmp, IgmpVlan, Neighbor};
-pub use ports::{Counters, Direction, LoopState, PortStatus};
+pub use ports::{Counters, Direction, LoopState, PortStatus, Wide};
 pub use sfp::Sfp;
 pub use stp::{Bpdus, RootBridge, SpanningTree, StpPort, root_of};
 pub use system::{Board, Load, SystemInfo};

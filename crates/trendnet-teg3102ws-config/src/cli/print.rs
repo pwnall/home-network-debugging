@@ -15,7 +15,7 @@ use trendnet_teg3102ws_config::monitor::{Interval, Sample, Traffic};
 use trendnet_teg3102ws_config::settings::{AreaSettings, Diff, Differences};
 use trendnet_teg3102ws_config::status::{
     Board, Counters, Igmp, Load, LogEntry, LoopState, MacEntry, Neighbor, PortStatus, Sfp,
-    SpanningTree, StpPort, SystemInfo, root_of,
+    SpanningTree, StpPort, SystemInfo, Wide, root_of,
 };
 use trendnet_teg3102ws_config::store::Unsaved;
 use trendnet_teg3102ws_config::{Aftermath, Applied, Area, Identity, Plan, PortId};
@@ -334,9 +334,12 @@ pub fn ports(ports: &[PortStatus], as_json: bool) -> Result<()> {
 }
 
 pub fn counters(counters: &[Counters], as_json: bool) -> Result<()> {
-    let wide = counters.iter().any(Counters::is_wide);
     if as_json {
-        return json(&json!({ "more_than_32_bits": wide.then_some(true), "ports": counters }));
+        let wide = counters
+            .iter()
+            .map(Counters::wide)
+            .fold(Wide::default(), Wide::or);
+        return json(&json!({ "more_than_32_bits": wide, "ports": counters }));
     }
     let rows: Vec<_> = counters
         .iter()
@@ -365,9 +368,6 @@ pub fn counters(counters: &[Counters], as_json: bool) -> Result<()> {
         "errors",
     ];
     table(&header, &rows);
-    if wide {
-        out!("The counters have more than 32 bits.");
-    }
     Ok(())
 }
 
@@ -472,7 +472,6 @@ pub fn spanning_tree(tree: &SpanningTree, ports: &[StpPort], as_json: bool) -> R
             let flag = |value: Option<bool>| Some(yes(value).to_owned());
             vec![
                 port.port.to_string(),
-                on(port.enabled).to_owned(),
                 or_unknown(port.role.as_ref()),
                 or_unknown(port.state.as_ref()),
                 both(text(port.cost), text(port.cost_configured)),
@@ -485,7 +484,6 @@ pub fn spanning_tree(tree: &SpanningTree, ports: &[StpPort], as_json: bool) -> R
         .collect();
     let header = [
         "port",
-        "STP",
         "role",
         "state",
         "cost (set)",

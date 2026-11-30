@@ -19,7 +19,7 @@ use trendnet_teg3102ws_config::{Area, PortId};
 
 /// Error codes of areas that the switch does not have, or not in its current mode.
 const UNAVAILABLE: &[i64] = &[
-    -1, 1, 2711, 2712, 2713, 2714, 2715, 6000, 6001, 6002, 6003, 6004,
+    -1, 1, 2711, 2712, 2713, 2714, 2715, 6000, 6001, 6002, 6003, 6004, 6100,
 ];
 
 /// The answers of one switch: the HTTP status and the contents of the envelope.
@@ -215,6 +215,7 @@ async fn spanning_tree_is_understood() {
 /// Whatever can be changed has to be there, with a value that could be put back.
 #[tokio::test]
 async fn settings_can_be_put_back() {
+    let mut wrong = Vec::new();
     for (switch, answers) in captures().await {
         for &area in Area::ALL.iter().filter(|area| area.usage() == Use::Set) {
             if answers[&area].1["errCode"] != 0 {
@@ -233,17 +234,20 @@ async fn settings_can_be_put_back() {
                 .flat_map(|place| area.fields().iter().map(move |field| (*place, field)))
             {
                 let name = field.name;
-                let found = settings
-                    .get(place, name)
-                    .unwrap_or_else(|| panic!("{switch} {area} {place:?} has no {name}"));
+                let Some(found) = settings.get(place, name) else {
+                    wrong.push(format!("{switch} {area} {place:?} has no {name}"));
+                    continue;
+                };
                 let text = match found {
                     Value::String(text) => text.clone(),
                     other => other.to_string(),
                 };
                 // Some things can be turned off only.
-                let good = field.kind.parse(&text).is_ok() || text == "true";
-                assert!(good, "{switch} {area} {place:?} {name}: {found}");
+                if field.kind.parse(&text).is_err() && text != "true" {
+                    wrong.push(format!("{switch} {area} {place:?} {name}: {found}"));
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

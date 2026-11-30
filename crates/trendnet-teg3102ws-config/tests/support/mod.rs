@@ -266,10 +266,7 @@ fn default_settings() -> Settings {
         port_names()
             .iter()
             .map(|name| {
-                json!({
-                    id: name, "priority": 128, "pathCost": 1, "edgePortConf": "Yes", "p2PMacConf": "Auto",
-                    "enable": true, "rootGuard": "No", "restrictedTCN": "No",
-                })
+                json!({ id: name, "priority": 128, "pathCost": 1, "edgePortConf": "Yes", "p2PMacConf": "Auto" })
             })
             .collect()
     };
@@ -896,6 +893,7 @@ impl State {
             }
             "/stp/rstp" if protocol == "mstp" => self.refuse(2715),
             "/stp/cist" if protocol == "rstp" => self.refuse(6004),
+            "/stp/mst" if protocol == "rstp" => self.refuse(6100),
             "/stp/rstp" | "/stp/cist" => Self::ok(json!({ key_of(path): self.spanning(path) })),
             "/lbd" if self.running.contains_key("/lbd") => {
                 let mut contents = self.running["/lbd"].clone();
@@ -988,11 +986,14 @@ impl State {
             let frames = *frames;
             let errors = self.errors.entry(port).or_default();
             *errors += self.errors_per_look.get(&port).copied().unwrap_or_default();
+            // The real ones have the lower 32 bits of the bytes as well.
+            let (received, sent) = (frames * 100 + (5 << 32), frames * 200 + (3 << 32));
+            let low = |octets: u64| (octets & u64::from(u32::MAX)).to_string();
             all.push(json!({
-                "portNo": port, "rx_octets": (frames * 100).to_string(),
+                "portNo": port, "rx_octets": low(received), "rx_64_octets": received.to_string(),
                 "rx_unicast_frames": frames.to_string(), "rx_multicast_frames": "1",
                 "rx_broadcast_frames": "1", "rx_discard_frames": "0", "rx_error_frames": errors.to_string(),
-                "tx_octets": (frames * 200).to_string(), "tx_unicast_frames": frames.to_string(),
+                "tx_octets": low(sent), "tx_64_octets": sent.to_string(), "tx_unicast_frames": frames.to_string(),
                 "tx_multicast_frames": "1", "tx_broadcast_frames": "1", "tx_discard_frames": "0",
                 "tx_error_frames": "0",
             }));

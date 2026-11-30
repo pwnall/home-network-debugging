@@ -10,7 +10,7 @@ use support::{
 };
 use trendnet_teg3102ws_config::health::{Severity, judge};
 use trendnet_teg3102ws_config::monitor::Interval;
-use trendnet_teg3102ws_config::status::LogKind;
+use trendnet_teg3102ws_config::status::{LogKind, Wide};
 use trendnet_teg3102ws_config::{Area, Error, Login, Password, PortId, Store, Switch, Timing};
 
 fn port(number: u8) -> PortId {
@@ -607,14 +607,14 @@ async fn monitors_notice_what_happens() {
     let first = switch.sample().await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let second = switch.sample().await.unwrap();
-    let quiet = Interval::between(&first, &second, false);
+    let quiet = Interval::between(&first, &second, Wide::default());
     assert!(quiet.events.is_empty(), "{:?}", quiet.events);
     assert!(quiet.ports[0].rx.mbps.unwrap() > 0.0);
     fake.state().pull_cable("2");
     fake.state().errors_per_look.insert(1, 4);
     fake.state().macs[2].1 = "1".to_owned();
     let third = switch.sample().await.unwrap();
-    let events = Interval::between(&second, &third, false).events;
+    let events = Interval::between(&second, &third, Wide::default()).events;
     for text in [
         "port 2: 1000 Mbps -> down".to_owned(),
         "port 2: spanning tree Designated/Forwarding -> Disabled/Discarding".to_owned(),
@@ -625,6 +625,6 @@ async fn monitors_notice_what_happens() {
     }
     fake.state().power_cycle();
     let fourth = switch.sample().await.unwrap();
-    let events = Interval::between(&third, &fourth, false).events;
+    let events = Interval::between(&third, &fourth, Wide::default()).events;
     assert!(events[0].contains("restarted"), "{events:?}");
 }

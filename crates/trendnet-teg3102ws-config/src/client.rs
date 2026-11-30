@@ -1231,7 +1231,7 @@ impl Switch {
 
 /// Error codes of `GET`s which mean that there is nothing to read, as opposed to something being wrong.
 fn means_unavailable(code: i64) -> bool {
-    matches!(code, -1 | 1 | 2711..=2715 | 6000..=6004)
+    matches!(code, -1 | 1 | 2711..=2715 | 6000..=6004 | 6100)
 }
 
 fn is_model(model: &str) -> bool {

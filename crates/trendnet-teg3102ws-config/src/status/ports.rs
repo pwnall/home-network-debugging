@@ -117,6 +117,8 @@ fn link(speed: &str) -> Link {
 pub struct Direction {
     /// Bytes.
     pub octets: Option<u64>,
+    /// Whether `octets` is from a counter that is known to have 64 bits.
+    pub octets_64: bool,
     /// Frames to one device.
     pub unicast: Option<u64>,
     /// Frames to groups.
@@ -132,8 +134,12 @@ pub struct Direction {
 impl Direction {
     fn parse(value: &Value, prefix: &str) -> Self {
         let number = |name: &str| value.number(&format!("{prefix}_{name}"));
+        // The name reads like one of a counter of frames of 64 bytes. The lower half has the other counter's value.
+        let low = number("octets");
+        let wide = number("64_octets").filter(|wide| low.is_none_or(|low| *wide >= low));
         Self {
-            octets: number("octets"),
+            octets: wide.or(low),
+            octets_64: wide.is_some(),
             unicast: number("unicast_frames"),
             multicast: number("multicast_frames"),
             broadcast: number("broadcast_frames"),
@@ -153,6 +159,26 @@ impl Direction {
             self.discards,
             self.errors,
         ]
+    }
+}
+
+/// Which counters are known to have more than 32 bits. The others may have them as well.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Wide {
+    /// Those of bytes.
+    pub octets: bool,
+    /// Those of frames.
+    pub frames: bool,
+}
+
+impl Wide {
+    /// What is known from either.
+    #[must_use]
+    pub const fn or(self, other: Self) -> Self {
+        Self {
+            octets: self.octets || other.octets,
+            frames: self.frames || other.frames,
+        }
     }
 }
 
@@ -186,13 +212,19 @@ impl Counters {
         [a, b, c, d, e, f, g, h, i, j, k, l]
     }
 
-    /// Whether a counter is larger than 32 bits can hold.
+    /// Which counters are known to have more than 32 bits.
     #[must_use]
-    pub fn is_wide(&self) -> bool {
-        self.values()
-            .iter()
-            .flatten()
-            .any(|value| *value > u64::from(u32::MAX))
+    pub fn wide(&self) -> Wide {
+        let large = |value: &u64| *value > u64::from(u32::MAX);
+        let directions = [&self.rx, &self.tx];
+        Wide {
+            octets: directions.iter().any(|direction| {
+                direction.octets_64 || direction.octets.as_ref().is_some_and(large)
+            }),
+            frames: directions
+                .iter()
+                .any(|direction| direction.values()[1..].iter().flatten().any(large)),
+        }
     }
 
     /// Frames with errors, in both directions. `None` if the switch tells neither.
@@ -304,7 +336,19 @@ mod tests {
         assert_eq!(counters.errors(), Some(5));
         let silent = Counters::parse(&json!({"portNo": 1})).unwrap();
         assert_eq!(silent.errors(), None);
-        assert!(counters.is_wide());
+        let wide = |octets, frames| Wide { octets, frames };
+        assert_eq!(counters.wide(), wide(true, false));
+        assert_eq!(silent.wide(), wide(false, false));
+        // As the real switch tells it.
+        let real = Counters::parse(&json!({
+            "portNo": 1, "rx_octets": "250857320", "rx_64_octets": "5553643571048", "rx_unicast_frames": "5000000000",
+            "tx_octets": "7", "tx_64_octets": "0",
+        }))
+        .unwrap();
+        assert_eq!(real.rx.octets, Some(5_553_643_571_048));
+        assert_eq!((real.rx.octets_64, real.tx.octets_64), (true, false));
+        assert_eq!(real.tx.octets, Some(7));
+        assert_eq!(real.wide(), wide(true, true));
         assert_eq!(Counters::parse(&json!({"portNo": 99})), None);
     }
 

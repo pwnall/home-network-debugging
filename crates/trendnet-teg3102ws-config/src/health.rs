@@ -34,6 +34,9 @@ const ROOT_PRIORITY: u64 = 4096;
 /// slow one.
 const NOTABLE_DISCARDS: f64 = 1e-4;
 
+/// So many spanning tree messages that were not understood are worth mentioning.
+const CONFUSED: u64 = 10;
+
 /// Degrees Celsius that are too warm for a switch without a fan.
 const TOO_WARM: f64 = 70.0;
 
@@ -384,7 +387,8 @@ fn judge_links(facts: &Facts, report: &mut Report) {
                 ),
             );
         }
-        if port.enabled == Some(false) {
+        // A trunk without ports says that it is turned off.
+        if port.enabled == Some(false) && !matches!(port.port, PortId::Trunk(_)) {
             report.add(Severity::Notice, "link", format!("{name} is turned off"));
         }
         if port.up != Some(true) {
@@ -530,7 +534,8 @@ fn judge_tree(facts: &Facts, report: &mut Report) {
     let confused: Vec<_> = tree
         .bpdus
         .iter()
-        .filter(|bpdus| bpdus.invalid.is_some_and(|invalid| invalid > 0))
+        // One in months was seen on a switch with nothing wrong.
+        .filter(|bpdus| bpdus.invalid.is_some_and(|invalid| invalid >= CONFUSED))
         .map(|bpdus| bpdus.port)
         .collect();
     if !confused.is_empty() {
@@ -579,7 +584,7 @@ fn judge_other_root(facts: &Facts, tree: &SpanningTree, port: PortId, report: &m
             Severity::Notice,
             "STP",
             format!("the path to the root is port {port}"),
-            format!("the path to the root is port {port}, and not the fiber between the switches"),
+            format!("the path to the root is port {port}, and not an SFP+ port, as for the cable between the switches"),
         );
     }
 }
@@ -644,7 +649,7 @@ fn judge_devices(facts: &Facts, report: &mut Report) {
             state.edge_configured == Some(true) && state.cost_configured == Some(1),
             Severity::Problem,
             "Nest",
-            format!("port {port} is an edge port of cost 1"),
+            format!("port {port} is set to be an edge port of cost 1"),
             format!(
                 "port {port}, with Google devices, has to be an edge port of cost 1. \
                  `set rstp.{port} edgePortConf=Yes pathCost=1`"
@@ -699,32 +704,32 @@ fn judge_modules(facts: &Facts, report: &mut Report) {
         for text in &wrong {
             report.add(
                 Severity::Problem,
-                "fiber",
+                "module",
                 format!("the module in port {port}: {text}"),
             );
         }
         if let Some(warnings) = module.warnings.as_ref().filter(|text| !text.is_empty()) {
             report.add(
                 Severity::Notice,
-                "fiber",
+                "module",
                 format!("the module in port {port}: warning: {warnings}"),
             );
         } else if wrong.is_empty() && module.is_fine() == Some(true) {
             report.add(
                 Severity::Good,
-                "fiber",
+                "module",
                 format!("the module in port {port} has nothing to complain about"),
             );
         } else if module.present.is_none() {
             report.add(
                 Severity::Notice,
-                "fiber",
+                "module",
                 format!("the switch does not tell whether there is a module in port {port}"),
             );
         } else if wrong.is_empty() && module.measures != Some(false) && module.is_fine().is_none() {
             report.add(
                 Severity::Notice,
-                "fiber",
+                "module",
                 format!("the switch does not tell how the module in port {port} is"),
             );
         }
@@ -1031,7 +1036,6 @@ mod tests {
                 .map(|area| settings(*area, json!([])))
                 .collect(),
             tree: Some(SpanningTree {
-                enabled: Some(true),
                 ..SpanningTree::default()
             }),
             ..Facts::default()
@@ -1098,13 +1102,13 @@ mod tests {
                 tree(facts).root.mac = None;
             }),
             (Notice, "were not understood", |facts| {
-                tree(facts).bpdus[0].invalid = Some(3);
+                tree(facts).bpdus[0].invalid = Some(CONFUSED);
             }),
             (Problem, "neither of the switches", |facts| {
                 facts.stp[2] = stp(9, "Root", "Forwarding");
                 tree(facts).root.mac = Some(Mac::new([0xb8, 0x7b, 0xd4, 0, 0, 9]));
             }),
-            (Notice, "not the fiber", |facts| {
+            (Notice, "not an SFP+ port", |facts| {
                 facts.stp.push(stp(5, "Root", "Forwarding"));
                 tree(facts).root.mac = Some(OTHER);
             }),

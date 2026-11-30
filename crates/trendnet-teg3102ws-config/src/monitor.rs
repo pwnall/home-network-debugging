@@ -9,7 +9,8 @@ use crate::error::{Error, Result};
 use crate::mac::Mac;
 use crate::port::PortId;
 use crate::status::{
-    Bpdus, Counters, Direction, LoopState, PortStatus, SpanningTree, StpPort, SystemInfo, root_of,
+    Bpdus, Counters, Direction, LoopState, PortStatus, SpanningTree, StpPort, SystemInfo, Wide,
+    root_of,
 };
 
 /// How far, in seconds, this computer's clock and the switch's uptime can drift apart between samples without
@@ -127,7 +128,7 @@ fn growth(old: Option<u64>, new: Option<u64>, reset: Reset, wraps: bool) -> Opti
 
 /// Whether the counters of a port were cleared. A single one that shrank may be a counter that started over, unless
 /// it has more than 32 bits, or counts what is rare.
-fn was_cleared(old: &Counters, new: &Counters, wide: bool) -> bool {
+fn was_cleared(old: &Counters, new: &Counters, wide: Wide) -> bool {
     let shrank = |old: Option<u64>, new: Option<u64>| matches!((old, new), (Some(old), Some(new)) if new < old);
     let rare = |now: &Counters| {
         [
@@ -145,7 +146,17 @@ fn was_cleared(old: &Counters, new: &Counters, wide: bool) -> bool {
         return true;
     }
     let pairs = || old.values().into_iter().zip(new.values());
-    if wide && pairs().any(|(old, new)| shrank(old, new)) {
+    let cannot_wrap = |place: usize| {
+        if place.is_multiple_of(6) {
+            wide.octets
+        } else {
+            wide.frames
+        }
+    };
+    if pairs()
+        .enumerate()
+        .any(|(place, (old, new))| cannot_wrap(place) && shrank(old, new))
+    {
         return true;
     }
     let smaller = pairs().filter(|(old, new)| shrank(*old, *new)).count();
@@ -162,17 +173,17 @@ fn traffic(
     reset: Reset,
     seconds: f64,
     speed: Option<u64>,
-    wide: bool,
+    wide: Wide,
 ) -> Traffic {
     let frames = [
-        growth(old.unicast, new.unicast, reset, !wide),
-        growth(old.multicast, new.multicast, reset, !wide),
-        growth(old.broadcast, new.broadcast, reset, !wide),
+        growth(old.unicast, new.unicast, reset, !wide.frames),
+        growth(old.multicast, new.multicast, reset, !wide.frames),
+        growth(old.broadcast, new.broadcast, reset, !wide.frames),
     ];
-    let octets = growth(old.octets, new.octets, reset, !wide);
+    let octets = growth(old.octets, new.octets, reset, !wide.octets);
     // A counter of 32 bits can start over several times. How often is not known.
     let most = speed.map(|mbps| mbps as f64 * 1e6 / 8.0 * seconds);
-    let ambiguous = !wide && most.is_none_or(|most| most >= WRAP as f64);
+    let ambiguous = !wide.octets && most.is_none_or(|most| most >= WRAP as f64);
     Traffic {
         // A rate since a restart would be for another time than the interval's.
         mbps: octets
@@ -190,10 +201,13 @@ fn traffic(
 }
 
 impl Sample {
-    /// Whether the counters have more than 32 bits. `None` if none of them is large enough to tell.
+    /// Which counters are known to have more than 32 bits.
     #[must_use]
-    pub fn has_wide_counters(&self) -> Option<bool> {
-        self.counters.iter().any(Counters::is_wide).then_some(true)
+    pub fn wide_counters(&self) -> Wide {
+        self.counters
+            .iter()
+            .map(Counters::wide)
+            .fold(Wide::default(), Wide::or)
     }
 
     fn port(&self, port: PortId) -> Option<&PortStatus> {
@@ -204,13 +218,12 @@ impl Sample {
 impl Interval {
     /// Compares two samples of the same switch.
     ///
-    /// `wide` tells whether the counters are known to have more than 32 bits. Otherwise, rates of fast ports are
-    /// not known: at 10 Gbps, 32 bits are full after three seconds.
+    /// `wide` tells which counters are known to have more than 32 bits, from earlier samples. Rates of fast ports
+    /// are not known without that: at 10 Gbps, 32 bits are full after three seconds.
     #[must_use]
-    pub fn between(old: &Sample, new: &Sample, wide: bool) -> Self {
+    pub fn between(old: &Sample, new: &Sample, wide: Wide) -> Self {
         let seconds = new.unix_time - old.unix_time;
-        let wide =
-            wide || old.has_wide_counters() == Some(true) || new.has_wide_counters() == Some(true);
+        let wide = wide.or(old.wide_counters()).or(new.wide_counters());
         let mut events = Vec::new();
         // Uptime goes on with the time, unless the switch restarted.
         let restarted = matches!((old.uptime_s, new.uptime_s), (Some(old), Some(new))
@@ -435,9 +448,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const WIDE: Wide = Wide {
+        octets: true,
+        frames: true,
+    };
+
     fn counters(octets: u64, frames: u64, errors: u64) -> Counters {
         let direction = Direction {
             octets: Some(octets),
+            octets_64: false,
             unicast: Some(frames),
             multicast: Some(frames / 10),
             broadcast: Some(0),
@@ -482,7 +501,7 @@ mod tests {
     fn rates_are_per_interval() {
         let old = sample(0.0, 1_000_000, 1000);
         let new = sample(10.0, 2_250_000, 1500);
-        let interval = Interval::between(&old, &new, false);
+        let interval = Interval::between(&old, &new, Wide::default());
         assert_eq!(interval.ports[0].rx.mbps, Some(1.0));
         assert_eq!(interval.ports[0].rx.frames, Some(550));
         assert_eq!(
@@ -498,7 +517,7 @@ mod tests {
         let mut new = sample(10.0, 1_000_000, 1000);
         new.counters[0].rx.errors = Some(3);
         new.counters[0].tx.discards = Some(4);
-        let interval = Interval::between(&old, &new, false);
+        let interval = Interval::between(&old, &new, Wide::default());
         assert_eq!(interval.lost(), 7);
         assert_eq!(interval.events, ["port 1: 3 frames with errors"]);
     }
@@ -507,24 +526,34 @@ mod tests {
     fn counters_of_32_bits_start_over() {
         let old = sample(0.0, WRAP - 1_000_000, 1000);
         let new = sample(10.0, 250_000, 1500);
-        let interval = Interval::between(&old, &new, false);
+        let interval = Interval::between(&old, &new, Wide::default());
         assert_eq!(interval.ports[0].rx.mbps, Some(1.0));
         assert!(interval.events.is_empty(), "{:?}", interval.events);
         // At 1 Gbps, 32 bits are full after 34 seconds.
         let late = sample(60.0, 250_000, 1500);
-        assert_eq!(Interval::between(&old, &late, false).ports[0].rx.mbps, None);
+        assert_eq!(
+            Interval::between(&old, &late, Wide::default()).ports[0]
+                .rx
+                .mbps,
+            None
+        );
         // Unless the counters are known to have more.
         let new = sample(60.0, WRAP, 1500);
         assert!(
-            Interval::between(&old, &new, false).ports[0]
+            Interval::between(&old, &new, Wide::default()).ports[0]
                 .rx
                 .mbps
                 .is_some()
         );
         let (old, new) = (sample(0.0, 1000, 1), sample(60.0, 2000, 2));
-        assert_eq!(Interval::between(&old, &new, false).ports[0].rx.mbps, None);
+        assert_eq!(
+            Interval::between(&old, &new, Wide::default()).ports[0]
+                .rx
+                .mbps,
+            None
+        );
         assert!(
-            Interval::between(&old, &new, true).ports[0]
+            Interval::between(&old, &new, WIDE).ports[0]
                 .rx
                 .mbps
                 .is_some()
@@ -537,7 +566,7 @@ mod tests {
     /// Somebody clears the counters of a busy port twice. What is busy has passed its old value by the next look.
     #[test]
     fn errors_never_start_over_by_themselves() {
-        for wide in [false, true] {
+        for wide in [Wide::default(), WIDE] {
             let mut old = sample(0.0, 1_000_000, 1000);
             old.counters[0].rx.errors = Some(5);
             old.counters[0].tx.discards = Some(5);
@@ -549,16 +578,29 @@ mod tests {
         // Nor do counters that have more than 32 bits.
         let old = sample(0.0, WRAP + 1_000_000, 1000);
         let new = sample(10.0, 1_000_000, 2000);
-        let interval = Interval::between(&old, &new, false);
+        let interval = Interval::between(&old, &new, Wide::default());
         assert_eq!(interval.events, ["port 1: the counters were cleared"]);
         assert_eq!(interval.ports[0].rx.mbps, None);
+    }
+
+    /// The switch counts bytes with 64 bits, and frames with what may be 32.
+    #[test]
+    fn frames_can_start_over_while_bytes_cannot() {
+        let mut old = sample(0.0, 9_000_000_000, 1000);
+        let mut new = sample(10.0, 9_001_000_000, 1000);
+        old.counters[0].rx.unicast = Some(WRAP - 5);
+        new.counters[0].rx.unicast = Some(95);
+        let interval = Interval::between(&old, &new, Wide::default());
+        assert_eq!(interval.events, [""; 0]);
+        assert_eq!(interval.ports[0].rx.frames, Some(100));
+        assert_eq!(interval.ports[0].rx.mbps, Some(0.8));
     }
 
     #[test]
     fn cleared_counters_are_not_traffic() {
         let old = sample(0.0, 4_000_000_000, 900_000);
         let new = sample(10.0, 1000, 10);
-        let interval = Interval::between(&old, &new, false);
+        let interval = Interval::between(&old, &new, Wide::default());
         assert_eq!(interval.events, ["port 1: the counters were cleared"]);
         assert_eq!(interval.ports[0].rx.mbps, None);
         assert_eq!(interval.ports[0].rx.frames, Some(11));
@@ -571,7 +613,7 @@ mod tests {
             let mut new = sample(seconds, 1000, 10);
             new.uptime_s = Some(uptime);
             new.counters[0].rx.errors = Some(2);
-            let interval = Interval::between(&old, &new, false);
+            let interval = Interval::between(&old, &new, Wide::default());
             assert_eq!(interval.events.len(), 1, "{:?}", interval.events);
             assert!(interval.events[0].contains("restarted"));
             assert_eq!(interval.ports[0].rx.mbps, None);
@@ -579,7 +621,11 @@ mod tests {
         // The clocks drift a little.
         let mut new = sample(3600.0, 4_000_001_000, 900_010);
         new.uptime_s = Some(5000 + 3590);
-        assert!(Interval::between(&old, &new, false).events.is_empty());
+        assert!(
+            Interval::between(&old, &new, Wide::default())
+                .events
+                .is_empty()
+        );
     }
 
     #[test]
@@ -596,7 +642,7 @@ mod tests {
         new.macs = [(Mac::new([2, 0, 0, 0, 0, 9]), PortId::Physical(2))].into();
         new.firmware = None;
         new.mac = None;
-        let events = Interval::between(&old, &new, false).events;
+        let events = Interval::between(&old, &new, Wide::default()).events;
         for (text, count) in [
             ("1000 Mbps -> 100 Mbps", 1),
             ("02:00:00:00:00:01 -> 02:00:00:00:00:02", 1),

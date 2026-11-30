@@ -134,8 +134,8 @@ async fn read_counters_grow() {
         let first = switch.sample().await.unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
         let second = switch.sample().await.unwrap();
-        println!("{key}: more than 32 bits: {:?}", second.has_wide_counters());
-        let interval = Interval::between(&first, &second, false);
+        println!("{key}: more than 32 bits: {:?}", second.wide_counters());
+        let interval = Interval::between(&first, &second, second.wide_counters());
         println!("{key}: {:?}", interval.events);
         // This test itself is traffic.
         let own = switch.own_port().await.unwrap().unwrap();

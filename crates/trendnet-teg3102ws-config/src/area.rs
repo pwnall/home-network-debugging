@@ -495,12 +495,6 @@ const RSTP: &[Field] = &[
         Risk::Topology,
         "whether there is one device at the port",
     ),
-    field(
-        "enable",
-        Kind::OnOff,
-        Risk::Topology,
-        "whether the port takes part in spanning tree",
-    ),
 ];
 
 const LOOPS: &[Field] = &[field(
@@ -600,10 +594,10 @@ const CLI: &[Field] = &[
     field("sshEnable", Kind::OnOff, Risk::Inert, "SSH"),
 ];
 
-// The web page allows up to 10240, and the manual's chapter about the command line 9216.
+// Both switches had 10240, which the web page allows. The manual's chapter about the command line says 9216.
 const JUMBO: &[Field] = &[field(
     "frameSize",
-    number(1522, 9216),
+    number(1522, 10240),
     Risk::Reachability,
     "bytes of the largest frame",
 )];
@@ -771,7 +765,7 @@ impl Area {
     pub fn risk(self, field: &Field, value: &Value) -> Risk {
         match (self, field.name) {
             // The mesh is a physical loop, which only spanning tree keeps from being one for packets.
-            (Self::Stp | Self::Rstp, "enable") if *value == Value::Bool(false) => Risk::Dangerous,
+            (Self::Stp, "enable") if *value == Value::Bool(false) => Risk::Dangerous,
             _ => field.risk,
         }
     }
@@ -1048,7 +1042,7 @@ mod tests {
             (kind(Area::System, "deviceName"), ""),
             (kind(Area::System, "deviceName"), "two words"),
             (kind(Area::Storm, "broadcast"), "17"),
-            (kind(Area::Jumbo, "frameSize"), "10240"),
+            (kind(Area::Jumbo, "frameSize"), "10241"),
         ] {
             assert!(kind.parse(bad).is_err(), "{bad}");
         }
@@ -1064,7 +1058,6 @@ mod tests {
         };
         assert_eq!(risk(Area::Stp, "enable", json!(false)), Risk::Dangerous);
         assert_eq!(risk(Area::Stp, "enable", json!(true)), Risk::Topology);
-        assert_eq!(risk(Area::Rstp, "enable", json!(false)), Risk::Dangerous);
         assert_eq!(risk(Area::Eee, "enable", json!(false)), Risk::LinkReset);
         assert_eq!(risk(Area::System, "systemContact", json!("")), Risk::Inert);
     }

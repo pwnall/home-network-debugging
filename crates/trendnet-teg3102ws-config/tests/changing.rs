@@ -608,19 +608,17 @@ async fn the_port_of_this_computer_is_protected() {
 async fn turning_spanning_tree_off_needs_more_than_a_yes() {
     let fake = FakeSwitch::start().await;
     let mut switch = fake.client();
-    for (target, assignment) in [("stp", "enable=off"), ("rstp.1", "enable=off")] {
-        let attempt = changes(target, &[assignment]);
-        let error = switch.plan(&attempt, Consent::default()).await.unwrap_err();
-        assert!(matches!(error, Error::TooDangerous { .. }), "{error}");
-        let consent = Consent {
-            danger: true,
-            ..Consent::default()
-        };
-        assert_eq!(
-            switch.plan(&attempt, consent).await.unwrap().risk,
-            Risk::Dangerous
-        );
-    }
+    let attempt = changes("stp", &["enable=off"]);
+    let error = switch.plan(&attempt, Consent::default()).await.unwrap_err();
+    assert!(matches!(error, Error::TooDangerous { .. }), "{error}");
+    let consent = Consent {
+        danger: true,
+        ..Consent::default()
+    };
+    assert_eq!(
+        switch.plan(&attempt, consent).await.unwrap().risk,
+        Risk::Dangerous
+    );
     assert!(fake.state().changes().is_empty());
 }
 
@@ -1180,8 +1178,8 @@ async fn harm_to_another_port_ends_the_work() {
     fake.state().collateral = Some((
         "/stp/rstp".to_owned(),
         "9".to_owned(),
-        "enable".to_owned(),
-        json!(false),
+        "edgePortConf".to_owned(),
+        json!("No"),
     ));
     let error = switch.apply(&plan, pending(), |_| {}).await.unwrap_err();
     assert!(matches!(error, Error::Unasked { .. }), "{error}");
@@ -1190,7 +1188,7 @@ async fn harm_to_another_port_ends_the_work() {
         sent,
         [
             r#"PATCH /api/stp/rstp [{"pathCost":2,"portID":"1"}]"#,
-            r#"PATCH /api/stp/rstp [{"enable":true,"portID":"9"}]"#,
+            r#"PATCH /api/stp/rstp [{"edgePortConf":"Yes","portID":"9"}]"#,
             r#"PATCH /api/stp/rstp [{"pathCost":1,"portID":"1"}]"#,
         ]
     );
