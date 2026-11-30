@@ -208,7 +208,12 @@ async fn backup_is_repeatable() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let second = switch.backup().await.unwrap();
     println!("{} and {} bytes", first.len(), second.len());
-    assert!(first == second, "two backups differ without a change");
+    // The bytes differ, as the header has a time.
+    assert_eq!(
+        Switch::same_backup(&first, &second),
+        Some(true),
+        "two backups differ without a change"
+    );
 }
 
 fn stored(test: &str) -> PathBuf {

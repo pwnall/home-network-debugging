@@ -58,8 +58,9 @@ tool have the operations that are worth using.
   the settings. It also saves what others changed and did not want to keep.
 - `GET /api/system/config/backup` has the switch write its flash to a file, and returns a `backupURL`. Download it
   with the same token. It is a 64-byte header and a tar archive *(measured)*. It holds password data, so keep it out of
-  the repository. Compare a backup from before and after saving to see what it wrote. Whether two backups without a
-  change are the same is not known.
+  the repository. Compare a backup from before and after saving to see what it wrote. Two backups without a change
+  differ in the header and in the time of one file, and have the same files *(measured)*: `SNCSR.conf`, `passwd_j`,
+  `privil` and `users`.
 
 ### Jobs
 
@@ -95,8 +96,8 @@ How long jobs can take is not known.
   ports. Deleting is a `POST` to another path.
 - Some objects have to be complete (name and contact, LLDP, SSH and Telnet, storm control of a port, spanning tree).
   Others can be partial (ports, spanning tree of ports).
-- A change of a port is made field by field. A refused one can leave the first fields changed *(page: there is an error
-  code per field)*.
+- A change of a port is made field by field. A refused one leaves the first fields changed *(measured: a description
+  stayed, although the speed in the same request was refused with code 814)*.
 - That the switch leaves alone what a request for a port does not have is only known for the two cases in which the page
   leaves something out: isolation, and the settings for untagged frames *(page)*. Compare the rest of the area after each
   change.

@@ -63,6 +63,21 @@ async fn whether_the_flash_changed_can_be_checked() {
     set(&mut switch, "system", "systemContact=x").await;
     let saved = switch.save_to_flash(true).await.unwrap();
     assert_eq!(saved.flash_changed, Some(true));
+    // The bytes differ each time, and the settings do not.
+    let one = switch.backup().await.unwrap();
+    let other = switch.backup().await.unwrap();
+    assert_ne!(one, other);
+    assert_eq!(Switch::same_backup(&one, &other), Some(true));
+}
+
+#[tokio::test]
+async fn a_flash_that_is_not_understood_is_not_called_changed() {
+    let fake = FakeSwitch::start().await;
+    fake.state().strange_backups = true;
+    let mut switch = fake.client();
+    let error = switch.save_to_flash(true).await.unwrap_err();
+    assert!(matches!(error, Error::NotChecked { .. }), "{error}");
+    assert_eq!(fake.state().saves, 1);
 }
 
 #[tokio::test]

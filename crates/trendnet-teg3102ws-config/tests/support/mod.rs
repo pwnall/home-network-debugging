@@ -140,6 +140,10 @@ pub struct State {
     pub default_password: bool,
     /// The HTTP status of refusals. The web page only looks at the error code if it is not a success.
     pub refusal_status: u16,
+    /// How often the flash was packed. The real one is never packed into the same bytes twice.
+    pub backups: u8,
+    /// The flash is packed in an unknown way.
+    pub strange_backups: bool,
     /// The same for wrong passwords. A guess.
     pub wrong_password_status: u16,
     /// Answers changes at these paths with success, and ignores them.
@@ -495,6 +499,8 @@ impl State {
             timeout: json!(300),
             default_password: false,
             refusal_status: 400,
+            backups: 0,
+            strange_backups: false,
             wrong_password_status: 401,
             lies: BTreeSet::new(),
             refuses: BTreeMap::new(),
@@ -770,8 +776,16 @@ impl State {
             return Reply::Text(401, String::new());
         }
         if request.path == "/tmp/Config.conf" {
+            self.backups += 1;
             let saved = serde_json::to_string(&self.saved).unwrap();
-            return Reply::Bytes(format!("{saved}{}", self.saved_password).into_bytes());
+            let password = self.saved_password.clone();
+            return Reply::Bytes(match self.strange_backups {
+                true => format!("{}{saved}{password}", self.backups).into_bytes(),
+                false => pack(
+                    self.backups,
+                    &[("settings", &saved), ("password", &password)],
+                ),
+            });
         }
         if self.files_need_more {
             return Reply::Text(401, String::new());
@@ -1463,4 +1477,24 @@ async fn read_request(stream: &mut TcpStream) -> Option<Received> {
             .and_then(|value| value.strip_prefix("Bearer "))
             .map(str::to_owned),
     })
+}
+
+/// Packs files like the real switch: with a header that is never the same, and times that differ.
+fn pack(stamp: u8, files: &[(&str, &str)]) -> Vec<u8> {
+    let mut all = vec![stamp; 64];
+    for (name, contents) in files {
+        let mut entry = [0; 512];
+        entry[..name.len()].copy_from_slice(name.as_bytes());
+        entry[124..136].copy_from_slice(format!("{:011o}\0", contents.len()).as_bytes());
+        entry[136..148].copy_from_slice(format!("{stamp:011o}\0").as_bytes());
+        entry[148..156].fill(b' ');
+        let sum: u32 = entry.iter().map(|&byte| u32::from(byte)).sum();
+        entry[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        all.extend_from_slice(&entry);
+        let mut contents = contents.as_bytes().to_vec();
+        contents.resize(contents.len().next_multiple_of(512), 0);
+        all.extend_from_slice(&contents);
+    }
+    all.resize(all.len() + 1024, 0);
+    all
 }

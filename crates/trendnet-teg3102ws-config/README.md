@@ -251,6 +251,19 @@ the following, and the fake switch does what matters of it:
 *   The counters of sent BPDUs are 0 for ports 4, 8 and 9, which do send some. Do not rely on them.
 *   Ping by the switch once counted 6 answers to 4 requests. Other pings at the same time may be in it.
 
+**Changing** harmless settings works on the second switch. Tier 4 passes: the contact, the description of a port, a
+refused change that is rolled back, and a guarded change that is undone, with all settings compared from another
+session. The backup and the seven-minute test of a session pass, too.
+
+*   A refused change leaves its first part behind. The description was changed, although the same request had a speed
+    that the port does not have (HTTP status 400, code 814). The tool put it back.
+*   A session goes on for longer than its 300 seconds while it is used.
+*   Two backups of the same flash differ in the header and in the time of `passwd_j`, and their files are the same. So
+    `flash save --compare` compares the files.
+
+**Not tested:** links that are reset (EEE, speeds, frame size), spanning tree, cable tests, clearing counters, restarts,
+saving to flash, and changes of the password and the address. Neither was anything changed on the first switch.
+
 | Request | What is known |
 | :--- | :--- |
 | EEE | The same as the web page's and the earlier version's |
@@ -277,12 +290,12 @@ After new firmware, run tiers 2 and 3 first. They answer these questions again, 
 *   Does a second login end the first session, and does a logout end others?
 *   Are the counters wider than 32 bits? At 10 Gbps, 32 bits are full after three seconds.
 *   Are two snapshots without a change the same? What differs is a state that has to be left out.
-*   Are two backups without a change the same? `flash save --compare` is worthless otherwise.
+*   Do two backups without a change have the same files? `flash save --compare` fails otherwise.
 *   Is there a temperature sensor? Are there readings of the SFP+ modules?
 *   Does the switch use the Ethernet address that it calls its own as its spanning tree address? `health` does not
     rely on it.
 
-Not known until tier 4 or 5: whether a refused change leaves a part behind, how long jobs take, how long old settings
+Not known until tier 5: how long jobs take, how long old settings
 are shown, whether a change of one port's speed also changes its flow control, how much a cable test disturbs, whether
 sessions survive a change of the address, and whether a password can be changed like the web page does it. How a wrong
 password is answered should not be tried out. The tool treats an error code of 2600 to 2605 as certain, and everything
@@ -320,7 +333,7 @@ else as worth two more tries.
 | `src/client.rs`, `src/route.rs` | HTTP, logins, sessions, jobs, and the way to the switch |
 | `src/settings.rs` | Plans, changes, undoing, snapshots. Explains how the switch takes changes |
 | `src/guard.rs` | Undoing changes that do harm |
-| `src/flash.rs`, `src/store.rs` | Saving, and what runs remember |
+| `src/flash.rs`, `src/archive.rs`, `src/store.rs` | Saving, comparing what is in the flash, and what runs remember |
 | `src/actions.rs` | Tests, restarts, password, address |
 | `src/status/`, `src/monitor.rs`, `src/health.rs` | Typed views of areas, changes over time, judgement |
 | `src/config.rs` | `data/network.json` |

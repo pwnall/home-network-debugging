@@ -34,6 +34,7 @@
 
 pub mod actions;
 mod api;
+mod archive;
 pub mod area;
 pub mod client;
 pub mod config;

@@ -10,6 +10,7 @@
 use serde::Serialize;
 
 use crate::api::Request;
+use crate::archive;
 use crate::client::{Failure, Switch};
 use crate::error::{Error, Result};
 use crate::json::Lenient;
@@ -188,8 +189,12 @@ impl Switch {
             }
         }
         let flash_changed = match before {
-            Some(before) => match self.backup().await {
-                Ok(after) => Some(before != after),
+            Some(before) => match self
+                .backup()
+                .await
+                .and_then(|after| compare_flash(&before, &after))
+            {
+                Ok(changed) => Some(changed),
                 Err(error) => {
                     self.remember_saved(snapshot);
                     return Err(Error::NotChecked {
@@ -237,7 +242,8 @@ impl Switch {
 
     /// Downloads the contents of the flash, as the switch packs them. They have the password.
     ///
-    /// The switch writes a file for it, so this is not just reading.
+    /// The switch writes a file for it, so this is not just reading. Two backups of the same flash are not the same
+    /// bytes, see [`Switch::same_backup`].
     ///
     /// # Errors
     ///
@@ -262,6 +268,19 @@ impl Switch {
         }
         Ok(contents)
     }
+
+    /// Whether two backups have the same settings. `None` if that cannot be told.
+    #[must_use]
+    pub fn same_backup(one: &[u8], other: &[u8]) -> Option<bool> {
+        archive::differ(one, other).map(|differ| !differ)
+    }
+}
+
+fn compare_flash(before: &[u8], after: &[u8]) -> Result<bool> {
+    archive::differ(before, after).ok_or_else(|| Error::Answer {
+        what: "comparing the flash".to_owned(),
+        why: "the switch does not pack it as expected".to_owned(),
+    })
 }
 
 /// Whether a switch that is up for `uptime` seconds restarted after `then`.
