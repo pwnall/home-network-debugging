@@ -37,6 +37,9 @@ On all three wired adapters, IPv6 is off, and no DNS server or default route is 
 NetworkManager sets up by itself takes over: the gateway's port offers a better default route than WiFi, and
 its IPv6 router advertisements even attract the Nest units' own prefix.
 
+Use `crates/host-network` for the primary host's connections. `host-network health` checks all of the above, and
+`host-network apply` sets the wired adapters up as `data/network.json` says.
+
 ### Verified in November 2026
 
 * The gateway, its passthrough mode, and the four Nest units.

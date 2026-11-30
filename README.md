@@ -43,7 +43,9 @@ The tools need Rust 1.100.1 or later. `just check` is what every commit has to p
 known vulnerabilities in dependencies.
 
 * [`crates/att-bgw320-config`](crates/att-bgw320-config/README.md) - Monitors and configures the AT&T gateway.
+* [`crates/connection-check`](crates/connection-check/src/lib.rs) - Notices when a change breaks the connection. A library for the other tools.
 * [`crates/dev-runner`](crates/dev-runner/README.md) - Runs the other tools with packet capture privileges, without sudo.
+* [`crates/host-network`](crates/host-network/README.md) - Monitors and configures the primary host's own Ethernet and WiFi connections.
 * [`crates/meet-workload`](crates/meet-workload/README.md) - A synthetic Google Meet call, to measure the network without a real one.
 * [`crates/nest-wifi-pro-ethernet`](crates/nest-wifi-pro-ethernet/README.md) - A tool for detecting and analyzing packets from the Nest WiFi Pro.
 * [`crates/netgear-cm3000-config`](crates/netgear-cm3000-config/README.md) - A configuration utility for the previous ISP's Netgear cable modem.

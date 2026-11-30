@@ -666,7 +666,10 @@ mod tests {
         let c = collector(&dir);
         lock(&c.samples).push_back((
             1_003_300,
-            wifi::parse("Connected to 02:00:00:00:00:01 (on w)\n", ""),
+            Some(Link {
+                bssid: "02:00:00:00:00:01".into(),
+                ..Link::default()
+            }),
         ));
         let text = String::from_utf8(c.render(&record())).unwrap();
         let rows: Vec<serde_json::Value> = text

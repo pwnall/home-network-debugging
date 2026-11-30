@@ -11,9 +11,11 @@ use std::future::pending;
 use std::time::Duration;
 
 use connection_check::ConnectionCheck;
+use host_network::facts::Facts;
 use host_network::guard::UndoReason;
+use host_network::health::judge;
 use host_network::manager::{Applied, Storage};
-use host_network::{Change, Guard, Guarded, Manager, Settings};
+use host_network::{Change, Guard, Guarded, Layout, Manager, Settings};
 use tokio::net::TcpListener;
 
 const PROFILE: &str = "zz-test";
@@ -77,6 +79,31 @@ async fn read_adapters_and_profiles() {
     }
     for profile in manager.profiles().await.unwrap() {
         assert!(!profile.uuid.is_empty());
+    }
+}
+
+#[tokio::test]
+#[ignore = "reads this computer's configuration"]
+async fn read_everything() {
+    let facts = Facts::read(Layout::default()).await;
+    assert!(facts.unread.is_empty(), "{:?}", facts.unread);
+    assert!(facts.overview.is_some() && facts.dns.is_some());
+    assert!(!facts.adapters.is_empty() && !facts.routes.is_empty());
+    // NetworkManager and the kernel have to agree about the adapters that are in use.
+    for device in facts
+        .devices
+        .iter()
+        .filter(|device| device.active.is_some())
+    {
+        let adapter = facts.adapter(&device.interface);
+        assert!(
+            adapter.is_some(),
+            "{} is not in the kernel",
+            device.interface
+        );
+    }
+    for finding in judge(&facts) {
+        eprintln!("{:?} {}: {}", finding.severity, finding.area, finding.text);
     }
 }
 

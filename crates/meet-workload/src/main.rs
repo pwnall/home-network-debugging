@@ -106,7 +106,8 @@ fn main() -> Result<()> {
             let mut server = Server::bind(resolve(&listen)?, allow_public, true)?;
             if let Some(dir) = &collect {
                 if let Some(interface) = &wifi {
-                    wifi::read(interface).context("cannot run `iw`; leave out --wifi")?;
+                    wifi::read(interface)
+                        .context("cannot read the WiFi connection; leave out --wifi")?;
                 }
                 server.collect(dir, wifi)?;
             }
@@ -211,7 +212,7 @@ fn call(
     let profile = profile::by_name(profile)
         .with_context(|| format!("no profile {profile:?}; run `meet-workload profiles`"))?;
     if let Some(interface) = interface {
-        wifi::read(interface).context("cannot run `iw`; leave out --wifi")?;
+        wifi::read(interface).context("cannot read the WiFi connection; leave out --wifi")?;
     }
     let mut log = match log {
         Some(path) => {

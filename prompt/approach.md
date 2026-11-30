@@ -9,8 +9,9 @@ Follow these steps when diagnosing issues:
 3. **Consult Vendor Documentation:** Review relevant sections of the manuals located in `docs/*-manual/`.
 4. **Prioritize Custom Tools:** Prefer the provided Rust utilities over generic command-line networking tools (e.g., `tcpdump`, `curl`) when possible.
 5. **Extend Tools as Needed:** If a lower-level command-line tool is required, consider extending the corresponding Rust utility with the missing functionality. Validate that the new Rust implementation meets your requirements.
-6. **Measure Call Quality:** Use `crates/meet-workload` to reproduce and compare the quality of video calls, before and after each change.
-7. **Document Findings:** Continuously update the analysis documents as you uncover new information.
+6. **Check the Primary Host First:** Run `host-network health`. A measurement is worth nothing if packets take another way than you think.
+7. **Measure Call Quality:** Use `crates/meet-workload` to reproduce and compare the quality of video calls, before and after each change.
+8. **Document Findings:** Continuously update the analysis documents as you uncover new information.
 
 ## Privileged Tools
 
@@ -55,4 +56,5 @@ fix what cannot be reached any more. `crates/att-bgw320-config/README.md` has a 
    `docs/*-analysis.md`, and make the fake device do the same.
 8. **Ask the user** when a change is likely to need a rescue, and say what they would have to do. Missing
    out on an improvement is worse than asking for help now and then.
-9. **Keep captured data private.** It goes to `data/`, which is ignored by Git. Tests use made-up values.
+9. **Keep captured data private.** It goes to `data/`, which is ignored by Git as a whole. Tests use made-up
+   values.
