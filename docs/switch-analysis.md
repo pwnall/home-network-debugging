@@ -117,19 +117,21 @@ The Nest WiFi Pro relies on the **Spanning Tree Protocol (STP)** to detect wired
 
 #### Key Findings
 - **STP State**: If STP is disabled on the switch, the switch may drop 802.1D BPDUs instead of flooding them.
-- **BPDU Inspection**: Use `tcpdump -e -i <interface> stp` to see the source MAC addresses.
-  - If the source MAC belongs to the switch (`78:2d:7e...`), the switch is participating in STP.
-  - If the source MAC belongs to Google (`b8:7b:d4...`), the switch is transparently flooding BPDUs (or the Nest is the Root).
+- **BPDU Inspection**: Use `just nest-check <interface>`. It shows who sends BPDUs, and which root they name.
+  - If the source MAC belongs to the switch (`78:2d:7e...`), the switch is participating in STP. It then takes in
+    the BPDUs of others and sends its own, whoever the root is.
+  - If the source MAC belongs to Google (`b8:7b:d4...`), the switch is transparently flooding BPDUs, or the
+    cable goes directly to a Nest unit.
 - **Bridge Priority**: To force all Nest WiFi Pro units to use wired backhaul and avoid split-brain topologies, the switch priority must be set to the low value of **4096**.
 - **Recommendation**: To ensure Nest backhaul works seamlessly, **Enable STP** (preferably RSTP) on the switch, set the priority to `4096`, and configure all ports connected to Nest units as **Edge Ports** with Path Cost `1`.
 
 #### STP Port Blocking Issue
 In a mesh environment, Nest WiFi Pro units maintain a wireless backhaul while simultaneously attempting to establish a wired backhaul. This creates a physical loop that standard Spanning Tree algorithms will detect and block.
-- **Symptom**: Ports connected to secondary Nest units show as `Alternate/Discarding` in the `rstp-ports` output. This occurs because the secondary Nest units advertise a better Root Path Cost (via their wireless connection to the root bridge) than the default wired path cost from the switch (e.g., 20000 for 1G). As a result, the switch yields and blocks its ports.
+- **Symptom**: Ports connected to secondary Nest units show as `Alternate/Discarding`. This occurs because the secondary Nest units advertise a better Root Path Cost (via their wireless connection to the root bridge) than the default wired path cost from the switch (e.g., 20000 for 1G). As a result, the switch yields and blocks its ports.
 - **Solution**: 
   1. **Critical Step**: Artificially lower the wired Path Cost by setting the **Path Cost** to `1` on **ALL switch ports connected to any Nest WiFi unit** (both primary and secondary units). Because any Nest unit might win the STP Root Bridge election (e.g., due to lower priority or MAC address), setting all of them to `1` ensures that no matter which unit is Root, the switch always advertises a near-zero Root Path Cost to the other units. This guarantees the switch becomes the Designated or Root bridge for all links, forcing secondary Nest units to prefer the wired backhaul and block their wireless links.
-  2. Configure all ports on the switch connected to Nest units as **RSTP Edge Ports** (`adminEdge=true`). This ensures the switch ports rapidly transition to `Forwarding` without waiting for standard STP timers.
-- **Verification**: Run `cargo run -p trendnet-teg3102ws-config -- rstp-ports`. Ensure none of the Nest unit ports are in an `Alternate/Discarding` state. With the priority at `4096` the switch should be the Root Bridge, which has no `Root` port, so all Nest ports should be `Designated` (Forwarding). A `Root` port facing a Nest unit means the switch lost the election to that unit.
+  2. Configure all ports on the switch connected to Nest units as **RSTP Edge Ports** (`adminEdge=true`). This ensures the switch ports rapidly transition to `Forwarding` without waiting for standard STP timers. By the standard, that only holds until a BPDU arrives, and the units send one every 2 seconds. This was not tested here.
+- **Verification**: Look at the roles of the ports, with `trendnet-teg3102ws-config`. Ensure none of the Nest unit ports are in an `Alternate/Discarding` state. With the priority at `4096` the switch should be the Root Bridge, which has no `Root` port, so all Nest ports should be `Designated` (Forwarding). A `Root` port facing a Nest unit means the switch lost the election to that unit.
 
 ## Automation Tool: `trendnet-teg3102ws-config`
 
@@ -170,8 +172,11 @@ exists. Loopback Detection and IGMP Snooping were disabled.
 - **SSDP and ARP**: Packets from a Nest unit acting as the router were delivered through the switch.
 - **`eapPassthrough`**: Changing it made no difference to the `nest-check` results.
 
+These results are from an earlier version of `nest-check`, which only showed BPDUs that came from a Nest unit or
+named one as the root. The present one shows all of them, so it also confirms the good state.
+
 **Capture Duration**: When running diagnostic tools such as `nest-check` or manual captures, capture
-for at least 65 seconds. SSDP probes are emitted every 60 seconds.
+for at least 65 seconds, which is the default. SSDP announcements are emitted every 60 seconds.
 
 ## Reverse Engineering the Switch API
 
@@ -246,7 +251,7 @@ The switch supports Energy Efficient Ethernet (IEEE 802.3az). When enabled on a 
 
 **Keep EEE disabled on every port. It caused packet loss between the switch and the Nest WiFi Pro units.** An earlier version of this document recommended enabling it. It was on for ports 1-8 of both switches until November 2026.
 
-The loss was measured with unicast ARP probes from a wired host, five per second to each Nest unit. The EEE-on column is a two-minute sample and the EEE-off column a ten-minute one:
+The loss was measured with unicast ARP probes from a wired host, five per second to each Nest unit. No tool in this repository sends them yet. The EEE-on column is a two-minute sample and the EEE-off column a ten-minute one:
 
 | Link | EEE on | EEE off |
 |---|---|---|

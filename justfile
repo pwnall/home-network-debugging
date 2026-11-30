@@ -8,35 +8,20 @@ dev_runner_caps := "cap_net_raw+ep"
 # The runner only executes binaries under this workspace's target/, so build nowhere else.
 export CARGO_TARGET_DIR := justfile_directory() / "target"
 
-# libpcap's linker name ships in libpcap-dev. Without it, link against the runtime library
-# through a symlink, so that building never needs root.
-export LIBPCAP_LIBDIR := if path_exists("/usr/lib/x86_64-linux-gnu/libpcap.so") == "true" { "/usr/lib/x86_64-linux-gnu" } else { justfile_directory() / "target/libpcap-shim" }
-export LIBPCAP_VER := "1.10.0"
-
 # List the recipes.
 default:
     @just --list
 
-[private]
-_libpcap-shim:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    shim="{{justfile_directory()}}/target/libpcap-shim"
-    if [ "$LIBPCAP_LIBDIR" = "$shim" ]; then
-        mkdir -p "$shim"
-        ln -sfn /usr/lib/x86_64-linux-gnu/libpcap.so.0.8 "$shim/libpcap.so"
-    fi
-
 # Build every tool.
-build: _libpcap-shim
+build:
     cargo build --locked
 
 # Run every unit and integration test.
-test: _libpcap-shim
+test:
     cargo test --locked
 
 # What every commit has to pass: formatting, lints, tests, unused dependencies. Offline.
-check: _libpcap-shim
+check:
     cargo fmt --all --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
     cargo test --locked --workspace
@@ -100,10 +85,15 @@ dev-runner-check:
     [ "$(norm "$spec")" = "$(norm "{{dev_runner_caps}}")" ] || refuse "$path carries '$spec', expected '{{dev_runner_caps}}'"
     echo "dev-runner: blessed ($spec)" >&2
 
-# Analyze Nest WiFi Pro packets on an interface, for example: just nest-check eth0
-nest-check interface duration="65" *ARGS: dev-runner-check _libpcap-shim
+# Capture and sum up what Nest WiFi units send, for example: just nest-check eth0 --seconds 120
+nest-check interface="" *ARGS: dev-runner-check
     cargo build --locked -p nest-wifi-pro-ethernet
-    {{dev_runner}} target/debug/nest-check --interface {{interface}} --duration {{duration}} {{ARGS}}
+    {{dev_runner}} target/debug/nest-check capture {{interface}} {{ARGS}}
+
+# Test the Nest library against the real network: the router's status, and two captures of 65 seconds. Changes nothing.
+nest-test-read: dev-runner-check
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="{{justfile_directory()}}/{{dev_runner}}" \
+        cargo test --locked -p nest-wifi-pro-ethernet --test live -- --ignored --test-threads=1 --nocapture read_
 
 # Test the gateway library against the real gateway, without changing anything.
 gateway-test-read:

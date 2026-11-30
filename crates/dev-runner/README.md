@@ -7,7 +7,7 @@ every other target. Rebuilding a tool never asks for a password again.
 ```bash
 just bless-dev-runner    # Once, and again when this crate changes. Asks for a sudo password.
 just dev-runner-check    # Reports whether the installed copy is usable.
-.dev-bin/release/netdebug-dev-runner target/debug/nest-check --interface <interface>
+.dev-bin/release/netdebug-dev-runner target/debug/nest-check capture <interface>
 ```
 
 The grant is in `GRANTED` in `src/main.rs`, and in `dev_runner_caps` in the `justfile`. Keep both the

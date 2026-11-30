@@ -69,7 +69,7 @@ keys:
         * `ip` - local IPv4 address, in the switches' management subnet
     * `eth-switch2` - the adapter connected to the second switch, with the same keys as `eth-main`
     * `eth-gateway` - the adapter connected to the AT&T gateway, with the same keys. `ip` is in the gateway's
-      network
+      network. So `nest-check` judges captures from it by other rules
 
 * `switch` - object representing the primary Ethernet switch, with keys:
     * `ip` - IPv4 address accessible from the main Ethernet connection
@@ -80,6 +80,8 @@ keys:
 
 * `router` - object with keys:
     * `ip` - IPv4 address on the home network
+    * `leaves` - optional list of the other Nest units' IPv4 addresses, for `nest-check units`. They come from
+      DHCP, so they can change
 
 * `gateway` - object representing the AT&T gateway, with keys:
     * `ip` - IPv4 address, reached through `eth-gateway`, or by routing through the main router

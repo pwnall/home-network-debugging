@@ -100,7 +100,7 @@ Settings survive. Counters start over.
     it in the second drop, and get it back like this, which took 12 minutes after the web pages were back.
 *   The gateway's pages say that passthrough is on and show the public address, whether or not a device has
     it. `devices` shows the truth, and `att-bgw320-config health` compares them. So does the Nest router:
-    `wan.localIpAddress` in `http://192.168.86.1/api/v1/status`.
+    `nest-check units` shows whether its WAN address is public.
 
 ## Values
 
