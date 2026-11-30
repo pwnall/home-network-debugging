@@ -1,0 +1,18 @@
+[package]
+name = "connection-check"
+description = "Checks whether this computer's network connection works, and watches it during changes"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.54", features = ["macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

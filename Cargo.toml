@@ -2,6 +2,7 @@
 
 members = [
   "crates/att-bgw320-config",
+  "crates/connection-check",
   "crates/dev-runner",
   "crates/meet-workload",
   "crates/nest-wifi-pro-ethernet",

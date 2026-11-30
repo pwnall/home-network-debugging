@@ -7,11 +7,11 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use att_bgw320_config::actions::{NetworkTest, PingSummary, Prefer, Pressed, Reset, Step};
-use att_bgw320_config::guard::ConnectionCheck;
+use att_bgw320_config::guard::connection_checks;
 use att_bgw320_config::health::judge;
 use att_bgw320_config::monitor::Interval;
 use att_bgw320_config::page::{Risk, button_risk};
@@ -90,29 +90,7 @@ pub async fn run(session: Session, command: Command) -> Result<ExitCode> {
 
 /// Shows when parts of the connection go down and come back.
 pub async fn connection(host: &str, seconds: Option<u64>, json: bool) -> Result<()> {
-    let (sender, mut changes) = tokio::sync::mpsc::unbounded_channel();
-    for check in ConnectionCheck::defaults(host) {
-        let sender = sender.clone();
-        // One task per part, so that a slow one does not hide the others.
-        tokio::spawn(async move {
-            let mut known: Option<(bool, Instant)> = None;
-            let mut ticks = tokio::time::interval(CONNECTION_POLL);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticks.tick().await;
-                let began = Instant::now();
-                let up = check.works().await;
-                if known.is_some_and(|(before, _)| before == up) {
-                    continue;
-                }
-                let lasted = known.map(|(_, since)| began - since);
-                known = Some((up, began));
-                if sender.send((check.name.clone(), up, lasted)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
+    let mut changes = connection_check::follow(connection_checks(host), CONNECTION_POLL);
     let mut stop = std::pin::pin!(stop_signal()?);
     let limit = async {
         match seconds {
@@ -122,12 +100,12 @@ pub async fn connection(host: &str, seconds: Option<u64>, json: bool) -> Result<
     };
     let mut limit = std::pin::pin!(limit);
     loop {
-        let (name, up, lasted) = tokio::select! {
+        let change = tokio::select! {
             Some(change) = changes.recv() => change,
             () = &mut limit => return Ok(()),
             () = &mut stop => return Ok(()),
         };
-        print::connection_change(&name, up, lasted, json);
+        print::connection_change(&change.name, change.up, change.lasted, json);
     }
 }
 

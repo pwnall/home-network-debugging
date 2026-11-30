@@ -427,7 +427,7 @@ fn quick_guard(probe: Probe) -> Guard {
 #[tokio::test]
 async fn guarded_changes_are_kept_while_the_connection_works() {
     let fake = FakeGateway::start().await;
-    let guard = quick_guard(Probe::Tcp(*fake.server.address()));
+    let guard = quick_guard(Probe::tcp(*fake.server.address()));
     let result = fake
         .client()
         .apply_guarded(
@@ -452,7 +452,7 @@ async fn guarded_changes_are_undone_when_the_connection_breaks() {
     let fake = FakeGateway::start().await;
     let before = fake.state().settings.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let guard = quick_guard(Probe::Tcp(listener.local_addr().unwrap()));
+    let guard = quick_guard(Probe::tcp(listener.local_addr().unwrap()));
     let mut listener = Some(listener);
     let result = fake
         .client()
@@ -493,7 +493,7 @@ async fn guarded_changes_are_undone_when_the_connection_breaks() {
 #[tokio::test]
 async fn guarded_changes_are_undone_when_told_to_stop() {
     let fake = FakeGateway::start().await;
-    let mut guard = quick_guard(Probe::Tcp(*fake.server.address()));
+    let mut guard = quick_guard(Probe::tcp(*fake.server.address()));
     guard.hold = Duration::from_secs(60);
     let result = fake
         .client()
@@ -516,7 +516,7 @@ async fn guarded_changes_are_undone_when_told_to_stop() {
 #[tokio::test]
 async fn guards_that_are_stopped_early_change_nothing() {
     let fake = FakeGateway::start().await;
-    let guard = quick_guard(Probe::Tcp(*fake.server.address()));
+    let guard = quick_guard(Probe::tcp(*fake.server.address()));
     let result = fake
         .client()
         .apply_guarded(
@@ -546,7 +546,7 @@ async fn guards_that_are_stopped_early_change_nothing() {
 async fn guards_try_again_when_the_gateway_refuses_to_undo() {
     let fake = FakeGateway::start().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let guard = quick_guard(Probe::Tcp(listener.local_addr().unwrap()));
+    let guard = quick_guard(Probe::tcp(listener.local_addr().unwrap()));
     let mut listener = Some(listener);
     let result = fake
         .client()
@@ -581,7 +581,7 @@ async fn guards_try_again_when_the_gateway_refuses_to_undo() {
 async fn guards_undo_changes_that_fail_halfway() {
     let fake = FakeGateway::start().await;
     let before = fake.state().settings.clone();
-    let guard = quick_guard(Probe::Tcp(*fake.server.address()));
+    let guard = quick_guard(Probe::tcp(*fake.server.address()));
     // Stored, but the settings can neither be read back nor changed for a while.
     fake.state().locks_out_after_save = true;
     let mut failures = 0;
@@ -621,7 +621,7 @@ async fn guards_undo_changes_that_fail_halfway() {
 #[tokio::test]
 async fn nothing_is_changed_if_there_is_no_connection_to_guard() {
     let fake = FakeGateway::start().await;
-    let guard = quick_guard(Probe::Tcp("127.0.0.1:1".parse().unwrap()));
+    let guard = quick_guard(Probe::tcp("127.0.0.1:1".parse().unwrap()));
     let error = fake
         .client()
         .apply_guarded(

@@ -237,7 +237,7 @@ async fn write_guarded_change_is_undone() {
         retry: Duration::from_secs(10),
         checks: vec![ConnectionCheck {
             name: "test".to_owned(),
-            probes: vec![Probe::Tcp(listener.local_addr().unwrap())],
+            probes: vec![Probe::tcp(listener.local_addr().unwrap())],
         }],
     };
     let mut listener = Some(listener);

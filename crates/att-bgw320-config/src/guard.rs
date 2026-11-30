@@ -8,21 +8,21 @@
 
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::net::{TcpStream, lookup_host};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep};
+
+pub use connection_check::{ConnectionCheck, Probe, WatchReport};
+use connection_check::{watch, working};
 
 use crate::client::Gateway;
 use crate::error::{Aftermath, Error, Result};
 use crate::page::Page;
 use crate::settings::{Applied, Change, PageSettings};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// How long to keep trying to put old settings back.
 const ROLLBACK_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// How often the gateway can refuse to have them back.
@@ -41,97 +41,18 @@ pub struct Guard {
     pub checks: Vec<ConnectionCheck>,
 }
 
-/// Something that works while the connection is good.
-#[derive(Debug, Clone)]
-pub struct ConnectionCheck {
-    /// What is checked.
-    pub name: String,
-    /// How it is checked. One that works is enough.
-    pub probes: Vec<Probe>,
-}
-
-/// One attempt to use the network.
-#[derive(Debug, Clone)]
-pub enum Probe {
-    /// Opens a TCP connection to an address.
-    Tcp(SocketAddr),
-    /// Looks up a new name in a domain that has addresses for every name. Other names would be answered
-    /// from a cache, without using the network.
-    LookupIn(String),
-}
-
-impl Probe {
-    /// Whether the network can be used in this way right now.
-    pub async fn works(&self) -> bool {
-        let attempt = async {
-            match self {
-                Self::Tcp(address) => TcpStream::connect(address).await.is_ok(),
-                // The dot at the end keeps the local network's domain out.
-                Self::LookupIn(domain) => lookup_host(format!("{}.{domain}.:443", fresh_label()))
-                    .await
-                    .is_ok_and(|mut addresses| addresses.next().is_some()),
-            }
-        };
-        timeout(PROBE_TIMEOUT, attempt).await.unwrap_or(false)
-    }
-}
-
-/// A name that nobody looked up before.
-fn fresh_label() -> String {
-    use std::hash::{BuildHasher, RandomState};
-    format!("guard-{:016x}", RandomState::new().hash_one(0))
-}
-
-impl ConnectionCheck {
-    /// Whether any of the probes works.
-    pub async fn works(&self) -> bool {
-        for probe in &self.probes {
-            if probe.works().await {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// The gateway, and the Internet over IPv4, IPv6 and by name.
-    #[must_use]
-    pub fn defaults(gateway: &str) -> Vec<Self> {
-        let tcp = |addresses: &[&str]| -> Vec<Probe> {
-            addresses
-                .iter()
-                .filter_map(|address| address.parse().ok().map(Probe::Tcp))
-                .collect()
-        };
-        let mut checks = Vec::new();
-        let gateway = if gateway.parse::<SocketAddr>().is_ok() {
-            gateway.to_owned()
-        } else {
-            format!("{gateway}:80")
-        };
-        checks.push(Self {
-            name: "gateway".to_owned(),
-            probes: tcp(&[&gateway]),
-        });
-        checks.push(Self {
-            name: "IPv4".to_owned(),
-            probes: tcp(&["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443"]),
-        });
-        checks.push(Self {
-            name: "IPv6".to_owned(),
-            probes: tcp(&[
-                "[2606:4700:4700::1111]:443",
-                "[2001:4860:4860::8888]:443",
-                "[2620:fe::fe]:443",
-            ]),
-        });
-        checks.push(Self {
-            name: "DNS".to_owned(),
-            probes: ["github.io", "blogspot.com", "wordpress.com"]
-                .map(|domain| Probe::LookupIn(domain.to_owned()))
-                .to_vec(),
-        });
-        checks
-    }
+/// The gateway, and the Internet over IPv4, IPv6 and by name.
+#[must_use]
+pub fn connection_checks(gateway: &str) -> Vec<ConnectionCheck> {
+    let address = gateway.parse::<SocketAddr>().ok().or_else(|| {
+        let address: IpAddr = gateway.parse().ok()?;
+        Some(SocketAddr::new(address, 80))
+    });
+    let device = address.map(|address| ConnectionCheck::device("gateway", address, None));
+    device
+        .into_iter()
+        .chain(ConnectionCheck::internet())
+        .collect()
 }
 
 impl Guard {
@@ -149,20 +70,9 @@ impl Guard {
             hold: Duration::from_secs(hold),
             grace: Duration::from_secs(45),
             retry: Duration::from_secs(10),
-            checks: ConnectionCheck::defaults(host),
+            checks: connection_checks(host),
         }
     }
-}
-
-/// What became of a guarded change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct GuardReport {
-    /// What worked before the change, and was watched.
-    pub watched: Vec<String>,
-    /// How often the connection was checked.
-    pub rounds: u32,
-    /// How many of these found something broken.
-    pub failed_rounds: u32,
 }
 
 /// Why a guarded change was undone.
@@ -192,7 +102,7 @@ impl fmt::Display for UndoReason {
 #[non_exhaustive]
 pub enum Guarded {
     /// The change was made, and the connection survived it.
-    Kept(Applied, GuardReport),
+    Kept(Applied, WatchReport),
     /// The change had to be undone. `outcome` says whether that worked.
     Undone {
         /// Why.
@@ -200,7 +110,7 @@ pub enum Guarded {
         /// What the settings are now.
         outcome: Aftermath,
         /// What was seen before.
-        report: GuardReport,
+        report: WatchReport,
     },
 }
 
@@ -232,22 +142,14 @@ impl Gateway {
             });
         }
         let mut stop = pin!(stop);
-        let mut report = GuardReport {
-            watched: Vec::new(),
-            rounds: 0,
-            failed_rounds: 0,
-        };
+        let mut report = WatchReport::default();
         let prepare = async {
-            let mut checks = Vec::new();
-            for check in &guard.checks {
-                if check.works().await {
-                    checks.push(check.clone());
-                } else {
-                    progress(&format!(
-                        "{} does not work, so it is not watched",
-                        check.name
-                    ));
-                }
+            let (checks, broken) = working(&guard.checks).await;
+            for check in broken {
+                progress(&format!(
+                    "{} does not work, so it is not watched",
+                    check.name
+                ));
             }
             (checks, self.settings(page).await)
         };
@@ -288,7 +190,7 @@ impl Gateway {
             report.watched.join(", "),
             guard.hold.as_secs()
         ));
-        let watch = watch(&checks, guard, &mut report, &mut progress);
+        let watch = watch(&checks, guard.hold, guard.grace, &mut report, &mut progress);
         let failure = tokio::select! {
             biased;
             () = &mut stop => Some(UndoReason::Stopped),
@@ -331,118 +233,20 @@ impl Gateway {
     }
 }
 
-/// Watches the connection. Returns why the change has to be undone, if it has to be.
-async fn watch(
-    checks: &[ConnectionCheck],
-    guard: &Guard,
-    report: &mut GuardReport,
-    progress: &mut impl FnMut(&str),
-) -> Option<String> {
-    let start = Instant::now();
-    let mut last_good = start;
-    loop {
-        let mut broken = Vec::new();
-        for check in checks {
-            if !check.works().await {
-                broken.push(check.name.as_str());
-            }
-        }
-        report.rounds += 1;
-        if broken.is_empty() {
-            if last_good != start && last_good.elapsed() > PROBE_INTERVAL * 2 {
-                progress("everything works again");
-            }
-            last_good = Instant::now();
-            if start.elapsed() >= guard.hold {
-                return None;
-            }
-        } else {
-            report.failed_rounds += 1;
-            progress(&format!("not working: {}", broken.join(", ")));
-            if last_good.elapsed() >= guard.grace {
-                return Some(format!(
-                    "{} did not work for {} s",
-                    broken.join(", "),
-                    last_good.elapsed().as_secs()
-                ));
-            }
-        }
-        sleep(PROBE_INTERVAL.min(guard.hold)).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
-
-    fn check(address: SocketAddr) -> ConnectionCheck {
-        ConnectionCheck {
-            name: "test".to_owned(),
-            probes: vec![Probe::Tcp(address)],
-        }
-    }
-
-    fn report() -> GuardReport {
-        GuardReport {
-            watched: Vec::new(),
-            rounds: 0,
-            failed_rounds: 0,
-        }
-    }
-
-    #[tokio::test]
-    async fn one_working_probe_is_enough() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let mut check = check("127.0.0.1:1".parse().unwrap());
-        assert!(!check.works().await);
-        check.probes.push(Probe::Tcp(address));
-        assert!(check.works().await);
-    }
-
-    #[tokio::test]
-    async fn a_good_connection_survives_the_watch() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let guard = Guard {
-            hold: Duration::from_millis(50),
-            grace: Duration::ZERO,
-            retry: Duration::ZERO,
-            checks: Vec::new(),
-        };
-        let checks = [check(listener.local_addr().unwrap())];
-        let mut report = report();
-        assert_eq!(watch(&checks, &guard, &mut report, &mut |_| ()).await, None);
-        assert!(report.rounds >= 2);
-        assert_eq!(report.failed_rounds, 0);
-    }
-
-    #[tokio::test]
-    async fn a_broken_connection_ends_the_watch_after_the_grace_time() {
-        let guard = Guard {
-            hold: Duration::from_millis(50),
-            grace: Duration::from_millis(100),
-            retry: Duration::ZERO,
-            checks: Vec::new(),
-        };
-        let checks = [check("127.0.0.1:1".parse().unwrap())];
-        let mut report = report();
-        let reason = watch(&checks, &guard, &mut report, &mut |_| ()).await;
-        assert!(reason.unwrap().starts_with("test did not work"));
-        assert!(report.failed_rounds >= 2);
-    }
 
     #[test]
-    fn looked_up_names_are_new() {
-        assert_ne!(fresh_label(), fresh_label());
-    }
-
-    #[test]
-    fn every_default_probe_is_usable() {
-        for host in ["192.0.2.1", "127.0.0.1:8080"] {
-            let checks = ConnectionCheck::defaults(host);
-            let counts: Vec<_> = checks.iter().map(|check| check.probes.len()).collect();
-            assert_eq!(counts, [1, 3, 3, 3]);
+    fn the_gateway_and_the_internet_are_watched() {
+        for (host, port) in [("192.0.2.1", 80), ("127.0.0.1:8080", 8080)] {
+            let checks = connection_checks(host);
+            let names: Vec<_> = checks.iter().map(|check| check.name.as_str()).collect();
+            assert_eq!(names, ["gateway", "IPv4", "IPv6", "DNS"]);
+            let Probe::Tcp { address, .. } = &checks[0].probes[0] else {
+                panic!("{:?}", checks[0]);
+            };
+            assert_eq!(address.port(), port);
         }
     }
 
