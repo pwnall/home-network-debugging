@@ -76,7 +76,8 @@ impl<'de> Deserialize<'de> for MacAddress {
 pub struct Cidr {
     /// The address. The bits after the prefix can be anything.
     pub address: IpAddr,
-    /// How many bits name the network.
+    /// How many bits name the network. Not more than the address has, if it comes from [`Cidr::new`]. All of
+    /// them, if it is more.
     pub prefix: u8,
 }
 
@@ -99,17 +100,26 @@ impl Cidr {
     pub fn network(&self) -> Self {
         let address = match self.address {
             IpAddr::V4(address) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix));
+                let mask = u32::MAX.checked_shl(32_u32.saturating_sub(self.prefix.into()));
                 IpAddr::V4(Ipv4Addr::from_bits(address.to_bits() & mask.unwrap_or(0)))
             }
             IpAddr::V6(address) => {
-                let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix));
+                let mask = u128::MAX.checked_shl(128_u32.saturating_sub(self.prefix.into()));
                 IpAddr::V6(Ipv6Addr::from_bits(address.to_bits() & mask.unwrap_or(0)))
             }
         };
         Self {
             address,
             prefix: self.prefix,
+        }
+    }
+
+    /// Whether the prefix is as long as the address, so that the network has no other address.
+    #[must_use]
+    pub const fn is_host(&self) -> bool {
+        match self.address {
+            IpAddr::V4(_) => self.prefix >= 32,
+            IpAddr::V6(_) => self.prefix >= 128,
         }
     }
 
@@ -209,6 +219,23 @@ mod tests {
         let (small, large) = (cidr("192.0.2.64/26"), cidr("192.0.2.0/24"));
         assert!(small.overlaps(&large) && large.overlaps(&small));
         assert!(!small.overlaps(&cidr("192.0.2.0/26")));
+    }
+
+    #[test]
+    fn impossible_prefixes_are_not_worked_with() {
+        let address = "192.0.2.1".parse().unwrap();
+        assert_eq!(Cidr::new(address, 33), None);
+        let wrong = Cidr {
+            address,
+            prefix: 33,
+        };
+        assert_eq!(wrong.network().address, address);
+        let address = "2001:db8::1".parse().unwrap();
+        let wrong = Cidr {
+            address,
+            prefix: 129,
+        };
+        assert_eq!(wrong.network().address, address);
     }
 
     #[test]

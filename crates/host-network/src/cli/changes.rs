@@ -1,107 +1,155 @@
 //! Commands that change something.
 
-use std::cell::Cell;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result, bail};
-use host_network::kernel::{Kernel, Scope};
-use host_network::layout::Plan;
-use host_network::manager::{Profile, Storage};
-use host_network::profile::PropertyDiff;
-use host_network::wifi::Wifi;
-use host_network::{Change, Error, Guard, Guarded, Manager, Settings, Snapshot};
+use anyhow::{Result, bail};
+use host_network::effect::Expectation;
+use host_network::kernel::Kernel;
+use host_network::layout::{Plan, Port};
+use host_network::manager::{ActiveProfile, Device, DeviceState, Profile, Storage};
+use host_network::snapshot::SnapshotDiff;
+use host_network::{Change, Error, Manager, Settings, Snapshot};
 
-use super::commands::{connection_checks, stop_signal};
-use super::{ChangeArgs, Command, Context, ProfilesCommand, WifiCommand, print};
-
-/// How many files with earlier profiles are kept.
-const KEPT: usize = 20;
+use super::output::date_and_time;
+use super::session::{
+    CHANGE, Made, RESTORE, Session, Wanted, in_session, newest_file, read_snapshot,
+    state_directory, write_private,
+};
+use super::{Command, Context, ProfilesCommand, UNWATCHED, WifiCommand, print};
 
 pub async fn run(context: &Context, command: Command) -> Result<ExitCode> {
     let manager = Manager::connect().await?;
     match command {
-        Command::Apply { roles, change } => return apply(context, &manager, &roles, &change).await,
+        Command::Apply { roles, change } => {
+            in_session(context, &manager, &change, CHANGE, async |session| {
+                apply(session, &roles).await
+            })
+            .await
+        }
         Command::Set {
             profile,
             settings,
             temporary,
             change,
         } => {
-            return set(context, &manager, &profile, &settings, temporary, &change).await;
+            in_session(context, &manager, &change, CHANGE, async |session| {
+                let profile = find(context, &manager, &profile).await?;
+                if temporary {
+                    set_temporarily(session, &profile, &settings).await
+                } else {
+                    set(session, profile, &settings).await
+                }
+            })
+            .await
         }
         Command::Use {
             profile,
             interface,
             change,
         } => {
-            let profile = manager.profile(&profile).await?;
-            let interface = interface.map(|name| context.interface(&name));
-            let interface = match interface.as_deref().or(profile.settings.interface()) {
-                Some(interface) => interface.to_owned(),
-                None => bail!(
-                    "{:?} is not for one adapter, so --interface has to name it",
-                    profile.id
-                ),
-            };
-            let what = format!("use {:?} on {interface}", profile.id);
-            let profile = Box::new(profile);
-            let wanted = Change::Activate { profile, interface };
-            return make(context, &manager, &what, &wanted, &[], &change).await;
+            in_session(context, &manager, &change, CHANGE, async |session| {
+                use_profile(session, &profile, interface.as_deref()).await
+            })
+            .await
         }
         Command::Disconnect { adapter, change } => {
-            let interface = context.interface(&adapter);
-            let what = format!("take {interface} down");
-            manager.device(&interface).await?;
-            let wanted = Change::Disconnect { interface };
-            return make(context, &manager, &what, &wanted, &[], &change).await;
+            in_session(context, &manager, &change, CHANGE, async |session| {
+                disconnect(session, &adapter).await
+            })
+            .await
         }
         Command::Wifi(WifiCommand::Use { network, change }) => {
-            return use_network(context, &manager, &network, &change).await;
+            in_session(context, &manager, &change, CHANGE, async |session| {
+                use_network(session, &network).await
+            })
+            .await
+        }
+        Command::Profiles(ProfilesCommand::Restore { file, last, change }) => {
+            in_session(context, &manager, &change, RESTORE, async |session| {
+                let file = match file {
+                    Some(file) => file,
+                    None if last => newest_file(&state_directory()?)?,
+                    None => bail!("there is no file to restore"),
+                };
+                restore(session, &file).await
+            })
+            .await
         }
         Command::Wifi(WifiCommand::On) => {
-            manager.set_wifi_enabled(true).await?;
-            print::done(context.json, "WiFi is on.")?;
+            in_session(context, &manager, &UNWATCHED, CHANGE, async |session| {
+                turn_wifi(session, true).await;
+                Ok(())
+            })
+            .await
         }
         Command::Wifi(WifiCommand::Off { yes }) => {
             if !yes {
                 bail!("this can cut this computer off. Add --yes to do it");
             }
-            manager.set_wifi_enabled(false).await?;
-            print::done(context.json, "WiFi is off.")?;
+            in_session(context, &manager, &UNWATCHED, CHANGE, async |session| {
+                turn_wifi(session, false).await;
+                Ok(())
+            })
+            .await
         }
-        Command::Profiles(command) => return profiles(context, &manager, command).await,
+        Command::Profiles(ProfilesCommand::Delete { profile, yes }) => {
+            in_session(context, &manager, &UNWATCHED, CHANGE, async |session| {
+                delete(session, &profile, yes).await
+            })
+            .await
+        }
+        Command::Profiles(command) => profiles(context, &manager, command).await,
         other => bail!("{other:?} changes nothing"),
     }
-    Ok(ExitCode::SUCCESS)
 }
 
-/// Finds a profile by its name, or by the adapter or role that uses it.
+/// Finds a profile by the role that it is used for, by its own name, or by the adapter that uses it.
 async fn find(context: &Context, manager: &Manager, name: &str) -> Result<Profile> {
+    // Profiles that were made for a role have its name, and can be for another adapter by now.
+    let mut ports = context.layout.ports.iter();
+    if let Some(port) = ports.find(|port| port.role == name) {
+        let device = manager.device(&port.interface).await?;
+        return used_by(manager, device).await;
+    }
     let error = match manager.profile(name).await {
         Err(error @ Error::NoSuchProfile(_)) => error,
         found => return Ok(found?),
     };
-    let interface = context.interface(name);
-    let Ok(device) = manager.device(&interface).await else {
-        bail!(error);
-    };
-    match device.active {
-        Some(active) => Ok(manager.profile(&active.uuid).await?),
-        None => bail!("{interface} does not use a profile"),
+    match manager.device(name).await {
+        Err(Error::NoSuchAdapter(_)) => bail!(error),
+        device => used_by(manager, device?).await,
     }
 }
 
-async fn apply(
-    context: &Context,
-    manager: &Manager,
-    roles: &[String],
-    args: &ChangeArgs,
-) -> Result<ExitCode> {
+/// Finds a profile by its own name or UUID. If the name also is a role, the profile has to be for the role's
+/// adapter, as it is not clear what is meant otherwise.
+async fn find_named(context: &Context, manager: &Manager, name: &str) -> Result<Profile> {
+    let profile = manager.profile(name).await?;
+    let mut ports = context.layout.ports.iter();
+    let Some(port) = ports.find(|port| port.role == name) else {
+        return Ok(profile);
+    };
+    match profile.settings.interface() {
+        Some(other) if other != port.interface => bail!(
+            "the profile {name:?} is for {other}, but {name} is the role of {}. Use the UUID, {}",
+            port.interface,
+            profile.uuid
+        ),
+        _ => Ok(profile),
+    }
+}
+
+async fn used_by(manager: &Manager, device: Device) -> Result<Profile> {
+    match device.active {
+        Some(active) => Ok(manager.profile(&active.uuid).await?),
+        None => bail!("{} does not use a profile", device.interface),
+    }
+}
+
+async fn apply(session: &mut Session<'_>, roles: &[String]) -> Result<()> {
+    let context = session.context;
     let mut ports = Vec::new();
     for role in roles {
         match context.layout.port(role) {
@@ -112,114 +160,208 @@ async fn apply(
     if roles.is_empty() {
         ports.extend(&context.layout.ports);
     }
-    let mut code = ExitCode::SUCCESS;
+    if ports.is_empty() {
+        session.note("The configuration file has no adapters to set up.");
+    }
     for port in ports {
-        let devices = manager.devices().await?;
-        let device = devices
-            .iter()
-            .find(|device| device.interface == port.interface);
-        let applied = match device {
-            Some(device) if device.active.is_some() => {
-                Some(manager.applied(&port.interface).await?.0)
+        match apply_port(session, port).await {
+            Ok(Made::End) => break,
+            Ok(_) => {}
+            Err(error) => {
+                let error = super::session::chain(&error);
+                session.problem(format!("{}: {error}.", port.role));
             }
-            _ => None,
+        }
+    }
+    Ok(())
+}
+
+async fn apply_port(session: &mut Session<'_>, port: &Port) -> Result<Made> {
+    let present = Present::read(session.manager, port).await?;
+    let plan = present.plan(port)?;
+    if let Plan::Nothing | Plan::Apply { .. } = plan
+        && let Some(rival) = present.rival(port)
+    {
+        session.note(format!(
+            "{}: the profile {:?} has a higher priority, so it is used after a restart.",
+            port.role, rival.id
+        ));
+    }
+    let link = present.has_link();
+    match Step::of(port, plan, link)? {
+        Step::Nothing => {
+            session.note(format!("{} is as it should be.", port.role));
+            Ok(Made::Yes)
+        }
+        Step::Impossible(why) => {
+            session.problem(format!("{}: {why}.", port.role));
+            Ok(Made::No)
+        }
+        Step::Make(wanted) => {
+            let made = session.make(wanted).await?;
+            if made == Made::Yes && !link {
+                let (role, interface) = (&port.role, &port.interface);
+                session.problem(format!(
+                    "{role}: {interface} has no link. Its profile is used when there is a cable."
+                ));
+            }
+            Ok(made)
+        }
+    }
+}
+
+/// What there is of a port.
+struct Present {
+    device: Option<Device>,
+    profiles: Vec<Profile>,
+    /// The settings that the adapter has, if it is in use.
+    applied: Option<Settings>,
+    /// What the kernel has that a port must not have, or the other way around.
+    wrong: Vec<String>,
+}
+
+impl Present {
+    async fn read(manager: &Manager, port: &Port) -> Result<Self> {
+        let devices = manager.devices().await?.into_iter();
+        let mut devices = devices.filter(|device| device.interface == port.interface);
+        let mut present = Self {
+            device: devices.next(),
+            profiles: manager.profiles().await?,
+            applied: None,
+            wrong: Vec::new(),
         };
-        let profiles = manager.profiles().await?;
-        let interface = port.interface.clone();
-        let (change, diffs) = match port.plan(device, &profiles, applied.as_ref())? {
-            Plan::Nothing => {
-                print::done(context.json, &format!("{} is as it should be.", port.role))?;
-                continue;
-            }
+        if present.active().is_some() {
+            present.applied = Some(manager.applied(&port.interface).await?.0);
+            present.wrong = wrong(port).await?;
+        }
+        Ok(present)
+    }
+
+    fn plan(&self, port: &Port) -> Result<Plan> {
+        let (device, applied) = (self.device.as_ref(), self.applied.as_ref());
+        Ok(port.plan(device, &self.profiles, applied, &self.wrong)?)
+    }
+
+    fn active(&self) -> Option<&ActiveProfile> {
+        self.device.as_ref()?.active.as_ref()
+    }
+
+    fn has_link(&self) -> bool {
+        let device = self.device.as_ref();
+        device.is_some_and(|device| device.state != DeviceState::Unavailable)
+    }
+
+    /// A profile that NetworkManager prefers to the one that the port uses.
+    fn rival(&self, port: &Port) -> Option<&Profile> {
+        let active = self.active()?;
+        let mut profiles = self.profiles.iter();
+        let right = profiles.find(|profile| profile.uuid == active.uuid)?;
+        port.rival(self.device.as_ref()?, right, &self.profiles)
+    }
+}
+
+async fn wrong(port: &Port) -> Result<Vec<String>> {
+    let kernel = Kernel::open()?;
+    let adapter = match kernel.adapter(&port.interface).await {
+        // Then there is nothing to say about it.
+        Err(Error::NoSuchAdapter(_)) => return Ok(Vec::new()),
+        adapter => adapter?,
+    };
+    let routes = kernel.routes().await?;
+    Ok(Expectation::port(port)?.missing(Some(&adapter), &routes, None))
+}
+
+/// What to do for a port.
+enum Step {
+    Nothing,
+    Impossible(String),
+    Make(Wanted),
+}
+
+impl Step {
+    /// Without a link, profiles can only be stored.
+    fn of(port: &Port, plan: Plan, link: bool) -> Result<Self> {
+        let interface = &port.interface;
+        let activate_on = link.then(|| interface.clone());
+        let mut what = format!("set up {} ({interface})", port.role);
+        let mut expectation = None;
+        let change = match plan {
+            Plan::Nothing => return Ok(Self::Nothing),
             Plan::NoAdapter => {
-                print::note!("{}: there is no adapter {interface}.", port.role);
-                code = ExitCode::FAILURE;
-                continue;
+                let why = format!("there is no adapter {interface}");
+                return Ok(Self::Impossible(why));
+            }
+            Plan::Unmanaged => {
+                let why = format!("NetworkManager does not manage {interface}");
+                return Ok(Self::Impossible(why));
+            }
+            Plan::Unreadable { profile } => {
+                let why = format!("{interface} uses the profile {profile:?}, which cannot be read");
+                return Ok(Self::Impossible(why));
+            }
+            Plan::Apply { .. } if !link => {
+                let why = format!("{interface} has no link, so check its cable");
+                return Ok(Self::Impossible(why));
             }
             Plan::Update {
                 profile,
                 settings,
-                diffs,
+                in_use,
+                ..
             } => {
-                let storage = Storage::Disk;
-                (
-                    Change::Update {
-                        profile,
-                        settings,
-                        storage,
-                    },
-                    diffs,
-                )
+                if profile.in_memory {
+                    what = format!("{what}, and store its profile on disk");
+                }
+                Change::Update {
+                    profile,
+                    settings,
+                    storage: Storage::Disk,
+                    activate_on: activate_on.filter(|_| !in_use),
+                }
             }
-            Plan::Apply { profile, diffs } => (
+            Plan::Apply {
+                profile, reasons, ..
+            } => {
+                if !reasons.is_empty() {
+                    what = format!("{what}, as {}", reasons.join(", "));
+                    expectation = Some(Expectation::port(port)?);
+                }
                 Change::Activate {
                     profile,
                     interface: interface.clone(),
-                },
-                diffs,
-            ),
-            Plan::Add(settings) => {
-                let diffs = Settings::new().diff(&settings);
-                let storage = Storage::Disk;
-                let interface = interface.clone();
-                (
-                    Change::Add {
-                        settings,
-                        interface,
-                        storage,
-                    },
-                    diffs,
-                )
+                }
             }
+            Plan::Add(settings) => Change::Add {
+                settings,
+                storage: Storage::Disk,
+                activate_on,
+            },
         };
-        let what = format!("set up {} ({interface})", port.role);
-        let result = make(context, manager, &what, &change, &diffs, args).await?;
-        if result != ExitCode::SUCCESS {
-            return Ok(result);
-        }
-        // A profile can be right on disk while the adapter still has other settings.
-        if !args.dry_run && matches!(change, Change::Update { .. }) {
-            let profile = find(context, manager, &interface).await;
-            if profile.is_err() {
-                print::note!("{}: the profile is stored, but not in use yet.", port.role);
-                code = ExitCode::FAILURE;
-            }
-        }
+        let mut wanted = Wanted::new(what, change);
+        wanted.expectation = expectation;
+        Ok(Self::Make(wanted))
     }
-    Ok(code)
 }
 
-async fn set(
-    context: &Context,
-    manager: &Manager,
-    name: &str,
-    assignments: &[String],
-    temporary: bool,
-    args: &ChangeArgs,
-) -> Result<ExitCode> {
-    let profile = find(context, manager, name).await?;
-    if temporary {
-        return set_temporarily(context, manager, &profile, assignments, args).await;
-    }
+async fn set(session: &mut Session<'_>, profile: Profile, assignments: &[String]) -> Result<()> {
     let mut settings = profile.settings.clone();
     assign(&mut settings, assignments)?;
-    let diffs = profile.settings.diff(&settings);
-    if diffs.is_empty() {
-        print::done(
-            context.json,
-            &format!("{:?} has these settings already.", profile.id),
-        )?;
-        return Ok(ExitCode::SUCCESS);
+    if profile.settings.diff(&settings).is_empty() {
+        session.note(format!("{:?} has these settings already.", profile.id));
+        return Ok(());
     }
-    let what = format!("change {:?}", profile.id);
-    let storage = profile.storage();
-    let profile = Box::new(profile);
+    let mut what = format!("change {:?}", profile.id);
+    if profile.storage() == Storage::Disk {
+        what = format!("{what}, and store it on disk, so that the change outlives a restart");
+    }
     let change = Change::Update {
-        profile,
+        storage: profile.storage(),
+        profile: Box::new(profile),
         settings,
-        storage,
+        activate_on: None,
     };
-    make(context, manager, &what, &change, &diffs, args).await
+    session.make(Wanted::new(what, change)).await?;
+    Ok(())
 }
 
 fn assign(settings: &mut Settings, assignments: &[String]) -> Result<()> {
@@ -232,91 +374,107 @@ fn assign(settings: &mut Settings, assignments: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Gives the adapter other settings, and takes them back if that cuts the connection.
 async fn set_temporarily(
-    context: &Context,
-    manager: &Manager,
+    session: &mut Session<'_>,
     profile: &Profile,
     assignments: &[String],
-    args: &ChangeArgs,
-) -> Result<ExitCode> {
-    let devices = manager.devices().await?;
-    let device = devices.iter().find(|device| {
+) -> Result<()> {
+    let devices = session.manager.devices().await?;
+    let device = devices.into_iter().find(|device| {
         let active = device.active.as_ref();
         active.is_some_and(|active| active.uuid == profile.uuid)
     });
     let Some(device) = device else {
         bail!("no adapter uses {:?}", profile.id);
     };
-    let interface = device.interface.as_str();
-    let (before, version) = manager.applied(interface).await?;
+    let interface = device.interface;
+    let (before, version) = session.manager.applied(&interface).await?;
     let mut settings = before.clone();
     assign(&mut settings, assignments)?;
+    if settings.has_secrets() {
+        bail!("a secret cannot be changed with --temporary");
+    }
     let diffs = before.diff(&settings);
+    if diffs.is_empty() {
+        session.note(format!("{interface} has these settings already."));
+        return Ok(());
+    }
     let what = format!("change {interface} until its profile is used again");
-    print::plan(&what, &diffs, args.dry_run, context.json)?;
-    if args.dry_run || diffs.is_empty() {
-        return Ok(ExitCode::SUCCESS);
-    }
-    let checks = connection_checks(&context.layout);
-    let (checks, _) = connection_check::working(&checks).await;
-    manager.reapply_with(interface, &settings, version).await?;
-    if args.no_guard {
-        print::done(context.json, "Changed.")?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    let mut report = connection_check::WatchReport::default();
-    let (hold, grace) = (
-        Duration::from_secs(args.hold),
-        Duration::from_secs(args.grace),
-    );
-    let mut progress = |text: &str| print::note!("Guard: {text}.");
-    let watch = connection_check::watch(&checks, hold, grace, &mut report, &mut progress);
-    let failure = tokio::select! {
-        () = stop_signal()? => Some("told to stop".to_owned()),
-        failure = watch => failure,
+    let change = Change::Reapply {
+        interface,
+        settings,
+        version,
     };
-    let Some(why) = failure else {
-        print::done(context.json, "Changed, and the connection survived it.")?;
-        return Ok(ExitCode::SUCCESS);
-    };
-    print::note!("Guard: undoing the change: {why}.");
-    manager.reapply_with(interface, &before, 0).await?;
-    print::note!("The old settings are back.");
-    Ok(ExitCode::FAILURE)
+    let mut wanted = Wanted::new(what, change);
+    wanted.diffs = diffs;
+    session.make(wanted).await?;
+    Ok(())
 }
 
-async fn use_network(
-    context: &Context,
-    manager: &Manager,
-    name: &str,
-    args: &ChangeArgs,
-) -> Result<ExitCode> {
-    let Some(network) = context.layout.network(name) else {
+async fn use_profile(
+    session: &mut Session<'_>,
+    profile: &str,
+    interface: Option<&str>,
+) -> Result<()> {
+    let profile = find_named(session.context, session.manager, profile).await?;
+    let interface = interface.map(|name| session.context.interface(name));
+    let interface = match interface.as_deref().or(profile.settings.interface()) {
+        Some(interface) => interface.to_owned(),
+        None => bail!(
+            "{:?} is not for one adapter, so --interface has to name it",
+            profile.id
+        ),
+    };
+    let what = format!("use {:?} on {interface}", profile.id);
+    let profile = Box::new(profile);
+    let change = Change::Activate { profile, interface };
+    session.make(Wanted::new(what, change)).await?;
+    Ok(())
+}
+
+async fn disconnect(session: &mut Session<'_>, adapter: &str) -> Result<()> {
+    let interface = session.context.interface(adapter);
+    let device = session.manager.device(&interface).await?;
+    if device.active.is_none() {
+        session.note(format!("{interface} is down already."));
+        return Ok(());
+    }
+    let what = format!("take {interface} down");
+    let change = Change::Disconnect {
+        interface,
+        autoconnect: false,
+    };
+    session.make(Wanted::new(what, change)).await?;
+    Ok(())
+}
+
+async fn use_network(session: &mut Session<'_>, name: &str) -> Result<()> {
+    let Some(network) = session.context.layout.network(name) else {
         bail!("the configuration file has no WiFi network {name:?}");
     };
-    let devices = manager.devices().await?;
-    let device = devices.iter().find(|device| device.kind == "wifi");
-    let Some(device) = device else {
+    let devices = session.manager.devices().await?;
+    let radios = devices.iter().filter(|device| device.kind == "wifi");
+    // Another one would be a second connection.
+    let Some(device) = radios.min_by_key(|device| device.active.is_none()) else {
         bail!("this computer has no WiFi");
     };
     let interface = device.interface.clone();
-    let profiles = manager.profiles().await?;
+    let profiles = session.manager.profiles().await?;
+    let up = device.active.as_ref().filter(|active| active.up);
+    let is_up = |profile: &Profile| up.is_some_and(|active| active.uuid == profile.uuid);
     let known = profiles
         .into_iter()
         .filter(|profile| profile.settings.ssid().as_deref() == Some(network.ssid.as_bytes()))
-        .find(|profile| {
+        .filter(|profile| {
             let wanted = profile.settings.interface();
             wanted.is_none_or(|wanted| wanted == interface)
-        });
-    let in_use = device.active.as_ref().map(|active| active.uuid.as_str());
+        })
+        // There can be several, and only one of them may have the right password.
+        .max_by_key(|profile| (is_up(profile), profile.preference()));
     let change = match known {
-        Some(profile) if in_use == Some(&profile.uuid) => {
-            print::done(
-                context.json,
-                &format!("{} is in use already.", network.role),
-            )?;
-            return Ok(ExitCode::SUCCESS);
+        Some(profile) if is_up(&profile) => {
+            session.note(format!("{} is in use already.", network.role));
+            return Ok(());
         }
         Some(profile) => Change::Activate {
             profile: Box::new(profile),
@@ -324,12 +482,15 @@ async fn use_network(
         },
         None => Change::Add {
             settings: Settings::wifi(&network.role, &network.ssid, &network.password)?,
-            interface: interface.clone(),
             storage: Storage::Disk,
+            activate_on: Some(interface.clone()),
         },
     };
     let what = format!("use the network {} on {interface}", network.role);
-    make(context, manager, &what, &change, &[], args).await
+    let mut wanted = Wanted::new(what, change);
+    wanted.diffs.clear();
+    session.make(wanted).await?;
+    Ok(())
 }
 
 async fn profiles(
@@ -357,338 +518,181 @@ async fn profiles(
             };
             print::snapshot_diffs(&before.diff(&after), context.json)?;
         }
-        ProfilesCommand::Restore { file, last, change } => {
-            let file = match file {
-                Some(file) => file,
-                None if last => newest_file(&state_directory()?)?,
-                None => bail!("there is no file to restore"),
-            };
-            return restore(context, manager, &read_snapshot(&file)?, &change).await;
-        }
-        ProfilesCommand::Delete { profile, yes } => {
-            let profile = manager.profile(&profile).await?;
-            if !yes {
-                bail!("this deletes {:?}. Add --yes to do it", profile.id);
-            }
-            remember(manager).await?;
-            manager.delete(&profile).await?;
-            print::done(context.json, &format!("{:?} is deleted.", profile.id))?;
-        }
+        other => bail!("{other:?} is not for here"),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-async fn restore(
-    context: &Context,
-    manager: &Manager,
-    snapshot: &Snapshot,
-    args: &ChangeArgs,
-) -> Result<ExitCode> {
-    let (changes, _) = snapshot.plan(manager).await?;
-    if args.dry_run {
-        for change in &changes {
-            print::plan(&describe(change), &diffs_of(change), true, context.json)?;
-        }
-    }
-    // One change can make others unnecessary. A limit, in case one of them does not stick.
-    for _ in 0..changes.len() + 1 {
-        if args.dry_run {
-            break;
-        }
-        let (changes, _) = snapshot.plan(manager).await?;
-        let Some(change) = changes.first() else {
-            break;
-        };
-        let (what, diffs) = (describe(change), diffs_of(change));
-        let result = make(context, manager, &what, change, &diffs, args).await?;
-        if result != ExitCode::SUCCESS {
-            return Ok(result);
-        }
-    }
-    let (left, problems) = snapshot.plan(manager).await?;
-    for problem in &problems {
-        print::note!("Not restored: {problem}.");
-    }
-    if args.dry_run {
-        return Ok(ExitCode::SUCCESS);
-    }
-    for change in &left {
-        print::note!("Still to do: {}.", describe(change));
-    }
-    if left.is_empty() && problems.is_empty() {
-        print::done(context.json, "The profiles are as they were.")?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    Ok(ExitCode::FAILURE)
-}
-
-fn describe(change: &Change) -> String {
-    match change {
-        Change::Update { profile, .. } => format!("change {:?}", profile.id),
-        Change::Add {
-            settings,
-            interface,
-            ..
-        } => {
-            format!(
-                "add {:?} for {interface}",
-                settings.id().unwrap_or_default()
-            )
-        }
-        Change::Activate { profile, interface } => format!("use {:?} on {interface}", profile.id),
-        Change::Disconnect { interface } => format!("take {interface} down"),
+async fn turn_wifi(session: &mut Session<'_>, on: bool) {
+    let word = if on { "on" } else { "off" };
+    let result = session.manager.set_wifi_enabled(on).await;
+    let done = result.is_ok();
+    session.add_unwatched(&format!("turn WiFi {word}"), result, done);
+    if done {
+        session.note(format!("WiFi is {word}."));
     }
 }
 
-fn diffs_of(change: &Change) -> Vec<PropertyDiff> {
-    match change {
-        Change::Update {
-            profile, settings, ..
-        } => profile.settings.diff(settings),
-        Change::Add { settings, .. } => Settings::new().diff(settings),
-        _ => Vec::new(),
+async fn delete(session: &mut Session<'_>, name: &str, yes: bool) -> Result<()> {
+    let manager = session.manager;
+    let profile = find_named(session.context, manager, name).await?;
+    ensure_not_another(session, &profile, name).await?;
+    if !yes {
+        bail!("this deletes {:?}. Add --yes to do it", profile.id);
     }
-}
-
-/// Makes a change, after storing all profiles.
-async fn make(
-    context: &Context,
-    manager: &Manager,
-    what: &str,
-    change: &Change,
-    diffs: &[PropertyDiff],
-    args: &ChangeArgs,
-) -> Result<ExitCode> {
-    print::plan(what, diffs, args.dry_run, context.json)?;
-    if args.dry_run {
-        return Ok(ExitCode::SUCCESS);
-    }
-    remember(manager).await?;
-    if args.no_guard {
-        let done = manager.change(change).await?;
-        print::change_done(&done, None, context.json)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    let guard = Guard {
-        hold: Duration::from_secs(args.hold),
-        grace: Duration::from_secs(args.grace),
-        settle: Duration::from_secs(args.settle),
-        ..Guard::new(connection_checks(&context.layout))
-    };
-    let expected = Expected::of(change)?;
-    let said = Cell::new(false);
-    let guarded = manager
-        .change_guarded(
-            change,
-            &guard,
-            async || expected.missing().await,
-            stop_signal()?,
-            |text| {
-                said.set(true);
-                print::note!("Guard: {text}.");
-            },
-        )
-        .await?;
-    Ok(match guarded {
-        Guarded::Kept(done, report) => {
-            print::change_done(&done, Some(&report), context.json)?;
-            ExitCode::SUCCESS
-        }
-        Guarded::Undone {
-            reason,
-            outcome,
-            report,
-        } => {
-            print::undone(&reason, &outcome, &report, context.json)?;
-            ExitCode::FAILURE
-        }
-        _ => ExitCode::FAILURE,
-    })
-}
-
-/// The effect that a change is meant to have, as the kernel sees it.
-struct Expected {
-    kernel: Kernel,
-    interface: Option<String>,
-    settings: Option<Settings>,
-    down: bool,
-    wifi: Option<Vec<u8>>,
-}
-
-impl Expected {
-    fn of(change: &Change) -> Result<Self> {
-        let (interface, settings) = match change {
-            Change::Update {
-                settings, profile, ..
-            } => {
-                // A profile that is not in use has no effect.
-                let interface = settings.interface().or(profile.settings.interface());
-                (interface.map(str::to_owned), Some(settings.clone()))
-            }
-            Change::Add {
-                settings,
-                interface,
-                ..
-            } => (Some(interface.clone()), Some(settings.clone())),
-            Change::Activate { profile, interface } => {
-                (Some(interface.clone()), Some(profile.settings.clone()))
-            }
-            Change::Disconnect { interface } => (Some(interface.clone()), None),
-        };
-        Ok(Self {
-            kernel: Kernel::open()?,
-            interface,
-            wifi: settings.as_ref().and_then(Settings::ssid),
-            settings,
-            down: matches!(change, Change::Disconnect { .. }),
-        })
-    }
-
-    /// What is not there yet.
-    async fn missing(&self) -> host_network::Result<Vec<String>> {
-        let Some(interface) = &self.interface else {
-            return Ok(Vec::new());
-        };
-        let adapter = match self.kernel.adapter(interface).await {
-            Err(Error::NoSuchAdapter(_)) if self.down => return Ok(Vec::new()),
-            adapter => adapter?,
-        };
-        let mut missing = Vec::new();
-        if self.down {
-            let global = adapter
-                .addresses
-                .iter()
-                .find(|address| address.scope == Scope::Global);
-            if let Some(address) = global {
-                missing.push(format!(
-                    "{interface} still has the address {}",
-                    address.cidr
-                ));
-            }
-            return Ok(missing);
-        }
-        let Some(settings) = &self.settings else {
-            return Ok(missing);
-        };
-        for wanted in settings.addresses() {
-            let there = adapter
-                .addresses
-                .iter()
-                .any(|address| address.cidr == wanted && !address.tentative && !address.duplicate);
-            if !there {
-                missing.push(format!("{interface} does not have the address {wanted}"));
-            }
-        }
-        let method = settings.get("ipv4.method")?;
-        let needs_address = method.as_deref() == Some("auto");
-        if needs_address
-            && !adapter
-                .addresses
-                .iter()
-                .any(|address| address.cidr.address.is_ipv4())
-        {
-            missing.push(format!("{interface} has no IPv4 address"));
-        }
-        if settings.get("ipv4.never-default")?.as_deref() == Some("yes") {
-            let routes = self.kernel.routes().await?;
-            let default = routes.iter().any(|route| {
-                route.to.is_none() && route.interface.as_deref() == Some(interface.as_str())
-            });
-            if default {
-                missing.push(format!("{interface} has a default route"));
-            }
-        }
-        if let Some(ssid) = &self.wifi {
-            let link = Wifi::open()?.link(adapter.index).await?;
-            let joined = link.and_then(|link| link.ssid);
-            if joined.as_deref().map(str::as_bytes) != Some(ssid) {
-                missing.push(format!("{interface} has not joined the network"));
-            }
-        }
-        Ok(missing)
-    }
-}
-
-/// Where the profiles are stored before each change.
-fn state_directory() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
-    let base = match base {
-        Some(base) => base,
-        None => {
-            let home = std::env::var_os("HOME").context("HOME is not set")?;
-            Path::new(&home).join(".local/state")
-        }
-    };
-    Ok(base.join("host-network"))
-}
-
-/// Stores all profiles, so that `profiles restore --last` can undo the next change.
-async fn remember(manager: &Manager) -> Result<()> {
-    let directory = state_directory()?;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&directory)
-        .with_context(|| format!("cannot make {}", directory.display()))?;
-    let snapshot = Snapshot::take(manager).await?;
-    let time = SystemTime::now().duration_since(UNIX_EPOCH);
-    let time = time.unwrap_or_default().as_millis();
-    let file = directory.join(format!("before-{time:013}.json"));
-    write_private(&file, &snapshot)?;
-    let mut files = stored_files(&directory)?;
-    files.reverse();
-    for old in files.iter().skip(KEPT) {
-        // It does not matter much if it stays.
-        let _ = fs::remove_file(old);
+    // A guard may be watching it.
+    session.lock()?;
+    session.remember().await?;
+    let result = manager.delete(&profile).await;
+    let done = result.is_ok();
+    // It can be gone even if that was not answered.
+    let gone = done || manager.profile(&profile.uuid).await.is_err();
+    session.add_unwatched(&format!("delete {:?}", profile.id), result, gone);
+    if done {
+        session.note(format!("{:?} is deleted.", profile.id));
     }
     Ok(())
 }
 
-/// The stored files, oldest first.
-fn stored_files(directory: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let entries =
-        fs::read_dir(directory).with_context(|| format!("cannot read {}", directory.display()))?;
-    for entry in entries {
-        let path = entry?.path();
-        let name = path.file_name().and_then(|name| name.to_str());
-        if name.is_some_and(|name| name.starts_with("before-") && name.ends_with(".json")) {
-            files.push(path);
+/// Fails if a name is that of a profile and the role of an adapter that uses another one.
+async fn ensure_not_another(session: &Session<'_>, profile: &Profile, name: &str) -> Result<()> {
+    let mut ports = session.context.layout.ports.iter();
+    let Some(port) = ports.find(|port| port.role == name) else {
+        return Ok(());
+    };
+    let device = match session.manager.device(&port.interface).await {
+        Err(Error::NoSuchAdapter(_)) => return Ok(()),
+        device => device?,
+    };
+    match device.active {
+        Some(active) if active.uuid != profile.uuid => bail!(
+            "{name} is the role of {}, which uses {:?}, and the name of another profile. Use the UUID, {}",
+            port.interface,
+            active.id,
+            profile.uuid
+        ),
+        _ => Ok(()),
+    }
+}
+
+async fn restore(session: &mut Session<'_>, file: &Path) -> Result<()> {
+    let snapshot = read_snapshot(file)?;
+    let taken = date_and_time(snapshot.taken);
+    session.note(format!("{} has the profiles of {taken}.", file.display()));
+    if session.args.dry_run {
+        let (changes, problems) = snapshot.plan(session.manager).await?;
+        if changes.is_empty() {
+            session.note("There is nothing to change.");
+        }
+        for change in changes {
+            session.make(Wanted::new(describe(&change), change)).await?;
+        }
+        for problem in problems {
+            session.problem(format!("Cannot be restored: {problem}."));
+        }
+        return Ok(());
+    }
+    // One change can make others unnecessary. Each of them is tried once, in case it does not stick.
+    let mut tried = BTreeSet::new();
+    loop {
+        let (changes, _) = snapshot.plan(session.manager).await?;
+        let mut changes = changes.into_iter();
+        let next = changes.find(|change| !tried.contains(&identity(change)));
+        let Some(change) = next else {
+            break;
+        };
+        tried.insert(identity(&change));
+        let wanted = Wanted::new(describe(&change), change);
+        if session.make(wanted).await? == Made::End {
+            break;
         }
     }
-    // Times have the same number of digits.
-    files.sort();
-    Ok(files)
+    let (left, problems) = snapshot.plan(session.manager).await?;
+    for problem in &problems {
+        session.problem(format!("Not restored: {problem}."));
+    }
+    for change in &left {
+        session.problem(format!("Still to do: {}.", describe(change)));
+    }
+    if !left.is_empty() || !problems.is_empty() {
+        return Ok(());
+    }
+    let later = later_profiles(&snapshot, &Snapshot::take(session.manager).await?);
+    if later.is_empty() {
+        session.note("The profiles are as they were.");
+    } else {
+        session.note(format!(
+            "These profiles came later, and are still there: {}. Everything else is as it was.",
+            later.join(", ")
+        ));
+    }
+    Ok(())
 }
 
-fn newest_file(directory: &Path) -> Result<PathBuf> {
-    let files = stored_files(directory)?;
-    files.into_iter().last().context("no change was made yet")
+/// The names of the profiles that came later.
+fn later_profiles(before: &Snapshot, after: &Snapshot) -> Vec<String> {
+    let diffs = before.diff(after).into_iter();
+    diffs
+        .filter_map(|diff| match diff {
+            SnapshotDiff::Added { profile } => Some(format!("{profile:?}")),
+            _ => None,
+        })
+        .collect()
 }
 
-fn write_private(path: &Path, snapshot: &Snapshot) -> Result<()> {
-    let text = serde_json::to_string_pretty(snapshot)?;
-    let partial = path.with_extension("partial");
-    let write = || -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&partial)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&partial, path)
+/// What tells a change from others. Several profiles can have the same name.
+fn identity(change: &Change) -> String {
+    let uuid = match change {
+        Change::Update { profile, .. } | Change::Activate { profile, .. } => Some(&*profile.uuid),
+        Change::Add { settings, .. } => settings.uuid(),
+        Change::Reapply { .. } | Change::Disconnect { .. } => None,
     };
-    write().with_context(|| format!("cannot write {}", path.display()))
+    format!("{} {}", describe(change), uuid.unwrap_or_default())
 }
 
-fn read_snapshot(path: &Path) -> Result<Snapshot> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("{} is not a snapshot", path.display()))
+fn describe(change: &Change) -> String {
+    let on = |interface: &Option<String>| match interface {
+        Some(interface) => format!(" and use it on {interface}"),
+        None => String::new(),
+    };
+    match change {
+        Change::Update {
+            profile,
+            settings,
+            storage,
+            activate_on,
+        } => {
+            let same = profile.settings.diff(settings).is_empty();
+            let what = match storage {
+                Storage::Disk if same => format!("store {:?} on disk", profile.id),
+                Storage::Memory | Storage::MemoryOnly if same => {
+                    format!("keep {:?} only in memory", profile.id)
+                }
+                _ => format!("change {:?}", profile.id),
+            };
+            format!("{what}{}", on(activate_on))
+        }
+        Change::Add {
+            settings,
+            activate_on,
+            ..
+        } => {
+            let id = settings.id().unwrap_or_default();
+            format!("add {id:?}{}", on(activate_on))
+        }
+        Change::Activate { profile, interface } => format!("use {:?} on {interface}", profile.id),
+        Change::Reapply { interface, .. } => format!("change {interface}"),
+        Change::Disconnect {
+            interface,
+            autoconnect,
+        } => {
+            let then = match autoconnect {
+                true => ", and let NetworkManager use it by itself",
+                false => "",
+            };
+            format!("take {interface} down{then}")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -700,11 +704,11 @@ mod tests {
         let mut settings = Settings::new();
         let assignments = [
             "ipv4.method=manual",
-            "ipv4.addresses=192.0.2.2/24",
-            "wifi.ssid=a=b",
+            "ipv4.addresses= 192.0.2.2/24 ",
+            "wifi.ssid=a=b ",
         ];
         assign(&mut settings, &assignments.map(str::to_owned)).unwrap();
-        assert_eq!(settings.get("wifi.ssid").unwrap().unwrap(), "a=b");
+        assert_eq!(settings.get("wifi.ssid").unwrap().unwrap(), "a=b ");
         assert_eq!(settings.addresses().len(), 1);
         for wrong in ["ipv4.method", "ipv4.method=static", "nonsense=1"] {
             assert!(
@@ -712,22 +716,5 @@ mod tests {
                 "{wrong}"
             );
         }
-    }
-
-    #[test]
-    fn the_newest_stored_file_is_found() {
-        let directory = tempfile::tempdir().unwrap();
-        assert!(newest_file(directory.path()).is_err());
-        for name in [
-            "before-1700000001.json",
-            "before-1700000002.json",
-            "other.json",
-        ] {
-            write_private(&directory.path().join(name), &Snapshot::default()).unwrap();
-        }
-        let newest = newest_file(directory.path()).unwrap();
-        assert!(newest.ends_with("before-1700000002.json"));
-        assert_eq!(read_snapshot(&newest).unwrap(), Snapshot::default());
-        assert_eq!(stored_files(directory.path()).unwrap().len(), 2);
     }
 }

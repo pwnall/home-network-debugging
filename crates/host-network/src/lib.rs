@@ -7,7 +7,8 @@
 //! * [`kernel`] has adapters, addresses, routes and their changes. [`ethernet`] knows more about cables, and
 //!   [`wifi`] about radios.
 //! * [`Manager`] is NetworkManager. [`profile`] explains its settings.
-//! * [`guard`] makes changes that are undone if they cut the connection. [`Snapshot`] keeps all profiles.
+//! * [`guard`] makes changes that are undone if they cut the connection, and [`effect`] says what they are
+//!   meant to lead to. [`Snapshot`] keeps all profiles.
 //! * [`Layout`] is how this computer should be connected, and [`health`] judges how it is.
 //! * [`ping`] and [`trace`] measure. [`resolver`] looks up names.
 //!
@@ -26,6 +27,7 @@
 //! ```
 
 pub mod address;
+pub mod effect;
 pub mod error;
 pub mod ethernet;
 pub mod facts;

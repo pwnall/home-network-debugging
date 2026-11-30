@@ -169,6 +169,36 @@ impl Error {
         }
     }
 
+    /// Whether a request may still be carried out, as nobody answered it.
+    pub(crate) fn is_unanswered(&self) -> bool {
+        let Self::Service { source, .. } = self else {
+            return false;
+        };
+        match dbus_name(source) {
+            Some(name) => ["NoReply", "Timeout", "TimedOut", "Disconnected"]
+                .iter()
+                .any(|ending| name == format!("org.freedesktop.DBus.Error.{ending}")),
+            None => matches!(**source, zbus::Error::InputOutput(_)),
+        }
+    }
+
+    /// Whether a service answered that it does not carry out a request.
+    pub(crate) fn is_refusal(&self) -> bool {
+        match self {
+            Self::Denied { .. } => true,
+            Self::Service { source, .. } => dbus_name(source).is_some() && !self.is_unanswered(),
+            _ => false,
+        }
+    }
+
+    /// Whether a service answered with one of these errors.
+    pub(crate) fn has_dbus_name(&self, names: &[&str]) -> bool {
+        let Self::Service { source, .. } = self else {
+            return false;
+        };
+        dbus_name(source).is_some_and(|name| names.contains(&name.as_str()))
+    }
+
     /// The message, followed by those of its causes.
     #[must_use]
     pub fn chain(&self) -> String {
@@ -220,6 +250,37 @@ mod tests {
         let other = Error::service("a service", "cannot do it", other.into());
         assert!(matches!(other, Error::Service { .. }));
         assert!(other.chain().contains("gone"), "{}", other.chain());
+    }
+
+    #[test]
+    fn requests_without_an_answer_are_told_apart() {
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        for (error, unanswered, refused) in [
+            (zbus::Error::from(timeout), true, false),
+            (
+                zbus::fdo::Error::NoReply("no".to_owned()).into(),
+                true,
+                false,
+            ),
+            (
+                zbus::fdo::Error::Failed("no".to_owned()).into(),
+                false,
+                true,
+            ),
+            (
+                zbus::fdo::Error::AccessDenied("no".to_owned()).into(),
+                false,
+                true,
+            ),
+            // The answer itself may be what cannot be read.
+            (zbus::Error::InterfaceNotFound, false, false),
+        ] {
+            let error = Error::service("a service", "do it", error);
+            assert_eq!(error.is_unanswered(), unanswered, "{error:?}");
+            assert_eq!(error.is_refusal(), refused, "{error:?}");
+        }
+        let other = Error::NoSuchProfile("a name".to_owned());
+        assert!(!other.is_unanswered() && !other.is_refusal());
     }
 
     #[test]

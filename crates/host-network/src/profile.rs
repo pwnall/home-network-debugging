@@ -8,9 +8,9 @@
 //! back, it ignores the new one. So the old form is dropped right after reading.
 //!
 //! Secrets, such as WiFi passwords, are never part of the settings that NetworkManager sends. When settings
-//! without secrets are stored, it keeps the ones it has.
+//! without any secret are stored, it keeps the ones it has.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -28,43 +28,56 @@ const WIFI: &str = "802-11-wireless";
 const WIFI_SECURITY: &str = "802-11-wireless-security";
 
 /// Old forms, and the ones that replace them.
-const LEGACY: [(&str, &str); 3] = [
+const LEGACY: [(&str, &str); 6] = [
     ("addresses", "address-data"),
     ("routes", "route-data"),
     ("dns", "dns-data"),
+    ("cloned-mac-address", "assigned-mac-address"),
+    ("mac-address-randomization", "assigned-mac-address"),
+    ("dhcp-send-hostname", "dhcp-send-hostname-v2"),
 ];
 
 /// Settings that NetworkManager keeps track of by itself.
 const BOOKKEEPING: [(&str, &str); 2] = [("connection", "timestamp"), (WIFI, "seen-bssids")];
 
-/// What properties are if they are not set. NetworkManager leaves out some that have these values.
-const DEFAULTS: [(&str, &str); 26] = [
-    ("connection.autoconnect", "yes"),
-    ("connection.autoconnect-priority", "0"),
-    ("connection.metered", "unknown"),
-    ("connection.mdns", "default"),
-    ("connection.llmnr", "default"),
-    ("ethernet.mtu", "0"),
-    ("ethernet.auto-negotiate", "no"),
-    ("ethernet.speed", "0"),
-    ("wifi.channel", "0"),
-    ("wifi.powersave", "default"),
-    ("wifi.hidden", "no"),
-    ("wifi.mtu", "0"),
-    ("wifi-security.pmf", "default"),
-    ("ipv4.route-metric", "-1"),
-    ("ipv4.route-table", "0"),
-    ("ipv4.never-default", "no"),
-    ("ipv4.ignore-auto-routes", "no"),
-    ("ipv4.ignore-auto-dns", "no"),
-    ("ipv4.dns-priority", "0"),
-    ("ipv4.may-fail", "yes"),
-    ("ipv6.route-metric", "-1"),
-    ("ipv6.never-default", "no"),
-    ("ipv6.ignore-auto-dns", "no"),
-    ("ipv6.may-fail", "yes"),
-    ("ipv6.addr-gen-mode", "default"),
-    ("ipv6.ip6-privacy", "unknown"),
+/// Settings of an adapter that only change when a profile is used again. NetworkManager lets them differ when
+/// it changes an adapter that is up, but ignores that.
+const KEPT_WHILE_UP: [&str; 4] = ["id", "uuid", "stable-id", "autoconnect"];
+
+/// Secrets, as libnm marks them. NetworkManager does not send them with other settings.
+const SECRETS: [(&str, &[&str]); 9] = [
+    (
+        WIFI_SECURITY,
+        &[
+            "psk",
+            "wep-key0",
+            "wep-key1",
+            "wep-key2",
+            "wep-key3",
+            "leap-password",
+        ],
+    ),
+    (
+        "802-1x",
+        &[
+            "ca-cert-password",
+            "client-cert-password",
+            "password",
+            "password-raw",
+            "phase2-ca-cert-password",
+            "phase2-client-cert-password",
+            "phase2-private-key-password",
+            "pin",
+            "private-key-password",
+        ],
+    ),
+    ("adsl", &["password"]),
+    ("cdma", &["password"]),
+    ("gsm", &["initial-eps-bearer-password", "password", "pin"]),
+    ("macsec", &["mka-cak"]),
+    ("pppoe", &["password"]),
+    ("vpn", &["secrets"]),
+    ("wireguard", &["private-key"]),
 ];
 
 /// All settings of a profile, in sections.
@@ -109,9 +122,13 @@ impl Settings {
 
     /// Settings of a new profile for a WiFi network with a password. Any adapter can use it.
     ///
-    /// NetworkManager and the network agree on the best of WPA2 and WPA3.
+    /// If the network has both WPA2 and WPA3, NetworkManager uses the better one. It does not use the profile
+    /// for networks that only have WPA3.
     pub fn wifi(name: &str, ssid: &str, password: &str) -> Result<Self> {
         let mut settings = Self::of_kind(WIFI, name)?;
+        settings.set_raw(WIFI, "mode", Value::Text("infrastructure".to_owned()));
+        settings.set("ipv4.method", "auto")?;
+        settings.set("ipv6.method", "auto")?;
         settings.set("wifi.ssid", ssid)?;
         settings.set("wifi-security.key-mgmt", "wpa-psk")?;
         settings.set("wifi-security.psk", password)?;
@@ -226,23 +243,33 @@ impl Settings {
             .map(|value| property.kind.show(value)))
     }
 
-    /// Sets a property from text. An empty text removes it.
+    /// Sets a property from text. An empty text removes it. Spaces at the ends do not matter, except in the
+    /// names of WiFi networks and in secrets.
     ///
     /// # Errors
     ///
     /// When there is no such property, or when it cannot have this value.
     pub fn set(&mut self, name: &str, text: &str) -> Result<()> {
         let property = Property::find(name)?;
-        let text = text.trim();
-        let value = if text.is_empty() {
-            None
-        } else {
-            Some(property.parse(text)?)
+        let text = match property.kind {
+            Kind::Bytes | Kind::Secret => text,
+            _ => text.trim(),
         };
-        let Some(value) = value else {
-            if let Some(section) = self.sections.get_mut(property.section) {
-                section.remove(property.key);
+        let value = match text {
+            "" => None,
+            text => Some(property.parse(text)?),
+        };
+        self.forget_old_forms(property);
+        match (property.section, property.key) {
+            (WIFI_SECURITY, "key-mgmt") => self.drop_required_protection(text),
+            // NetworkManager drops it together with the method, also if it is not the default.
+            (family @ ("ipv4" | "ipv6"), "method") if text == "disabled" => {
+                self.remove_raw(family, "may-fail");
             }
+            _ => {}
+        }
+        let Some(value) = value else {
+            self.remove_raw(property.section, property.key);
             return Ok(());
         };
         if property.section == WIFI_SECURITY {
@@ -253,57 +280,97 @@ impl Settings {
         Ok(())
     }
 
+    fn remove_raw(&mut self, section: &str, key: &str) {
+        if let Some(section) = self.sections.get_mut(section) {
+            section.remove(key);
+        }
+    }
+
+    /// The old form of a property would win.
+    fn forget_old_forms(&mut self, property: &Property) {
+        for (old, new) in LEGACY {
+            if new == property.key {
+                self.remove_raw(property.section, old);
+            }
+        }
+    }
+
+    /// Protected management frames are required by WPA3 and OWE. Netplan cannot express that for WPA2.
+    fn drop_required_protection(&mut self, security: &str) {
+        let required = self.raw(WIFI_SECURITY, "pmf") == Some(&Value::I32(3));
+        let before = self.text(WIFI_SECURITY, "key-mgmt").unwrap_or_default();
+        if required && needs_protection(before) && !needs_protection(security) {
+            self.remove_raw(WIFI_SECURITY, "pmf");
+        }
+    }
+
     /// All settings as text, with the names of [`PROPERTIES`] where there is one. Without those that are not
     /// set, and without secrets.
     #[must_use]
     pub fn list(&self) -> BTreeMap<String, String> {
-        let mut list = BTreeMap::new();
+        let shown = self.shown(|_, _| true).into_iter();
+        shown.map(|(name, shown)| (name, shown.text)).collect()
+    }
+
+    /// The settings that are set and that `matters` is true for, by name.
+    fn shown(&self, matters: impl Fn(&str, &str) -> bool) -> BTreeMap<String, Shown<'_>> {
+        let mut all = BTreeMap::new();
         for (section, keys) in &self.sections {
             for (key, value) in keys {
-                if value.is_empty() {
+                if value.is_empty() || !matters(section, key) {
                     continue;
                 }
                 let known = Property::for_key(section, key);
                 let name =
                     known.map_or_else(|| format!("{section}.{key}"), |known| known.name.to_owned());
-                let text = match known {
-                    Some(property) if property.kind == Kind::Secret => "(hidden)".to_owned(),
-                    Some(property) => property.kind.show(value),
-                    None if is_secret(key) => "(hidden)".to_owned(),
-                    None => value.to_string(),
+                let hidden = is_hidden(section, key).then_some(value);
+                let text = match (hidden, known) {
+                    (Some(_), _) => "(hidden)".to_owned(),
+                    (None, Some(property)) => property.kind.show(value),
+                    (None, None) => value.to_string(),
                 };
-                list.insert(name, text);
+                all.insert(name, Shown { text, hidden });
             }
         }
-        list
+        all
     }
 
     /// What differs, apart from what NetworkManager keeps track of by itself. A property that is not set is the
     /// same as one that is set to its default.
     #[must_use]
     pub fn diff(&self, after: &Self) -> Vec<PropertyDiff> {
-        let without = |settings: &Self| {
-            let mut settings = settings.clone();
-            for (section, key) in BOOKKEEPING {
-                if let Some(section) = settings.sections.get_mut(section) {
-                    section.remove(key);
-                }
-            }
-            let mut list = settings.list();
-            list.retain(|name, value| !DEFAULTS.contains(&(name.as_str(), value.as_str())));
-            list
+        let matters = |section: &str, key: &str| !BOOKKEEPING.contains(&(section, key));
+        Self::differences(self.shown(matters), after.shown(matters))
+    }
+
+    /// How the settings that an adapter has differ from these, which are those of its profile. Without secrets,
+    /// and without what only changes when the profile is used again.
+    #[must_use]
+    pub fn diff_applied(&self, applied: &Self) -> Vec<PropertyDiff> {
+        let matters = |section: &str, key: &str| {
+            !BOOKKEEPING.contains(&(section, key))
+                && !is_secret(section, key)
+                && !(section == "connection" && KEPT_WHILE_UP.contains(&key))
         };
-        let (before, after) = (without(self), without(after));
-        let mut names: Vec<_> = before.keys().chain(after.keys()).collect();
-        names.sort();
-        names.dedup();
+        Self::differences(self.shown(matters), applied.shown(matters))
+    }
+
+    fn differences<'a>(
+        mut before: BTreeMap<String, Shown<'a>>,
+        mut after: BTreeMap<String, Shown<'a>>,
+    ) -> Vec<PropertyDiff> {
+        for list in [&mut before, &mut after] {
+            list.retain(|name, shown| !Property::is_default(name, &shown.text));
+        }
+        let names: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
+        let text = |shown: Option<&Shown<'_>>| shown.map(|shown| shown.text.clone());
         names
             .into_iter()
-            .filter(|name| before.get(*name) != after.get(*name))
+            .filter(|name| before.get(name) != after.get(name))
             .map(|name| PropertyDiff {
-                name: name.clone(),
-                before: before.get(name).cloned(),
-                after: after.get(name).cloned(),
+                before: text(before.get(&name)),
+                after: text(after.get(&name)),
+                name,
             })
             .collect()
     }
@@ -312,13 +379,111 @@ impl Settings {
     #[must_use]
     pub fn needs_secrets(&self) -> bool {
         let security = self.text(WIFI_SECURITY, "key-mgmt");
+        let others = ["802-1x", "vpn", "wireguard"];
         security.is_some_and(|security| !matches!(security, "none" | "owe"))
+            || others
+                .iter()
+                .any(|section| self.sections.contains_key(*section))
     }
 
-    /// Removes secrets, for settings that are stored elsewhere.
+    /// Whether a secret is among these settings.
+    #[must_use]
+    pub fn has_secrets(&self) -> bool {
+        !self.secrets().sections.is_empty()
+    }
+
+    /// Only the secrets.
+    pub(crate) fn secrets(&self) -> Self {
+        let mut secrets = self.clone();
+        secrets.retain(is_secret);
+        secrets.sections.retain(|_, keys| !keys.is_empty());
+        secrets
+    }
+
+    pub(crate) fn has_section(&self, name: &str) -> bool {
+        self.sections.contains_key(name)
+    }
+
+    /// The names of the sections that can have secrets.
+    pub(crate) fn sections_for_secrets(&self) -> Vec<&str> {
+        let names = self.sections.keys().map(String::as_str);
+        names
+            .filter(|section| SECRETS.iter().any(|(name, _)| name == section))
+            .collect()
+    }
+
+    /// The names of the sections with secrets.
+    pub(crate) fn secret_sections(&self) -> BTreeSet<String> {
+        self.secrets().sections.into_keys().collect()
+    }
+
+    /// Removes secrets, for settings that are compared with what NetworkManager sends.
     pub fn remove_secrets(&mut self) {
-        for keys in self.sections.values_mut() {
-            keys.retain(|key, _| !is_secret(key));
+        self.retain(|section, key| !is_secret(section, key));
+    }
+
+    /// Removes what must not be seen by others, for settings that are stored elsewhere. That is more than
+    /// secrets: a private key is none for NetworkManager, as it can be the name of a file.
+    pub fn remove_hidden(&mut self) {
+        self.retain(|section, key| !is_hidden(section, key));
+    }
+
+    fn retain(&mut self, keep: impl Fn(&str, &str) -> bool) {
+        for (section, keys) in &mut self.sections {
+            keys.retain(|key, _| keep(section, key));
+        }
+    }
+
+    /// Adds what is missing here.
+    pub(crate) fn merge(&mut self, others: Self) {
+        for (section, keys) in others.sections {
+            let here = self.sections.entry(section).or_default();
+            for (key, value) in keys {
+                here.entry(key).or_insert(value);
+            }
+        }
+    }
+
+    /// Adds what must not be seen by others and is missing here. Sections that are missing stay so.
+    pub(crate) fn add_hidden(&mut self, others: &Self) {
+        for (section, keys) in &mut self.sections {
+            for (key, value) in others.sections.get(section).into_iter().flatten() {
+                if is_hidden(section, key) && !keys.contains_key(key) {
+                    keys.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    /// What is not the same in other settings, by the D-Bus names. Without what NetworkManager keeps track of
+    /// by itself.
+    pub(crate) fn changed_keys(&self, others: &Self) -> BTreeSet<(String, String)> {
+        let keys = |settings: &Self| -> BTreeSet<_> {
+            let all = settings.sections.iter().flat_map(|(section, keys)| {
+                keys.keys().map(move |key| (section.clone(), key.clone()))
+            });
+            all.collect()
+        };
+        let mut all = keys(self);
+        all.extend(keys(others));
+        all.retain(|(section, key)| {
+            !BOOKKEEPING.contains(&(section, key))
+                && self.raw(section, key) != others.raw(section, key)
+        });
+        all
+    }
+
+    /// Takes some values from other settings.
+    pub(crate) fn revert(&mut self, keys: &BTreeSet<(String, String)>, old: &Self) {
+        for (section, key) in keys {
+            match old.raw(section, key) {
+                Some(value) => self.set_raw(section, key, value.clone()),
+                None => self.remove_raw(section, key),
+            }
+            let empty = self.sections.get(section).is_some_and(BTreeMap::is_empty);
+            if empty && !old.sections.contains_key(section) {
+                self.sections.remove(section);
+            }
         }
     }
 
@@ -371,6 +536,8 @@ fn isolated(interface: &str, address: Cidr) -> Vec<(&'static str, String)> {
         let value = match property.key {
             _ if property.section == other => match property.key {
                 "method" => "disabled",
+                // NetworkManager drops this one together with the method.
+                "may-fail" => "",
                 "address-data" | "route-data" | "gateway" | "dns-data" | "dns-search" => "",
                 _ => continue,
             },
@@ -389,20 +556,33 @@ fn isolated(interface: &str, address: Cidr) -> Vec<(&'static str, String)> {
     properties
 }
 
-fn is_secret(key: &str) -> bool {
-    [
-        "psk",
-        "password",
-        "private-key",
-        "secret",
-        "pin",
-        "leap",
-        "wep-key",
-    ]
-    .iter()
-    .any(|part| key.contains(part))
-        && !key.ends_with("-flags")
-        && !key.ends_with("-type")
+/// A value as text, and the value itself if the text does not say it.
+#[derive(PartialEq)]
+struct Shown<'a> {
+    text: String,
+    hidden: Option<&'a Value>,
+}
+
+fn is_secret(section: &str, key: &str) -> bool {
+    SECRETS
+        .iter()
+        .any(|(name, keys)| *name == section && keys.contains(&key))
+}
+
+/// Whether a value must not be shown or stored elsewhere, judging by its name.
+fn is_hidden(section: &str, key: &str) -> bool {
+    const WORDS: [&str; 6] = ["psk", "password", "secret", "secrets", "pin", "cak"];
+    let says_how = key.ends_with("-flags") || key.ends_with("-type");
+    let secretive = key.split('-').any(|word| WORDS.contains(&word))
+        || ["private-key", "wep-key"]
+            .iter()
+            .any(|part| key.contains(part));
+    is_secret(section, key) || (secretive && !says_how)
+}
+
+/// Whether a kind of WiFi security needs protected management frames.
+fn needs_protection(security: &str) -> bool {
+    matches!(security, "sae" | "owe")
 }
 
 /// A setting that can be read and changed by name.
@@ -412,6 +592,8 @@ pub struct Property {
     pub name: &'static str,
     /// What it does.
     pub about: &'static str,
+    /// What it is if it is not set. `None` if that depends on other things.
+    pub default: Option<&'static str>,
     section: &'static str,
     key: &'static str,
     kind: Kind,
@@ -434,6 +616,8 @@ enum Kind {
     /// Text stored as bytes.
     Bytes,
     Mac,
+    /// A hardware address stored as text, or one of a few texts.
+    MacOr(&'static [&'static str]),
     Address,
     /// Texts, such as domains.
     Texts,
@@ -441,7 +625,7 @@ enum Kind {
     Servers,
     /// Addresses with prefixes.
     Cidrs,
-    /// `NETWORK [via GATEWAY] [metric NUMBER]`
+    /// `NETWORK [via GATEWAY] [metric NUMBER] [table NUMBER]`
     Routes,
 }
 
@@ -452,11 +636,13 @@ const fn property(
     section: &'static str,
     key: &'static str,
     kind: Kind,
+    default: Option<&'static str>,
     about: &'static str,
 ) -> Property {
     Property {
         name,
         about,
+        default,
         section,
         key,
         kind,
@@ -466,62 +652,62 @@ const fn property(
 /// The settings that can be read and changed by name.
 #[rustfmt::skip]
 pub const PROPERTIES: &[Property] = &[
-    property("connection.id", "connection", "id", Kind::Text, "The profile's name"),
-    property("connection.interface-name", "connection", "interface-name", Kind::Text, "The adapter that the profile is for"),
-    property("connection.autoconnect", "connection", "autoconnect", Kind::Bool, "Whether NetworkManager uses the profile by itself"),
-    property("connection.autoconnect-priority", "connection", "autoconnect-priority", Kind::I32, "Which profile wins if there are several. From -999 to 999"),
-    property("connection.metered", "connection", "metered", Kind::Named(&[(0, "unknown"), (1, "yes"), (2, "no")]), "Whether programs should save data"),
-    property("connection.mdns", "connection", "mdns", SWITCH, "Names that end in .local, by systemd-resolved"),
-    property("connection.llmnr", "connection", "llmnr", SWITCH, "Link-local names, by systemd-resolved"),
-    property("ethernet.mtu", ETHERNET, "mtu", Kind::U32, "The largest packet"),
-    property("ethernet.auto-negotiate", ETHERNET, "auto-negotiate", Kind::Bool, "Whether speed and duplex are negotiated"),
-    property("ethernet.speed", ETHERNET, "speed", Kind::U32, "The speed in Mbps, with ethernet.duplex"),
-    property("ethernet.duplex", ETHERNET, "duplex", Kind::Choice(&["half", "full"]), "Whether both sides can send at once"),
-    property("ethernet.cloned-mac-address", ETHERNET, "assigned-mac-address", Kind::Text, "The hardware address to use: one, or preserve, permanent, random, stable"),
-    property("ethtool.eee-enabled", "ethtool", "eee-enabled", Kind::Bool, "Energy Efficient Ethernet"),
-    property("ethtool.pause-autoneg", "ethtool", "pause-autoneg", Kind::Bool, "Whether flow control is negotiated"),
-    property("ethtool.pause-rx", "ethtool", "pause-rx", Kind::Bool, "Whether the adapter obeys flow control"),
-    property("ethtool.pause-tx", "ethtool", "pause-tx", Kind::Bool, "Whether the adapter uses flow control"),
-    property("wifi.ssid", WIFI, "ssid", Kind::Bytes, "The network's name"),
-    property("wifi.bssid", WIFI, "bssid", Kind::Mac, "The only access point to use. Also stops roaming"),
-    property("wifi.band", WIFI, "band", Kind::Choice(&["a", "bg", "6GHz"]), "The only band to use: a is 5 GHz, bg is 2.4 GHz"),
-    property("wifi.channel", WIFI, "channel", Kind::U32, "The only channel to use, with wifi.band"),
-    property("wifi.powersave", WIFI, "powersave", Kind::NamedU32(&[(0, "default"), (1, "ignore"), (2, "disable"), (3, "enable")]), "Whether the adapter sleeps between packets"),
-    property("wifi.hidden", WIFI, "hidden", Kind::Bool, "Whether the network hides its name"),
-    property("wifi.mtu", WIFI, "mtu", Kind::U32, "The largest packet"),
-    property("wifi.cloned-mac-address", WIFI, "assigned-mac-address", Kind::Text, "The hardware address to use: one, or preserve, permanent, random, stable, stable-ssid"),
-    property("wifi-security.key-mgmt", WIFI_SECURITY, "key-mgmt", Kind::Choice(&["none", "owe", "wpa-psk", "sae", "wpa-eap"]), "How to join: wpa-psk is WPA2 or WPA3 with a password, sae only WPA3"),
-    property("wifi-security.pmf", WIFI_SECURITY, "pmf", Kind::Named(&[(0, "default"), (1, "disable"), (2, "optional"), (3, "required")]), "Protected management frames"),
-    property("wifi-security.psk", WIFI_SECURITY, "psk", Kind::Secret, "The password"),
-    property("ipv4.method", "ipv4", "method", Kind::Choice(&["auto", "manual", "disabled", "link-local", "shared"]), "Where addresses come from"),
-    property("ipv4.addresses", "ipv4", "address-data", Kind::Cidrs, "Static addresses, such as 192.0.2.2/24"),
-    property("ipv4.gateway", "ipv4", "gateway", Kind::Address, "The static default route"),
-    property("ipv4.routes", "ipv4", "route-data", Kind::Routes, "Static routes, such as 198.51.100.0/24 via 192.0.2.1 metric 50"),
-    property("ipv4.route-metric", "ipv4", "route-metric", Kind::I64, "Which route wins if there are several. Lower is better"),
-    property("ipv4.route-table", "ipv4", "route-table", Kind::U32, "The table for this adapter's routes"),
-    property("ipv4.never-default", "ipv4", "never-default", Kind::Bool, "Whether a default route is out of the question"),
-    property("ipv4.ignore-auto-routes", "ipv4", "ignore-auto-routes", Kind::Bool, "Whether routes that the network offers are ignored"),
-    property("ipv4.ignore-auto-dns", "ipv4", "ignore-auto-dns", Kind::Bool, "Whether DNS servers that the network offers are ignored"),
-    property("ipv4.dns", "ipv4", "dns-data", Kind::Servers, "DNS servers"),
-    property("ipv4.dns-search", "ipv4", "dns-search", Kind::Texts, "Domains to try for short names. ~domain only chooses the servers"),
-    property("ipv4.dns-priority", "ipv4", "dns-priority", Kind::I32, "Whose DNS servers are used. Lower is better, negative excludes others"),
-    property("ipv4.may-fail", "ipv4", "may-fail", Kind::Bool, "Whether the profile counts as working without IPv4"),
-    property("ipv4.dhcp-send-hostname", "ipv4", "dhcp-send-hostname", Kind::Bool, "Whether the network learns this computer's name"),
-    property("ipv6.method", "ipv6", "method", Kind::Choice(&["auto", "dhcp", "manual", "link-local", "disabled", "ignore", "shared"]), "Where addresses come from"),
-    property("ipv6.addresses", "ipv6", "address-data", Kind::Cidrs, "Static addresses, such as 2001:db8::2/64"),
-    property("ipv6.gateway", "ipv6", "gateway", Kind::Address, "The static default route"),
-    property("ipv6.routes", "ipv6", "route-data", Kind::Routes, "Static routes, such as 2001:db8:1::/64 via 2001:db8::1"),
-    property("ipv6.route-metric", "ipv6", "route-metric", Kind::I64, "Which route wins if there are several. Lower is better"),
-    property("ipv6.route-table", "ipv6", "route-table", Kind::U32, "The table for this adapter's routes"),
-    property("ipv6.never-default", "ipv6", "never-default", Kind::Bool, "Whether a default route is out of the question"),
-    property("ipv6.ignore-auto-routes", "ipv6", "ignore-auto-routes", Kind::Bool, "Whether routes that the network offers are ignored"),
-    property("ipv6.ignore-auto-dns", "ipv6", "ignore-auto-dns", Kind::Bool, "Whether DNS servers that the network offers are ignored"),
-    property("ipv6.dns", "ipv6", "dns-data", Kind::Servers, "DNS servers"),
-    property("ipv6.dns-search", "ipv6", "dns-search", Kind::Texts, "Domains to try for short names. ~domain only chooses the servers"),
-    property("ipv6.dns-priority", "ipv6", "dns-priority", Kind::I32, "Whose DNS servers are used. Lower is better, negative excludes others"),
-    property("ipv6.may-fail", "ipv6", "may-fail", Kind::Bool, "Whether the profile counts as working without IPv6"),
-    property("ipv6.addr-gen-mode", "ipv6", "addr-gen-mode", Kind::Named(&[(0, "eui64"), (1, "stable-privacy"), (2, "default-or-eui64"), (3, "default")]), "How the computer's part of an address is made"),
-    property("ipv6.ip6-privacy", "ipv6", "ip6-privacy", Kind::Named(&[(-1, "unknown"), (0, "disabled"), (1, "prefer-public"), (2, "prefer-temporary")]), "Whether addresses change over time"),
+    property("connection.id", "connection", "id", Kind::Text, None, "The profile's name"),
+    property("connection.interface-name", "connection", "interface-name", Kind::Text, None, "The adapter that the profile is for"),
+    property("connection.autoconnect", "connection", "autoconnect", Kind::Bool, Some("yes"), "Whether NetworkManager uses the profile by itself"),
+    property("connection.autoconnect-priority", "connection", "autoconnect-priority", Kind::I32, Some("0"), "Which profile wins if there are several. From -999 to 999"),
+    property("connection.metered", "connection", "metered", Kind::Named(&[(0, "unknown"), (1, "yes"), (2, "no")]), Some("unknown"), "Whether programs should save data"),
+    property("connection.mdns", "connection", "mdns", SWITCH, Some("default"), "Names that end in .local, by systemd-resolved"),
+    property("connection.llmnr", "connection", "llmnr", SWITCH, Some("default"), "Link-local names, by systemd-resolved"),
+    property("ethernet.mtu", ETHERNET, "mtu", Kind::U32, Some("0"), "The largest packet"),
+    property("ethernet.auto-negotiate", ETHERNET, "auto-negotiate", Kind::Bool, Some("no"), "Whether speed and duplex are negotiated"),
+    property("ethernet.speed", ETHERNET, "speed", Kind::U32, Some("0"), "The speed in Mbps, with ethernet.duplex"),
+    property("ethernet.duplex", ETHERNET, "duplex", Kind::Choice(&["half", "full"]), None, "Whether both sides can send at once"),
+    property("ethernet.cloned-mac-address", ETHERNET, "assigned-mac-address", Kind::MacOr(&["preserve", "permanent", "random", "stable"]), None, "The hardware address to use"),
+    property("ethtool.eee-enabled", "ethtool", "eee-enabled", Kind::Bool, None, "Energy Efficient Ethernet"),
+    property("ethtool.pause-autoneg", "ethtool", "pause-autoneg", Kind::Bool, None, "Whether flow control is negotiated"),
+    property("ethtool.pause-rx", "ethtool", "pause-rx", Kind::Bool, None, "Whether the adapter obeys flow control"),
+    property("ethtool.pause-tx", "ethtool", "pause-tx", Kind::Bool, None, "Whether the adapter uses flow control"),
+    property("wifi.ssid", WIFI, "ssid", Kind::Bytes, None, "The network's name"),
+    property("wifi.bssid", WIFI, "bssid", Kind::Mac, None, "The only access point to use. Also stops roaming"),
+    property("wifi.band", WIFI, "band", Kind::Choice(&["a", "bg"]), None, "The only band to use: a is 5 GHz, bg is 2.4 GHz"),
+    property("wifi.channel", WIFI, "channel", Kind::U32, Some("0"), "The only channel to use, with wifi.band"),
+    property("wifi.powersave", WIFI, "powersave", Kind::NamedU32(&[(0, "default"), (1, "ignore"), (2, "disable"), (3, "enable")]), Some("default"), "Whether the adapter sleeps between packets"),
+    property("wifi.hidden", WIFI, "hidden", Kind::Bool, Some("no"), "Whether the network hides its name"),
+    property("wifi.mtu", WIFI, "mtu", Kind::U32, Some("0"), "The largest packet"),
+    property("wifi.cloned-mac-address", WIFI, "assigned-mac-address", Kind::MacOr(&["preserve", "permanent", "random", "stable", "stable-ssid"]), None, "The hardware address to use"),
+    property("wifi-security.key-mgmt", WIFI_SECURITY, "key-mgmt", Kind::Choice(&["none", "owe", "wpa-psk", "sae", "wpa-eap"]), None, "How to join: wpa-psk is WPA2 with a password, and WPA3 if the network has both. sae only is WPA3"),
+    property("wifi-security.pmf", WIFI_SECURITY, "pmf", Kind::Named(&[(0, "default"), (1, "disable"), (2, "optional"), (3, "required")]), Some("default"), "Protected management frames"),
+    property("wifi-security.psk", WIFI_SECURITY, "psk", Kind::Secret, None, "The password"),
+    property("ipv4.method", "ipv4", "method", Kind::Choice(&["auto", "manual", "disabled", "link-local", "shared"]), None, "Where addresses come from"),
+    property("ipv4.addresses", "ipv4", "address-data", Kind::Cidrs, None, "Static addresses, such as 192.0.2.2/24"),
+    property("ipv4.gateway", "ipv4", "gateway", Kind::Address, None, "The static default route"),
+    property("ipv4.routes", "ipv4", "route-data", Kind::Routes, None, "Static routes, such as 198.51.100.0/24 via 192.0.2.1 metric 50"),
+    property("ipv4.route-metric", "ipv4", "route-metric", Kind::I64, Some("-1"), "Which route wins if there are several. Lower is better"),
+    property("ipv4.route-table", "ipv4", "route-table", Kind::U32, Some("0"), "The table for this adapter's routes"),
+    property("ipv4.never-default", "ipv4", "never-default", Kind::Bool, Some("no"), "Whether a default route is out of the question"),
+    property("ipv4.ignore-auto-routes", "ipv4", "ignore-auto-routes", Kind::Bool, Some("no"), "Whether routes that the network offers are ignored"),
+    property("ipv4.ignore-auto-dns", "ipv4", "ignore-auto-dns", Kind::Bool, Some("no"), "Whether DNS servers that the network offers are ignored"),
+    property("ipv4.dns", "ipv4", "dns-data", Kind::Servers, None, "DNS servers"),
+    property("ipv4.dns-search", "ipv4", "dns-search", Kind::Texts, None, "Domains to try for short names. ~domain only chooses the servers"),
+    property("ipv4.dns-priority", "ipv4", "dns-priority", Kind::I32, Some("0"), "Whose DNS servers are used. Lower is better, negative excludes others"),
+    property("ipv4.may-fail", "ipv4", "may-fail", Kind::Bool, Some("yes"), "Whether the profile counts as working without IPv4"),
+    property("ipv4.dhcp-send-hostname", "ipv4", "dhcp-send-hostname-v2", Kind::Named(&[(-1, "default"), (0, "no"), (1, "yes")]), Some("default"), "Whether the network learns this computer's name"),
+    property("ipv6.method", "ipv6", "method", Kind::Choice(&["auto", "dhcp", "manual", "link-local", "disabled", "ignore", "shared"]), None, "Where addresses come from"),
+    property("ipv6.addresses", "ipv6", "address-data", Kind::Cidrs, None, "Static addresses, such as 2001:db8::2/64"),
+    property("ipv6.gateway", "ipv6", "gateway", Kind::Address, None, "The static default route"),
+    property("ipv6.routes", "ipv6", "route-data", Kind::Routes, None, "Static routes, such as 2001:db8:1::/64 via 2001:db8::1"),
+    property("ipv6.route-metric", "ipv6", "route-metric", Kind::I64, Some("-1"), "Which route wins if there are several. Lower is better"),
+    property("ipv6.route-table", "ipv6", "route-table", Kind::U32, Some("0"), "The table for this adapter's routes"),
+    property("ipv6.never-default", "ipv6", "never-default", Kind::Bool, Some("no"), "Whether a default route is out of the question"),
+    property("ipv6.ignore-auto-routes", "ipv6", "ignore-auto-routes", Kind::Bool, Some("no"), "Whether routes that the network offers are ignored"),
+    property("ipv6.ignore-auto-dns", "ipv6", "ignore-auto-dns", Kind::Bool, Some("no"), "Whether DNS servers that the network offers are ignored"),
+    property("ipv6.dns", "ipv6", "dns-data", Kind::Servers, None, "DNS servers"),
+    property("ipv6.dns-search", "ipv6", "dns-search", Kind::Texts, None, "Domains to try for short names. ~domain only chooses the servers"),
+    property("ipv6.dns-priority", "ipv6", "dns-priority", Kind::I32, Some("0"), "Whose DNS servers are used. Lower is better, negative excludes others"),
+    property("ipv6.may-fail", "ipv6", "may-fail", Kind::Bool, Some("yes"), "Whether the profile counts as working without IPv6"),
+    property("ipv6.addr-gen-mode", "ipv6", "addr-gen-mode", Kind::Named(&[(0, "eui64"), (1, "stable-privacy"), (2, "default-or-eui64"), (3, "default")]), Some("default"), "How the computer's part of an address is made"),
+    property("ipv6.ip6-privacy", "ipv6", "ip6-privacy", Kind::Named(&[(-1, "unknown"), (0, "disabled"), (1, "prefer-public"), (2, "prefer-temporary")]), Some("unknown"), "Whether addresses change over time"),
 ];
 
 impl Property {
@@ -546,6 +732,13 @@ impl Property {
             .find(|property| property.section == section && property.key == key)
     }
 
+    /// Whether a property is the same as if it were not set.
+    fn is_default(name: &str, text: &str) -> bool {
+        PROPERTIES
+            .iter()
+            .any(|property| property.name == name && property.default == Some(text))
+    }
+
     /// What values it takes.
     #[must_use]
     pub fn values(&self) -> String {
@@ -558,11 +751,15 @@ impl Property {
             Kind::Named(names) => names.iter().map(|(_, n)| *n).collect::<Vec<_>>().join(", "),
             Kind::NamedU32(names) => names.iter().map(|(_, n)| *n).collect::<Vec<_>>().join(", "),
             Kind::Mac => "a hardware address".to_owned(),
+            Kind::MacOr(choices) => format!("a hardware address, {}", choices.join(", ")),
             Kind::Address => "an IP address".to_owned(),
             Kind::Texts => "texts with commas between them".to_owned(),
             Kind::Servers => "IP addresses with commas between them".to_owned(),
             Kind::Cidrs => "addresses with prefixes, and commas between them".to_owned(),
-            Kind::Routes => "routes with commas between them".to_owned(),
+            Kind::Routes => {
+                "routes like 198.51.100.0/24 via 192.0.2.1 metric 50 table 100, with commas between them"
+                    .to_owned()
+            }
         }
     }
 
@@ -618,6 +815,8 @@ impl Property {
             }
             Kind::Bytes => Value::bytes(text.as_bytes()),
             Kind::Mac => Value::bytes(&text.parse::<MacAddress>().map_err(|_| expected())?.0),
+            Kind::MacOr(choices) if choices.contains(&text) => Value::Text(text.to_owned()),
+            Kind::MacOr(_) => Value::Text(upper_case_mac(text).ok_or_else(expected)?),
             Kind::Address => {
                 let address: IpAddr = text.parse().map_err(|_| expected())?;
                 if !family(address) {
@@ -679,10 +878,17 @@ fn parse_route(text: &str) -> Option<(Cidr, Vec<(&'static str, Value)>)> {
                 ("next-hop", Value::Text(gateway.to_string()))
             }
             "metric" => ("metric", Value::U32(value.parse().ok()?)),
+            "table" => ("table", Value::U32(value.parse().ok()?)),
             _ => return None,
         });
     }
     Some((to, record))
+}
+
+/// Hardware addresses as NetworkManager stores them in texts.
+fn upper_case_mac(text: &str) -> Option<String> {
+    let mac: MacAddress = text.parse().ok()?;
+    Some(mac.to_string().to_uppercase())
 }
 
 fn read_address(value: &Value) -> Option<Cidr> {
@@ -711,7 +917,8 @@ impl Kind {
                 }
                 Self::Bytes => escape(&value.as_bytes()?),
                 Self::Mac => MacAddress::from_bytes(&value.as_bytes()?)?.to_string(),
-                Self::Cidrs => join(value, |item| Some(read_address(item)?.to_string()))?,
+                Self::MacOr(_) => upper_case_mac(value.as_text()?)?,
+                Self::Cidrs => join(value, show_address)?,
                 Self::Routes => join(value, show_route)?,
                 Self::Secret => "(hidden)".to_owned(),
                 _ => return None,
@@ -726,16 +933,47 @@ fn join(value: &Value, show: impl Fn(&Value) -> Option<String>) -> Option<String
     Some(items?.join(", "))
 }
 
+fn show_address(value: &Value) -> Option<String> {
+    let address = read_address(value)?;
+    Some(format!(
+        "{address}{}",
+        attributes(value, &["address", "prefix"])
+    ))
+}
+
 fn show_route(value: &Value) -> Option<String> {
     let to = value.get("dest")?.as_text()?;
     let mut text = format!("{to}/{}", value.get("prefix")?);
-    if let Some(gateway) = value.get("next-hop") {
-        text.push_str(&format!(" via {gateway}"));
+    for (word, name) in [
+        ("via", "next-hop"),
+        ("metric", "metric"),
+        ("table", "table"),
+    ] {
+        if let Some(value) = value.get(name) {
+            text.push_str(&format!(" {word} {value}"));
+        }
     }
-    if let Some(metric) = value.get("metric") {
-        text.push_str(&format!(" metric {metric}"));
-    }
+    text.push_str(&attributes(
+        value,
+        &["dest", "prefix", "next-hop", "metric", "table"],
+    ));
     Some(text)
+}
+
+/// The other attributes of an address or a route, in a fixed order.
+fn attributes(value: &Value, known: &[&str]) -> String {
+    let Value::Dict { entries, .. } = value else {
+        return String::new();
+    };
+    let others: BTreeMap<_, _> = entries
+        .iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .filter(|(name, _)| !known.contains(&name.as_str()))
+        .collect();
+    let texts = others
+        .iter()
+        .map(|(name, value)| format!(" {name}={value}"));
+    texts.collect()
 }
 
 /// Text from bytes that may have anything in them, such as the name of a WiFi network.
@@ -814,8 +1052,12 @@ mod tests {
             ("connection.mdns", "resolve"),
             ("ethernet.mtu", "9000"),
             ("wifi.ssid", "a network"),
+            ("wifi.ssid", " spaces matter "),
             ("wifi.bssid", "02:00:00:00:00:01"),
             ("wifi.powersave", "disable"),
+            ("wifi.cloned-mac-address", "02:00:00:00:00:0A"),
+            ("wifi.cloned-mac-address", "stable-ssid"),
+            ("ethernet.cloned-mac-address", "permanent"),
             ("wifi-security.pmf", "required"),
             ("ipv4.method", "manual"),
             ("ipv4.addresses", "192.0.2.2/24, 192.0.2.3/24"),
@@ -824,6 +1066,11 @@ mod tests {
                 "ipv4.routes",
                 "198.51.100.0/24 via 192.0.2.1 metric 50, 203.0.113.0/24",
             ),
+            (
+                "ipv4.routes",
+                "198.51.100.0/24 via 192.0.2.1 metric 50 table 100",
+            ),
+            ("ipv4.dhcp-send-hostname", "no"),
             ("ipv4.route-metric", "-1"),
             ("ipv4.dns", "192.0.2.1, 192.0.2.4"),
             ("ipv4.dns-search", "example.com, ~example.net"),
@@ -850,6 +1097,9 @@ mod tests {
             ("ethernet.duplex", "both"),
             ("wifi.ssid", "a name that is longer than thirty-two bytes"),
             ("wifi.bssid", "02:00:00"),
+            ("wifi.band", "6GHz"),
+            ("ethernet.cloned-mac-address", "02:00:00"),
+            ("ethernet.cloned-mac-address", "stable-ssid"),
             ("ipv4.method", "static"),
             ("ipv4.addresses", "192.0.2.2"),
             ("ipv4.addresses", "2001:db8::2/64"),
@@ -859,6 +1109,8 @@ mod tests {
             ("ipv4.routes", "198.51.100.0/24 via 2001:db8::1"),
             ("ipv4.routes", "198.51.100.0/24 via"),
             ("ipv4.routes", "198.51.100.0/24 dev eth9"),
+            ("ipv4.routes", "198.51.100.0/24 table main"),
+            ("ipv4.routes", "198.51.100.0/24 onlink=yes"),
         ] {
             let mut settings = Settings::new();
             let error = settings.set(name, text).unwrap_err();
@@ -892,8 +1144,10 @@ mod tests {
         assert!(settings.needs_secrets() && !automatic().needs_secrets());
         assert_eq!(settings.ssid().unwrap(), b"network");
         assert_eq!(settings.text(WIFI, "security"), Some(WIFI_SECURITY));
+        assert!(settings.has_secrets() && !automatic().has_secrets());
         let mut stored = settings;
         stored.remove_secrets();
+        assert!(!stored.has_secrets());
         assert!(
             !serde_json::to_string(&stored)
                 .unwrap()
@@ -913,6 +1167,7 @@ mod tests {
         settings.set("ipv4.gateway", "192.0.2.1").unwrap();
         settings.set("ipv4.dns", "192.0.2.1").unwrap();
         settings.set("ipv6.routes", "2001:db8::/64").unwrap();
+        settings.set("ipv6.may-fail", "no").unwrap();
         settings.isolate("eth9", cidr("192.0.2.2/24")).unwrap();
         let list = settings.list();
         let wanted = BTreeMap::from(
@@ -974,18 +1229,228 @@ mod tests {
 
     #[test]
     fn defaults_make_no_difference() {
-        for (name, value) in DEFAULTS {
+        for property in PROPERTIES {
+            let Some(default) = property.default else {
+                continue;
+            };
+            let name = property.name;
             let mut settings = Settings::new();
-            settings.set(name, value).unwrap();
-            assert_eq!(settings.get(name).unwrap().as_deref(), Some(value));
+            settings.set(name, default).unwrap();
+            assert_eq!(settings.get(name).unwrap().as_deref(), Some(default));
             let others = settings.diff(&Settings::new());
             assert!(others.iter().all(|diff| diff.name != name), "{name}");
         }
     }
 
+    /// NetworkManager leaves out what has its default. Whoever adds a property has to find out whether it
+    /// does that, or it cannot be set back.
     #[test]
-    fn the_old_form_of_addresses_is_dropped() {
+    fn every_property_that_can_have_a_default_has_one() {
+        // These are either there or not. `false` is stored.
+        let others = [
+            "ethtool.eee-enabled",
+            "ethtool.pause-autoneg",
+            "ethtool.pause-rx",
+            "ethtool.pause-tx",
+        ];
+        for property in PROPERTIES {
+            let name = property.name;
+            let can = matches!(
+                property.kind,
+                Kind::Bool | Kind::I32 | Kind::I64 | Kind::U32 | Kind::Named(_) | Kind::NamedU32(_)
+            );
+            let wanted = can && !others.contains(&name);
+            assert_eq!(property.default.is_some(), wanted, "{name}");
+            let twin = name.replace("ipv4.", "ipv6.");
+            if let Ok(twin) = Property::find(&twin) {
+                assert_eq!(property.default, twin.default, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_secrets_are_taken_for_secrets() {
+        for (section, key, secret, hidden) in [
+            (WIFI_SECURITY, "psk", true, true),
+            (WIFI_SECURITY, "wep-key0", true, true),
+            (WIFI_SECURITY, "leap-password", true, true),
+            (WIFI_SECURITY, "leap-username", false, false),
+            (WIFI_SECURITY, "psk-flags", false, false),
+            (WIFI_SECURITY, "wep-key-type", false, false),
+            ("802-1x", "password", true, true),
+            ("802-1x", "private-key", false, true),
+            ("802-1x", "phase2-private-key", false, true),
+            ("802-1x", "identity", false, false),
+            ("802-1x", "ca-cert", false, false),
+            (ETHERNET, "wake-on-lan-password", false, true),
+            ("connection", "gateway-ping-timeout", false, false),
+            ("connection", "ip-ping-addresses", false, false),
+            ("bridge", "multicast-snooping", false, false),
+            ("bridge-port", "hairpin-mode", false, false),
+            ("wireguard", "private-key", true, true),
+            ("macsec", "mka-cak", true, true),
+        ] {
+            assert_eq!(is_secret(section, key), secret, "{section}.{key}");
+            assert_eq!(is_hidden(section, key), hidden, "{section}.{key}");
+        }
+    }
+
+    #[test]
+    fn hidden_values_are_compared_but_not_shown() {
+        let key = |text: &str| {
+            let mut settings = automatic();
+            settings.set_raw("802-1x", "private-key", Value::bytes(text.as_bytes()));
+            settings
+        };
+        let diffs = key("one key").diff(&key("another"));
+        let [diff] = &diffs[..] else {
+            panic!("{diffs:?}");
+        };
+        assert_eq!(diff.before.as_deref(), Some("(hidden)"));
+        assert_eq!(diff.after.as_deref(), Some("(hidden)"));
+        let mut stored = key("one key");
+        stored.remove_hidden();
+        assert_eq!(stored.raw("802-1x", "private-key"), None);
+        stored.add_hidden(&key("one key"));
+        assert_eq!(stored.diff(&key("one key")), []);
+        // Nothing is added to what a profile does not have at all.
+        let mut other = automatic();
+        other.add_hidden(&key("one key"));
+        assert_eq!(other.diff(&automatic()), []);
+    }
+
+    #[test]
+    fn attributes_of_addresses_and_routes_make_a_difference() {
+        let route = |attribute: Option<(&'static str, Value)>| {
+            let mut record = vec![
+                ("prefix", Value::U32(24)),
+                ("dest", Value::Text("198.51.100.0".to_owned())),
+            ];
+            record.extend(attribute);
+            let mut settings = Settings::new();
+            settings.set_raw("ipv4", "route-data", Value::records(vec![record]));
+            settings
+        };
+        let plain = route(None);
+        for (attribute, shown) in [
+            (("table", Value::U32(100)), "198.51.100.0/24 table 100"),
+            (("table", Value::U32(200)), "198.51.100.0/24 table 200"),
+            (("onlink", Value::Bool(true)), "198.51.100.0/24 onlink=yes"),
+        ] {
+            let other = route(Some(attribute));
+            assert_eq!(other.get("ipv4.routes").unwrap().unwrap(), shown);
+            assert_eq!(plain.diff(&other).len(), 1, "{shown}");
+        }
+        // The order of the attributes does not matter.
+        let record = vec![
+            ("dest", Value::Text("198.51.100.0".to_owned())),
+            ("prefix", Value::U32(24)),
+        ];
+        let mut same = Settings::new();
+        same.set_raw("ipv4", "route-data", Value::records(vec![record]));
+        assert_eq!(plain.diff(&same), []);
+
+        let mut settings = Settings::new();
+        settings.set("ipv4.addresses", "192.0.2.2/24").unwrap();
+        let mut labeled = settings.clone();
+        let record = vec![
+            ("address", Value::Text("192.0.2.2".to_owned())),
+            ("prefix", Value::U32(24)),
+            ("label", Value::Text("eth9:1".to_owned())),
+        ];
+        labeled.set_raw("ipv4", "address-data", Value::records(vec![record]));
+        assert_eq!(
+            settings.diff(&labeled)[0].after.as_deref(),
+            Some("192.0.2.2/24 label=eth9:1")
+        );
+    }
+
+    #[test]
+    fn what_stays_until_a_profile_is_used_again_is_no_difference() {
+        let stored = automatic();
+        let mut applied = stored.clone();
+        for (name, value) in [
+            ("connection.id", "another name"),
+            ("connection.autoconnect", "no"),
+        ] {
+            applied.set(name, value).unwrap();
+        }
+        applied.set_raw("connection", "stable-id", Value::Text("x".to_owned()));
+        assert_eq!(stored.diff_applied(&applied), []);
+        applied.set("connection.autoconnect-priority", "5").unwrap();
+        applied.set("ipv6.method", "link-local").unwrap();
+        let names: Vec<_> = stored
+            .diff_applied(&applied)
+            .into_iter()
+            .map(|diff| diff.name)
+            .collect();
+        assert_eq!(names, ["connection.autoconnect-priority", "ipv6.method"]);
+    }
+
+    #[test]
+    fn only_some_keys_are_reverted() {
+        let old = automatic();
+        let mut changed = old.clone();
+        changed.set("ipv4.method", "link-local").unwrap();
+        changed.set("ethernet.mtu", "1400").unwrap();
+        changed.set("wifi-security.psk", "a password").unwrap();
+        changed.set_raw("connection", "timestamp", Value::U64(2));
+        let keys = old.changed_keys(&changed);
+        let mut now = changed.clone();
+        now.set("ipv6.method", "disabled").unwrap();
+        now.revert(&keys, &old);
+        let mut wanted = old.clone();
+        wanted.set("ipv6.method", "disabled").unwrap();
+        wanted.set_raw("connection", "timestamp", Value::U64(2));
+        assert_eq!(now, wanted);
+    }
+
+    #[test]
+    fn protection_that_only_wpa3_has_goes_with_it() {
+        let mut settings = Settings::wifi("home", "network", "the password").unwrap();
+        settings.set("wifi-security.key-mgmt", "sae").unwrap();
+        settings.set("wifi-security.pmf", "required").unwrap();
+        settings.set("wifi-security.key-mgmt", "wpa-psk").unwrap();
+        assert_eq!(settings.get("wifi-security.pmf").unwrap(), None);
+        settings.set("wifi-security.pmf", "required").unwrap();
+        settings.set("wifi-security.key-mgmt", "wpa-psk").unwrap();
+        let pmf = settings.get("wifi-security.pmf").unwrap();
+        assert_eq!(pmf.as_deref(), Some("required"));
+    }
+
+    #[test]
+    fn names_and_passwords_keep_their_spaces() {
+        let settings = Settings::wifi("home", " net ", " pass word ").unwrap();
+        assert_eq!(settings.ssid().unwrap(), b" net ");
+        assert_eq!(settings.text(WIFI_SECURITY, "psk"), Some(" pass word "));
+    }
+
+    #[test]
+    fn old_forms_do_not_win_over_what_is_set() {
+        for name in ["ethernet.cloned-mac-address", "wifi.cloned-mac-address"] {
+            let section = Property::find(name).unwrap().section;
+            for text in ["02:00:00:00:00:0a", ""] {
+                let mut settings = Settings::new();
+                settings.set_raw(section, "cloned-mac-address", Value::bytes(&[2; 6]));
+                settings.set(name, text).unwrap();
+                assert_eq!(settings.raw(section, "cloned-mac-address"), None);
+                let wanted = (!text.is_empty()).then(|| text.to_uppercase());
+                assert_eq!(settings.get(name).unwrap(), wanted);
+            }
+        }
+        let mut settings = Settings::new();
+        settings.set_raw("ipv4", "dhcp-send-hostname", Value::Bool(false));
+        settings.set("ipv4.dhcp-send-hostname", "yes").unwrap();
+        assert_eq!(settings.list().len(), 1, "{:?}", settings.list());
+    }
+
+    #[test]
+    fn old_forms_are_dropped() {
         let mut settings = automatic();
+        settings
+            .set("ethernet.cloned-mac-address", "02:00:00:00:00:0a")
+            .unwrap();
+        settings.set_raw(ETHERNET, "cloned-mac-address", Value::bytes(&[2; 6]));
         settings.set("ipv4.addresses", "192.0.2.2/24").unwrap();
         settings.set_raw(
             "ipv4",
@@ -1016,6 +1481,7 @@ mod tests {
             .collect();
         let read = Settings::from_wire(&wire).unwrap();
         assert_eq!(read.raw("ipv4", "addresses"), None);
+        assert_eq!(read.raw(ETHERNET, "cloned-mac-address"), None);
         assert_eq!(read.addresses(), [cidr("192.0.2.2/24")]);
         // There is no new form to replace this one.
         assert!(read.raw("ipv4", "dns").is_some());

@@ -7,6 +7,7 @@
 //! * An **adapter** (device) has at most one active profile. Changing a profile does not change the adapter.
 //!   [`Manager::reapply`] does that without interrupting it, but not for all settings. [`Manager::activate`]
 //!   always does.
+//! * But if the adapter is idle, NetworkManager can use a profile by itself right after it was changed.
 //! * On Ubuntu, profiles on disk end up in `/etc/netplan`, even those made here.
 
 use std::collections::{BTreeMap, HashMap};
@@ -42,7 +43,21 @@ const POLL: Duration = Duration::from_millis(100);
 
 const TO_DISK: u32 = 0x1;
 const IN_MEMORY: u32 = 0x2;
+const IN_MEMORY_ONLY: u32 = 0x8;
 const BLOCK_AUTOCONNECT: u32 = 0x20;
+
+const UNSAVED: u32 = 0x1;
+const GENERATED: u32 = 0x2;
+const VOLATILE: u32 = 0x4;
+const EXTERNAL: u32 = 0x8;
+
+/// How NetworkManager refuses to change an adapter while it is up, although it could be taken down and up.
+const NOT_WHILE_UP: [&str; 2] = [
+    "org.freedesktop.NetworkManager.Device.IncompatibleConnection",
+    "org.freedesktop.NetworkManager.Device.NotActive",
+];
+/// How NetworkManager says that it has no secrets.
+const NO_SECRETS: &str = "org.freedesktop.NetworkManager.AgentManager.NoSecrets";
 
 /// A connection to NetworkManager.
 #[derive(Debug, Clone)]
@@ -137,7 +152,8 @@ pub struct ActiveProfile {
     pub id: String,
     /// What identifies it.
     pub uuid: String,
-    /// Whether it is completely up.
+    /// Whether NetworkManager is done with it. If the profile says that IPv4 or IPv6 may fail, one of them can
+    /// still be on its way.
     pub up: bool,
     /// Whether it has the preferred IPv4 default route.
     pub default4: bool,
@@ -156,6 +172,12 @@ pub struct Profile {
     pub file: Option<String>,
     /// Whether it, or its last changes, are lost when the computer restarts.
     pub in_memory: bool,
+    /// Whether NetworkManager made it by itself, for an adapter that had none. `Wired connection 1` is one.
+    pub generated: bool,
+    /// Whether NetworkManager deletes it when no adapter uses it any more.
+    pub volatile: bool,
+    /// Whether it only describes what something else than NetworkManager set up, such as the loopback adapter.
+    pub external: bool,
     /// Counts the changes to it.
     pub version: Option<u64>,
     /// All settings but the secrets.
@@ -166,11 +188,17 @@ pub struct Profile {
 
 /// Where a profile is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Storage {
+    /// Where it is. A new profile is stored on disk.
+    Keep,
     /// On disk, so that it outlives a restart.
     Disk,
-    /// Only in memory, until the computer restarts or the profile is deleted.
+    /// Only in memory, until the computer restarts or the profile is deleted. What is on disk stays there, and
+    /// is used again after a restart.
     Memory,
+    /// Only in memory. What is on disk is deleted.
+    MemoryOnly,
 }
 
 /// How a changed profile reached its adapter.
@@ -182,6 +210,31 @@ pub enum Applied {
     /// By taking it down and up again.
     Reactivated,
     /// It was not active, and still is not.
+    NotActive,
+    /// It was not active, and NetworkManager used it by itself.
+    ByItself,
+    /// The adapter was taken down.
+    Disconnected,
+}
+
+/// An activation that NetworkManager was asked for. [`Manager::wait_for`] waits for it.
+#[derive(Debug, Clone)]
+pub struct Activation {
+    profile: String,
+    interface: String,
+    active: OwnedObjectPath,
+    device: Option<OwnedObjectPath>,
+}
+
+/// A profile that was added, and not read yet.
+#[derive(Debug)]
+pub(crate) struct Added(OwnedObjectPath);
+
+/// How the current settings of a profile get to its adapter.
+#[derive(Debug)]
+pub(crate) enum BringUp {
+    Reapplied,
+    Activating(Activation),
     NotActive,
 }
 
@@ -429,19 +482,44 @@ impl Manager {
             .collect())
     }
 
-    /// Lists the profiles, by name.
+    /// Lists the profiles, by name. Without those that this user may not read.
+    ///
+    /// # Errors
+    ///
+    /// When there are profiles, but this user may not read any of them, among others.
     pub async fn profiles(&self) -> Result<Vec<Profile>> {
+        Ok(self.readable_profiles().await?.0)
+    }
+
+    /// Counts the profiles that this user may not read, such as those that belong to another user.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Manager::profiles`].
+    pub async fn unreadable_profiles(&self) -> Result<usize> {
+        Ok(self.readable_profiles().await?.1)
+    }
+
+    /// The profiles that this user may read, and how many others there are.
+    pub(crate) async fn readable_profiles(&self) -> Result<(Vec<Profile>, usize)> {
         let mut profiles = Vec::new();
+        let mut denied = Vec::new();
         for path in self
             .paths(SETTINGS, SETTINGS_INTERFACE, "ListConnections")
             .await?
         {
-            if let Some(profile) = self.read_profile(path).await? {
-                profiles.push(profile);
+            match self.read_profile(path).await {
+                Ok(profile) => profiles.extend(profile),
+                Err(error @ Error::Denied { .. }) => denied.push(error),
+                Err(error) => return Err(error),
             }
         }
         profiles.sort_by(|a, b| (&a.id, &a.uuid).cmp(&(&b.id, &b.uuid)));
-        Ok(profiles)
+        let count = denied.len();
+        match denied.pop() {
+            Some(error) if profiles.is_empty() => Err(error),
+            _ => Ok((profiles, count)),
+        }
     }
 
     /// Finds a profile by UUID or name.
@@ -467,10 +545,14 @@ impl Manager {
         };
         let settings = read_settings(&reply, what)?;
         let file = properties.text("Filename");
+        let flags = properties.number("Flags");
         Ok(Some(Profile {
             id: settings.id().unwrap_or_default().to_owned(),
             uuid: settings.uuid().unwrap_or_default().to_owned(),
-            in_memory: properties.flag("Unsaved") || properties.number("Flags") & 0x1 != 0,
+            in_memory: properties.flag("Unsaved") || flags & UNSAVED != 0,
+            generated: flags & GENERATED != 0,
+            volatile: flags & VOLATILE != 0,
+            external: flags & EXTERNAL != 0,
             version: properties.get("VersionId"),
             file: (!file.is_empty()).then_some(file),
             settings,
@@ -478,10 +560,64 @@ impl Manager {
         }))
     }
 
-    /// Stores a new profile, without using it.
+    /// Reads all secrets that NetworkManager has for a profile.
+    ///
+    /// # Errors
+    ///
+    /// When this user may not read them, among others.
+    pub(crate) async fn secrets(&self, profile: &Profile) -> Result<Settings> {
+        let what = || format!("read the secrets of {:?}", profile.id);
+        let mut secrets = Settings::new();
+        for section in profile.settings.sections_for_secrets() {
+            let reply = self
+                .call(
+                    &profile.path,
+                    PROFILE_INTERFACE,
+                    "GetSecrets",
+                    what(),
+                    &(section,),
+                )
+                .await;
+            let reply = match reply {
+                Err(error) if error.has_dbus_name(&[NO_SECRETS]) => continue,
+                reply => reply?,
+            };
+            secrets.merge(read_settings(&reply, what)?.secrets());
+        }
+        Ok(secrets)
+    }
+
+    /// Makes NetworkManager forget all secrets of a profile.
+    pub(crate) async fn clear_secrets(&self, profile: &Profile) -> Result<()> {
+        let what = format!("remove the secrets of {:?}", profile.id);
+        self.call(&profile.path, PROFILE_INTERFACE, "ClearSecrets", what, &())
+            .await?;
+        Ok(())
+    }
+
+    /// Stores a new profile, without using it. NetworkManager does not use it by itself either, until it was
+    /// used once.
     pub async fn add(&self, settings: &Settings, storage: Storage) -> Result<Profile> {
+        let added = self.request_addition(settings, storage, false).await?;
+        self.added(added, settings).await
+    }
+
+    /// Asks NetworkManager to store a new profile. [`Manager::added`] reads it.
+    pub(crate) async fn request_addition(
+        &self,
+        settings: &Settings,
+        storage: Storage,
+        for_later: bool,
+    ) -> Result<Added> {
         let what = || format!("store the profile {:?}", settings.id().unwrap_or_default());
-        let flags = storage.flags() | BLOCK_AUTOCONNECT;
+        let flags = match storage {
+            Storage::Keep | Storage::Disk => TO_DISK,
+            Storage::Memory | Storage::MemoryOnly => IN_MEMORY,
+        } | match for_later {
+            // NetworkManager uses it by itself if its settings say so.
+            true => 0,
+            false => BLOCK_AUTOCONNECT,
+        };
         let options: HashMap<&str, Variant<'_>> = HashMap::new();
         let body = (settings.to_wire()?, flags, options);
         let reply = self
@@ -497,12 +633,19 @@ impl Manager {
             .body()
             .deserialize()
             .map_err(|error| Error::service(SERVICE, what(), error))?;
-        self.read_profile(path)
+        Ok(Added(path))
+    }
+
+    pub(crate) async fn added(&self, added: Added, settings: &Settings) -> Result<Profile> {
+        self.read_profile(added.0)
             .await?
             .ok_or_else(|| Error::NoSuchProfile(settings.id().unwrap_or_default().to_owned()))
     }
 
-    /// Replaces the settings of a profile. Adapters that use it are not changed.
+    /// Replaces the settings of a profile. Adapters that use it are not changed. But if no adapter uses it,
+    /// NetworkManager can start to do so by itself.
+    ///
+    /// Without any secret among the settings, the profile keeps the ones that it has.
     ///
     /// # Errors
     ///
@@ -513,6 +656,18 @@ impl Manager {
         settings: &Settings,
         storage: Storage,
     ) -> Result<Profile> {
+        self.request_update(profile, settings, storage).await?;
+        // The object can be another one now.
+        self.profile(&profile.uuid).await
+    }
+
+    /// Like [`Manager::update`], without reading what was stored.
+    pub(crate) async fn request_update(
+        &self,
+        profile: &Profile,
+        settings: &Settings,
+        storage: Storage,
+    ) -> Result<()> {
         let what = || format!("change the profile {:?}", profile.id);
         let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
         if let Some(version) = profile.version {
@@ -521,8 +676,7 @@ impl Manager {
         let body = (settings.to_wire()?, storage.flags(), options);
         self.call(&profile.path, PROFILE_INTERFACE, "Update2", what(), &body)
             .await?;
-        // The object can be another one now.
-        self.profile(&profile.uuid).await
+        Ok(())
     }
 
     /// Deletes a profile. Adapters that use it go down.
@@ -539,16 +693,34 @@ impl Manager {
     ///
     /// When the adapter does not come up, among others.
     pub async fn activate(&self, profile: &Profile, interface: Option<&str>) -> Result<Device> {
+        let activation = self.request_activation(profile, interface).await?;
+        self.wait_for(&activation).await
+    }
+
+    /// Asks NetworkManager to use a profile. Without an adapter, NetworkManager chooses one.
+    ///
+    /// # Errors
+    ///
+    /// When NetworkManager refuses that. It does so if the adapter has no link, among others.
+    pub async fn request_activation(
+        &self,
+        profile: &Profile,
+        interface: Option<&str>,
+    ) -> Result<Activation> {
         let nothing =
             ObjectPath::try_from("/").map_err(|error| Error::unexpected("a path", error))?;
-        let device = match interface.or(profile.settings.interface()) {
+        let interface = interface.or(profile.settings.interface());
+        let device = match interface {
             Some(interface) if !is_software(&profile.settings) => {
-                self.device(interface).await?.path.into_inner()
+                Some(self.device(interface).await?.path)
             }
-            _ => nothing.clone(),
+            _ => None,
         };
         let what = || format!("use the profile {:?}", profile.id);
-        let body = (&profile.path, device, nothing);
+        let path = device
+            .clone()
+            .map_or_else(|| nothing.clone(), OwnedObjectPath::into_inner);
+        let body = (&profile.path, path, nothing);
         let reply = self
             .call(ROOT, NAME, "ActivateConnection", what(), &body)
             .await?;
@@ -556,26 +728,33 @@ impl Manager {
             .body()
             .deserialize()
             .map_err(|error| Error::service(SERVICE, what(), error))?;
-        // The object disappears at once if the adapter does not come up.
-        let known = (body.1.as_str() != "/").then(|| body.1.into());
-        self.wait_for(&active, profile, known).await
+        Ok(Activation {
+            profile: profile.id.clone(),
+            interface: interface.unwrap_or_default().to_owned(),
+            active,
+            device,
+        })
     }
 
-    async fn wait_for(
-        &self,
-        active: &str,
-        profile: &Profile,
-        mut device_path: Option<OwnedObjectPath>,
-    ) -> Result<Device> {
+    /// Waits until an adapter is up.
+    ///
+    /// # Errors
+    ///
+    /// When it does not come up, among others.
+    pub async fn wait_for(&self, activation: &Activation) -> Result<Device> {
         let failed = |interface: String, why: String| Error::NotActivated {
-            profile: profile.id.clone(),
+            profile: activation.profile.clone(),
             interface,
             why,
         };
         let deadline = Instant::now() + ACTIVATION_TIMEOUT;
-        let mut interface = profile.settings.interface().unwrap_or_default().to_owned();
+        let mut interface = activation.interface.clone();
+        // The activation disappears at once if the adapter does not come up.
+        let mut device_path = activation.device.clone();
         loop {
-            let properties = self.current_properties(active, ACTIVE_INTERFACE).await?;
+            let properties = self
+                .current_properties(&activation.active, ACTIVE_INTERFACE)
+                .await?;
             let device = properties.as_ref().and_then(|properties| {
                 let devices: Vec<OwnedObjectPath> = properties
                     .0
@@ -615,6 +794,17 @@ impl Manager {
         let device = self.device(interface).await?;
         let what = format!("disconnect {interface}");
         self.call(&device.path, DEVICE_INTERFACE, "Disconnect", what, &())
+            .await?;
+        Ok(())
+    }
+
+    /// Says whether NetworkManager may use profiles on an adapter by itself.
+    pub async fn set_autoconnect(&self, interface: &str, on: bool) -> Result<()> {
+        let device = self.device(interface).await?;
+        let what = format!("let NetworkManager use {interface} by itself");
+        let body = (DEVICE_INTERFACE, "Autoconnect", Variant::Bool(on));
+        let properties = "org.freedesktop.DBus.Properties";
+        self.call(&device.path, properties, "Set", what, &body)
             .await?;
         Ok(())
     }
@@ -671,24 +861,42 @@ impl Manager {
 
     /// Brings the current settings of a profile to the adapter that uses it, in the gentlest way.
     pub async fn apply(&self, profile: &Profile) -> Result<Applied> {
+        match self.bring_up(profile, true).await? {
+            BringUp::Reapplied => Ok(Applied::Reapplied),
+            BringUp::NotActive => Ok(Applied::NotActive),
+            BringUp::Activating(activation) => {
+                self.wait_for(&activation).await?;
+                Ok(Applied::Reactivated)
+            }
+        }
+    }
+
+    /// Like [`Manager::apply`], but without waiting. NetworkManager never looks at secrets if the adapter is to
+    /// stay up, which is what `gently` is about.
+    ///
+    /// # Errors
+    ///
+    /// When NetworkManager cannot be asked, among others. The adapter is not taken down then.
+    pub(crate) async fn bring_up(&self, profile: &Profile, gently: bool) -> Result<BringUp> {
         let devices = self.devices().await?;
         let device = devices.into_iter().find(|device| {
             let active = device.active.as_ref();
             active.is_some_and(|active| active.uuid == profile.uuid)
         });
         let Some(device) = device else {
-            return Ok(Applied::NotActive);
+            return Ok(BringUp::NotActive);
         };
         // A profile that moved to another adapter has to leave the old one.
-        let same_adapter = profile
-            .settings
-            .interface()
-            .is_none_or(|interface| interface == device.interface);
-        if same_adapter && self.reapply(&device.interface).await.is_ok() {
-            return Ok(Applied::Reapplied);
+        let wanted = profile.settings.interface().unwrap_or(&device.interface);
+        if gently && wanted == device.interface {
+            match self.reapply(wanted).await {
+                Ok(()) => return Ok(BringUp::Reapplied),
+                Err(error) if error.has_dbus_name(&NOT_WHILE_UP) => {}
+                Err(error) => return Err(error),
+            }
         }
-        self.activate(profile, None).await?;
-        Ok(Applied::Reactivated)
+        let activation = self.request_activation(profile, Some(wanted)).await?;
+        Ok(BringUp::Activating(activation))
     }
 
     /// Turns WiFi on or off.
@@ -735,23 +943,44 @@ impl Manager {
 }
 
 impl Storage {
+    /// The flags for a profile that exists.
     const fn flags(self) -> u32 {
         match self {
+            Self::Keep => 0,
             Self::Disk => TO_DISK,
             Self::Memory => IN_MEMORY,
+            Self::MemoryOnly => IN_MEMORY_ONLY,
         }
     }
 }
 
 impl Profile {
-    /// Where the profile should stay when it is changed.
+    /// Where the profile should be stored when it is changed on purpose: on disk, as the change would be lost at
+    /// a restart otherwise.
     #[must_use]
     pub const fn storage(&self) -> Storage {
-        if self.in_memory {
-            Storage::Memory
-        } else {
+        if self.in_memory || self.generated {
             Storage::Disk
+        } else {
+            Storage::Keep
         }
+    }
+
+    /// How much NetworkManager prefers the profile to others that it could use: its priority, and when it was
+    /// used last.
+    #[must_use]
+    pub fn preference(&self) -> (i128, i128) {
+        let number = |key| {
+            let value = self.settings.raw("connection", key);
+            value.and_then(Value::as_integer).unwrap_or(0)
+        };
+        (number("autoconnect-priority"), number("timestamp"))
+    }
+
+    /// Whether the profile goes away by itself, so that nothing can lead back to it.
+    #[must_use]
+    pub const fn is_passing(&self) -> bool {
+        self.volatile || self.external
     }
 }
 
@@ -804,7 +1033,7 @@ pub(crate) fn find_profile(profiles: Vec<Profile>, name: &str) -> Result<Profile
 }
 
 /// Whether NetworkManager makes the adapter by itself, so that it does not exist before.
-fn is_software(settings: &Settings) -> bool {
+pub(crate) fn is_software(settings: &Settings) -> bool {
     !matches!(
         settings.kind(),
         Some("802-3-ethernet" | "802-11-wireless") | None

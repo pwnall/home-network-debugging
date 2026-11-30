@@ -7,6 +7,8 @@
 //! * Round-trip times are by the monotonic clock. They do not include the time until this process got to
 //!   read the reply.
 //! * Sequence numbers have 16 bits in packets and 64 bits here. The first one is 1.
+//! * A loss is only known when the time for a reply is over. So events have the time at which their probe was
+//!   sent. It is by this computer's clock, to compare it with other logs.
 
 mod echo;
 mod tracker;
@@ -15,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::pin::pin;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Serialize, Serializer};
 use tokio::time::{MissedTickBehavior, interval, sleep_until};
@@ -130,13 +132,16 @@ pub(crate) fn as_seconds<S: Serializer>(
     serializer.serialize_f64(value.as_secs_f64())
 }
 
-/// Something that happened to a probe.
+/// Something that happened to a probe. `unix_time` is when the probe was sent, in seconds since 1970, by this
+/// computer's clock.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PingEvent {
     /// There was a reply.
     Reply {
+        /// When the probe was sent.
+        unix_time: f64,
         /// The probe.
         sequence: u64,
         /// The round-trip time.
@@ -152,12 +157,16 @@ pub enum PingEvent {
     },
     /// There was no reply in time. Losses are reported in their order.
     Lost {
+        /// When the probe was sent.
+        unix_time: f64,
         /// The probe.
         sequence: u64,
     },
     /// The probe failed. It counts as lost, except if there was a reply before, or the error is a
     /// [`ProbeError::Redirect`]. There may be such an event after a loss, and several for the same probe.
     Error {
+        /// When the probe was sent.
+        unix_time: f64,
         /// The probe.
         sequence: u64,
         /// What went wrong.
@@ -258,6 +267,8 @@ impl fmt::Display for ProbeError {
 /// What came out of a ping.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PingSummary {
+    /// When the first probe was sent, in seconds since 1970, by this computer's clock.
+    pub started_unix_time: Option<f64>,
     /// Probes, including those that this computer failed to send.
     pub sent: u64,
     /// Probes with a reply in time.
@@ -296,6 +307,8 @@ pub struct PingSummary {
 /// Losses one after the other.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Outage {
+    /// When the first lost probe was sent, in seconds since 1970, by this computer's clock.
+    pub unix_time: f64,
     /// How many probes were lost.
     pub lost: u64,
     /// The time from sending the first lost probe to sending the first one that was received again.
@@ -347,7 +360,7 @@ pub async fn ping(
             _ = ticks.tick(), if more => {
                 let sequence = tracker.sent + 1;
                 let (sent, result) = socket.send(sequence as u16);
-                tracker.send(sent);
+                tracker.send(sent, unix_time(SystemTime::now()));
                 if let Err(failure) = result {
                     tracker.failed(sequence, failure.into(), None, &mut on_event);
                 }
@@ -360,6 +373,11 @@ pub async fn ping(
         tracker.expire(read_until, &mut on_event);
     }
     Ok(tracker.finish())
+}
+
+fn unix_time(time: SystemTime) -> f64 {
+    let since = time.duration_since(UNIX_EPOCH);
+    since.unwrap_or_default().as_secs_f64()
 }
 
 /// The unit in which times are reported.
@@ -385,6 +403,7 @@ mod tests {
     #[test]
     fn events_are_serialized_with_their_names() {
         let event = PingEvent::Error {
+            unix_time: 1_700_000_000.25,
             sequence: 3,
             what: ProbeError::PacketTooBig {
                 mtu_bytes: Some(1400),
@@ -395,6 +414,7 @@ mod tests {
             serde_json::to_value(event).unwrap(),
             serde_json::json!({
                 "event": "error",
+                "unix_time": 1_700_000_000.25,
                 "sequence": 3,
                 "what": {"kind": "packet_too_big", "mtu_bytes": 1400},
                 "from": "192.0.2.1",
@@ -495,15 +515,19 @@ mod tests {
     #[tokio::test]
     async fn this_computer_replies() {
         for address in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let before = unix_time(SystemTime::now());
             let Some((summary, events)) = try_ping(address, &quick(3)).await else {
                 continue;
             };
+            let after = unix_time(SystemTime::now());
+            let mut times = vec![before, summary.started_unix_time.unwrap()];
             assert_eq!((summary.sent, summary.received), (3, 3), "{summary:?}");
             assert_eq!((summary.lost, summary.duplicates), (0, 0));
             assert!(summary.min_ms.unwrap() > 0.0, "{summary:?}");
             assert_eq!(events.len(), 3);
             for (event, number) in events.iter().zip(1..) {
                 let PingEvent::Reply {
+                    unix_time,
                     sequence,
                     ttl,
                     from,
@@ -515,6 +539,7 @@ mod tests {
                     panic!("{event:?}");
                 };
                 assert_eq!(*sequence, number);
+                times.push(*unix_time);
                 assert!(ttl.is_some());
                 assert_eq!(
                     from.map(|from| from.to_string()).as_deref(),
@@ -522,6 +547,9 @@ mod tests {
                 );
                 assert!(!duplicate && !late);
             }
+            times.push(after);
+            assert!(times.is_sorted(), "{times:?}");
+            assert_eq!(times[1], times[2]);
         }
     }
 
@@ -594,8 +622,22 @@ mod tests {
             return;
         }
         assert_eq!((summary.lost, summary.pending), (2, 0), "{events:?}");
-        let expected = [1, 2].map(|sequence| PingEvent::Lost { sequence });
-        assert_eq!(events, expected);
+        let [
+            PingEvent::Lost {
+                unix_time,
+                sequence: 1,
+            },
+            PingEvent::Lost { sequence: 2, .. },
+        ] = &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        // The time is not the one at which the loss was known.
+        assert!(
+            unix_time + 0.05 <= super::unix_time(SystemTime::now()),
+            "{unix_time}"
+        );
+        assert_eq!(summary.longest_outage.unwrap().unix_time, *unix_time);
     }
 
     #[tokio::test]

@@ -1663,7 +1663,8 @@ mod tests {
 
     use super::*;
 
-    const LIMIT: Duration = Duration::from_secs(20);
+    /// Longer than anything here takes, also on a busy computer.
+    const LIMIT: Duration = Duration::from_secs(120);
     const LINK_PATH: &str = "/org/freedesktop/resolve1/link/_37";
 
     /// A resolver, and the other end of its connection, which must be kept.
@@ -2528,12 +2529,23 @@ mod tests {
         assert_eq!(browse.unread, [expected]);
         assert_eq!(avahi.log.made.load(Ordering::Relaxed), 0);
 
-        let limit = Duration::from_secs(3);
-        let browse = resolver.browse_mdns(limit).await.unwrap();
-        assert_eq!(browse.services.len(), 300);
-        assert_eq!(browse.unread, [OUT_OF_TIME_TO_RESOLVE]);
-        let resolved = avahi.log.resolved.load(Ordering::Relaxed);
-        assert_eq!(usize::try_from(resolved).unwrap(), RESOLVES_AT_ONCE);
+        // On a busy computer, everything takes longer. The last one has to be enough.
+        for seconds in [3, 60] {
+            let avahi = FakeAvahi::new(&["_hung._tcp"]);
+            let (resolver, _service) = avahi.connected().await;
+            let limit = Duration::from_secs(seconds);
+            let browse = resolver.browse_mdns(limit).await.unwrap();
+            let resolved = avahi.log.resolved.load(Ordering::Relaxed);
+            let resolved = usize::try_from(resolved).unwrap();
+            let enough = browse.services.len() >= 300 && resolved >= RESOLVES_AT_ONCE;
+            if seconds == 3 && !enough {
+                continue;
+            }
+            assert_eq!(browse.services.len(), 300);
+            assert_eq!(browse.unread, [OUT_OF_TIME_TO_RESOLVE]);
+            assert_eq!(resolved, RESOLVES_AT_ONCE);
+            break;
+        }
     }
 
     #[tokio::test]

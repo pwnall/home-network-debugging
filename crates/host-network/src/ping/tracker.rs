@@ -17,6 +17,7 @@ pub(super) const MOST_WAITING: u128 = 1 << 14;
 #[derive(Debug, Clone, Copy)]
 struct Probe {
     sent: Instant,
+    unix_time: f64,
     state: State,
 }
 
@@ -28,6 +29,14 @@ enum State {
     AnsweredLate,
 }
 
+/// What a reply says about its probe.
+struct Answered {
+    unix_time: f64,
+    rtt: Duration,
+    duplicate: bool,
+    late: bool,
+}
+
 /// Knows what became of each probe.
 ///
 /// Replies can overtake each other, but outages and jitter are about the order of the probes. So probes are
@@ -35,6 +44,8 @@ enum State {
 #[derive(Debug)]
 pub(super) struct Tracker {
     timeout: Duration,
+    /// When the first probe was sent.
+    started_unix_time: Option<f64>,
     /// The newest probes, in their order.
     window: VecDeque<Probe>,
     /// How many probes were sent. The newest one has this sequence number.
@@ -51,6 +62,7 @@ impl Tracker {
     pub(super) fn new(interval: Duration, timeout: Duration) -> Self {
         Self {
             timeout,
+            started_unix_time: None,
             window: VecDeque::new(),
             sent: 0,
             counted: 0,
@@ -62,12 +74,14 @@ impl Tracker {
     }
 
     /// Notes that the next probe was sent.
-    pub(super) fn send(&mut self, sent: Instant) {
+    pub(super) fn send(&mut self, sent: Instant, unix_time: f64) {
+        self.started_unix_time.get_or_insert(unix_time);
         if self.window.len() >= WINDOW {
             self.window.pop_front();
         }
         self.window.push_back(Probe {
             sent,
+            unix_time,
             state: State::Waiting,
         });
         self.sent += 1;
@@ -101,16 +115,17 @@ impl Tracker {
                 let Some(sequence) = widen(incoming.sequence, self.sent) else {
                     return;
                 };
-                let Some((rtt, duplicate, late)) = self.answered(sequence, incoming.at, now) else {
+                let Some(answered) = self.answered(sequence, incoming.at, now) else {
                     return;
                 };
                 on_event(&PingEvent::Reply {
+                    unix_time: answered.unix_time,
                     sequence,
-                    rtt_ms: milliseconds(rtt.as_nanos()),
+                    rtt_ms: milliseconds(answered.rtt.as_nanos()),
                     ttl,
                     from: incoming.from,
-                    duplicate,
-                    late,
+                    duplicate: answered.duplicate,
+                    late: answered.late,
                 });
             }
             Answer::Error(what) => {
@@ -121,20 +136,15 @@ impl Tracker {
         }
     }
 
-    /// The round-trip time, and whether the reply is a duplicate and whether it is late.
-    fn answered(
-        &mut self,
-        sequence: u64,
-        at: Instant,
-        now: Instant,
-    ) -> Option<(Duration, bool, bool)> {
+    /// Notes a reply. `None` if its probe is forgotten.
+    fn answered(&mut self, sequence: u64, at: Instant, now: Instant) -> Option<Answered> {
         let probe = self.probe(sequence)?;
         // A reply from before its probe means that the wall clock was set.
         let rtt = at
             .checked_duration_since(probe.sent)
             .unwrap_or_else(|| now.saturating_duration_since(probe.sent));
-        let before = probe.state;
-        let (duplicate, late) = match before {
+        let unix_time = probe.unix_time;
+        let (duplicate, late) = match probe.state {
             State::Waiting => {
                 probe.state = State::Answered(rtt);
                 (false, false)
@@ -151,7 +161,12 @@ impl Tracker {
         } else if late {
             self.late += 1;
         }
-        Some((rtt, duplicate, late))
+        Some(Answered {
+            unix_time,
+            rtt,
+            duplicate,
+            late,
+        })
     }
 
     /// Notes an error.
@@ -168,8 +183,10 @@ impl Tracker {
         if probe.state == State::Waiting && !matches!(what, ProbeError::Redirect { .. }) {
             probe.state = State::Lost;
         }
+        let unix_time = probe.unix_time;
         *self.errors.entry(what.kind()).or_default() += 1;
         on_event(&PingEvent::Error {
+            unix_time,
             sequence,
             what,
             from,
@@ -189,7 +206,10 @@ impl Tracker {
                     break;
                 }
                 probe.state = State::Lost;
-                on_event(&PingEvent::Lost { sequence });
+                on_event(&PingEvent::Lost {
+                    unix_time: probe.unix_time,
+                    sequence,
+                });
             }
             let probe = *probe;
             self.statistics.count(probe);
@@ -206,6 +226,7 @@ impl Tracker {
             }
         }
         PingSummary {
+            started_unix_time: self.started_unix_time,
             sent: self.sent,
             pending,
             late: self.late,
@@ -246,6 +267,7 @@ struct Statistics {
 #[derive(Debug, Clone, Copy)]
 struct Losses {
     count: u64,
+    unix_time: f64,
     first: Instant,
     last: Instant,
 }
@@ -254,6 +276,7 @@ impl Losses {
     /// The outage, if it lasted until then.
     fn until(&self, end: Instant, ongoing: bool) -> Outage {
         Outage {
+            unix_time: self.unix_time,
             lost: self.count,
             duration_ms: milliseconds(end.saturating_duration_since(self.first).as_nanos()),
             ongoing,
@@ -287,6 +310,7 @@ impl Statistics {
                 self.lost += 1;
                 let losses = self.current_outage.get_or_insert(Losses {
                     count: 0,
+                    unix_time: probe.unix_time,
                     first: probe.sent,
                     last: probe.sent,
                 });
@@ -433,7 +457,7 @@ mod tests {
         /// Sends the next probe. Returns its sequence number.
         fn send(&mut self, ms: u32) -> u64 {
             let now = self.at(ms);
-            self.tracker.send(now);
+            self.tracker.send(now, f64::from(ms) / 1000.0);
             self.tracker.sent
         }
 
@@ -481,7 +505,7 @@ mod tests {
                         let late = if *late { " late" } else { "" };
                         format!("{sequence} in {rtt_ms}{duplicate}{late}")
                     }
-                    PingEvent::Lost { sequence } => format!("{sequence} lost"),
+                    PingEvent::Lost { sequence, .. } => format!("{sequence} lost"),
                     PingEvent::Error { sequence, what, .. } => format!("{sequence} {what}"),
                 })
                 .collect()
@@ -600,6 +624,7 @@ mod tests {
         assert_eq!(
             summary.longest_outage,
             Some(Outage {
+                unix_time: 0.3,
                 lost: 2,
                 duration_ms: 200.0,
                 ongoing: false
@@ -618,6 +643,7 @@ mod tests {
         assert_eq!(
             run.tracker.finish().longest_outage,
             Some(Outage {
+                unix_time: 0.1,
                 lost: 2,
                 duration_ms: 200.0,
                 ongoing: true
@@ -651,6 +677,40 @@ mod tests {
         assert_eq!((summary.received, summary.lost), (1, 2));
         let errors: Vec<_> = summary.errors.into_iter().collect();
         assert_eq!(errors, [("host_unreachable", 2), ("redirect", 1)]);
+    }
+
+    #[test]
+    fn times_are_those_of_sending() {
+        let mut run = Run::new();
+        for ms in [100, 200, 300, 400] {
+            run.send(ms);
+        }
+        run.reply(430, 2);
+        run.error(440, 3, ProbeError::HostUnreachable);
+        run.expire(5000);
+        run.reply(5010, 1);
+        let times: Vec<_> = run
+            .events
+            .iter()
+            .map(|event| match event {
+                PingEvent::Reply { unix_time, .. } => ("reply", *unix_time),
+                PingEvent::Lost { unix_time, .. } => ("lost", *unix_time),
+                PingEvent::Error { unix_time, .. } => ("error", *unix_time),
+            })
+            .collect();
+        assert_eq!(
+            times,
+            [
+                ("lost", 0.1),
+                ("reply", 0.2),
+                ("error", 0.3),
+                ("lost", 0.4),
+                ("reply", 0.1)
+            ]
+        );
+        let summary = run.tracker.finish();
+        assert_eq!(summary.started_unix_time, Some(0.1));
+        assert_eq!(summary.longest_outage.unwrap().unix_time, 0.3);
     }
 
     #[test]
@@ -700,7 +760,7 @@ mod tests {
         let mut last = None;
         for number in 1..=200_000_u32 {
             let sent = start + number * MS;
-            tracker.send(sent);
+            tracker.send(sent, 0.0);
             assert_eq!(tracker.sent, u64::from(number));
             let at = sent + MS / 2;
             let incoming = Incoming {

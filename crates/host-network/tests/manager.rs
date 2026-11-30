@@ -3,7 +3,7 @@
 mod support;
 
 use host_network::manager::{Applied, Storage};
-use host_network::{Error, Settings};
+use host_network::{Change, Error, Manager, Settings};
 use support::{Fake, cidr};
 
 #[tokio::test]
@@ -101,6 +101,220 @@ async fn profiles_that_are_not_in_use_stay_so() {
     let profile = manager.profile("spare").await.unwrap();
     assert_eq!(manager.apply(&profile).await.unwrap(), Applied::NotActive);
     assert_eq!(fake.calls(), [""; 0]);
+}
+
+#[tokio::test]
+async fn what_profiles_are_made_for_is_known() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    let flags = async |id: &str| {
+        let profile = manager.profile(id).await.unwrap();
+        let flags = [profile.in_memory, profile.generated];
+        (flags, profile.volatile, profile.external)
+    };
+    let of_others = support::external("lo", "lo", "loopback");
+    fake.add_external("lo", 32, of_others);
+    assert_eq!(flags("lo").await, ([true, true], true, true));
+    assert!(manager.profile("lo").await.unwrap().is_passing());
+    assert_eq!(flags("home").await, ([false, false], false, false));
+    assert_eq!(
+        manager.profile("home").await.unwrap().storage(),
+        Storage::Keep
+    );
+    fake.make_generated("Wired connection 1");
+    let generated = manager.profile("Wired connection 1").await.unwrap();
+    assert_eq!(
+        flags("Wired connection 1").await,
+        ([true, true], false, false)
+    );
+    // NetworkManager would make it anew after a restart.
+    assert_eq!(generated.storage(), Storage::Disk);
+    // Others are just gone then.
+    fake.state().named("home").in_memory = true;
+    let in_memory = manager.profile("home").await.unwrap();
+    assert_eq!(in_memory.storage(), Storage::Disk);
+}
+
+#[tokio::test]
+async fn profiles_of_other_users_are_left_out() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    assert_eq!(manager.unreadable_profiles().await.unwrap(), 0);
+    fake.state().named("home").unreadable = true;
+    let names = async || -> Vec<String> {
+        let profiles = manager.profiles().await.unwrap().into_iter();
+        profiles.map(|profile| profile.id).collect()
+    };
+    assert_eq!(names().await, ["Wired connection 1"]);
+    assert_eq!(manager.unreadable_profiles().await.unwrap(), 1);
+    let error = manager.profile("home").await.unwrap_err();
+    assert!(matches!(error, Error::NoSuchProfile(_)), "{error}");
+    // This is not what it looks like if there are no profiles.
+    fake.state().named("Wired connection 1").unreadable = true;
+    let error = manager.profiles().await.unwrap_err();
+    assert!(matches!(error, Error::Denied { .. }), "{error}");
+    assert!(manager.unreadable_profiles().await.is_err());
+}
+
+#[tokio::test]
+async fn profiles_stay_where_they_are_unless_told() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    for (storage, in_memory, on_disk) in [
+        (Storage::Keep, false, true),
+        (Storage::Memory, true, true),
+        (Storage::Keep, true, true),
+        (Storage::Disk, false, true),
+        (Storage::MemoryOnly, true, false),
+        (Storage::Keep, true, false),
+        (Storage::Disk, false, true),
+    ] {
+        let profile = manager.profile("home").await.unwrap();
+        let updated = manager.update(&profile, &profile.settings, storage).await;
+        assert_eq!(updated.unwrap().in_memory, in_memory, "{storage:?}");
+        let disk = fake.state().named("home").disk.is_some();
+        assert_eq!(disk, on_disk, "{storage:?}");
+    }
+}
+
+/// Changes a property of a profile without a guard.
+async fn set(manager: &Manager, id: &str, name: &str, value: &str) -> host_network::Result<()> {
+    let profile = manager.profile(id).await?;
+    let mut settings = profile.settings.clone();
+    settings.set(name, value)?;
+    let change = Change::Update {
+        profile: Box::new(profile),
+        settings,
+        storage: Storage::Keep,
+        activate_on: None,
+    };
+    manager.change(&change).await.map(|_| ())
+}
+
+#[tokio::test]
+async fn properties_can_be_set_back() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    for (id, name, other, default) in [
+        ("home", "connection.metered", "yes", "unknown"),
+        ("home", "connection.mdns", "yes", "default"),
+        ("home", "wifi.powersave", "disable", "default"),
+        ("home", "wifi-security.pmf", "optional", "default"),
+        ("home", "ipv4.dhcp-send-hostname", "no", "default"),
+        ("home", "ipv4.ignore-auto-routes", "yes", "no"),
+        ("home", "ipv6.ignore-auto-routes", "yes", "no"),
+        ("home", "ipv6.dns-priority", "5", "0"),
+        ("home", "ipv6.route-table", "100", "0"),
+        ("home", "ipv6.addr-gen-mode", "eui64", "default"),
+        ("home", "ipv6.ip6-privacy", "disabled", "unknown"),
+        ("Wired connection 1", "ethernet.mtu", "1400", "0"),
+        ("Wired connection 1", "ethernet.auto-negotiate", "yes", "no"),
+        ("Wired connection 1", "connection.autoconnect", "no", "yes"),
+        (
+            "Wired connection 1",
+            "connection.autoconnect-priority",
+            "5",
+            "0",
+        ),
+    ] {
+        for value in [other, default, other, ""] {
+            let result = set(&manager, id, name, value).await;
+            assert!(result.is_ok(), "{name}={value}: {result:?}");
+            let now = fake.settings(id).unwrap().get(name).unwrap();
+            assert_eq!(now.as_deref() == Some(other), value == other, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_goes_away_with_a_family_is_not_expected() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    let id = "Wired connection 1";
+    for family in ["ipv4", "ipv6"] {
+        let (may_fail, method) = (format!("{family}.may-fail"), format!("{family}.method"));
+        set(&manager, id, &may_fail, "no").await.unwrap();
+        set(&manager, id, &method, "disabled").await.unwrap();
+        let now = fake.settings(id).unwrap();
+        assert_eq!(now.get(&may_fail).unwrap(), None);
+        set(&manager, id, &method, "auto").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn hardware_addresses_can_be_changed_and_cleared() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    for (id, name) in [
+        ("home", "wifi.cloned-mac-address"),
+        ("Wired connection 1", "ethernet.cloned-mac-address"),
+    ] {
+        for value in [
+            "02:00:00:00:00:0a",
+            "02:00:00:00:00:0B",
+            "random",
+            "permanent",
+            "02:00:00:00:00:0c",
+            "",
+        ] {
+            let result = set(&manager, id, name, value).await;
+            assert!(result.is_ok(), "{name}={value}: {result:?}");
+            let now = fake.settings(id).unwrap().get(name).unwrap();
+            let wanted = match value.contains(':') {
+                true => value.to_uppercase(),
+                false => value.to_owned(),
+            };
+            assert_eq!(now.unwrap_or_default(), wanted, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn keys_that_are_no_secrets_do_not_get_in_the_way() {
+    use host_network::value::Value;
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    {
+        // NetworkManager sends these.
+        let mut state = fake.state();
+        let settings = &mut state.named("Wired connection 1").settings;
+        let file = Value::bytes(b"file:///a/key.pem\0");
+        settings.set_raw("802-1x", "private-key", file);
+        settings.set_raw("connection", "gateway-ping-timeout", Value::U32(5));
+    }
+    let before = fake.settings("Wired connection 1").unwrap();
+    set(&manager, "Wired connection 1", "ethernet.mtu", "1400")
+        .await
+        .unwrap();
+    set(&manager, "Wired connection 1", "ethernet.mtu", "")
+        .await
+        .unwrap();
+    let now = fake.settings("Wired connection 1").unwrap();
+    assert_eq!(now.diff(&before), []);
+}
+
+#[tokio::test]
+async fn activations_can_be_waited_for() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    fake.store(support::automatic("spare", "eth2"));
+    let profile = manager.profile("spare").await.unwrap();
+    let activation = manager.request_activation(&profile, None).await.unwrap();
+    assert_eq!(fake.calls(), ["activate spare on eth2"]);
+    let device = manager.wait_for(&activation).await.unwrap();
+    assert!(device.active.unwrap().up);
+    fake.state().device("eth2").carrier = false;
+    assert!(manager.request_activation(&profile, None).await.is_err());
+}
+
+#[tokio::test]
+async fn adapters_can_be_made_available_again() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    manager.disconnect("eth1").await.unwrap();
+    assert!(!manager.device("eth1").await.unwrap().autoconnect);
+    manager.set_autoconnect("eth1", true).await.unwrap();
+    assert!(manager.device("eth1").await.unwrap().autoconnect);
 }
 
 #[tokio::test]

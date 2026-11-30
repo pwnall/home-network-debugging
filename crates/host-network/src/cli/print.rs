@@ -1,92 +1,28 @@
-//! Output.
+//! What commands print.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use connection_check::{ConnectionChange, WatchReport};
 use host_network::ethernet::{DriverInfo, EthernetLink};
-use host_network::facts::{Facts, WifiFacts};
-use host_network::guard::{Done, UndoReason};
+use host_network::facts::{Facts, INTERNET, WifiFacts};
 use host_network::health::{Finding, Severity};
 use host_network::kernel::{
-    Adapter, AdapterChange, Address, Event, MAIN_TABLE, Neighbor, PathLookup, Route, RouteKind,
-    Rule, TimedEvent,
+    Adapter, Address, MAIN_TABLE, Neighbor, NextHop, PathLookup, Route, RouteKind, RoutePreference,
+    Rule,
 };
 use host_network::manager::{Applied, Device, Profile};
-use host_network::ping::{PingEvent, PingSummary};
-use host_network::profile::{PROPERTIES, PropertyDiff};
-use host_network::resolver::{DnsState, Lookup, MdnsBrowse};
+use host_network::profile::{PROPERTIES, Property, PropertyDiff};
+use host_network::resolver::{
+    DnsServer, DnsState, GlobalDns, LinkDns, Lookup, MdnsBrowse, MdnsService, SearchDomain,
+};
 use host_network::snapshot::SnapshotDiff;
 use host_network::trace::Hop;
 use host_network::wifi::{AccessPoint, Rate, WifiLink, printable_ssid};
 use serde::Serialize;
 use serde_json::json;
 
-/// Like `println!`, but does not panic when nobody reads the output any more. A guard has to go on then.
-macro_rules! out {
-    ($($text:tt)*) => {{
-        use std::io::Write;
-        let _ = writeln!(std::io::stdout(), $($text)*);
-    }};
-}
-
-/// Like `out!`, for what is not the result of a command.
-macro_rules! note {
-    ($($text:tt)*) => {{
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), $($text)*);
-    }};
-}
-
-pub(super) use note;
-
-fn json(value: &impl Serialize) -> Result<()> {
-    out!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
-}
-
-/// One document per line.
-fn json_line(value: &impl Serialize) {
-    if let Ok(text) = serde_json::to_string(value) {
-        out!("{text}");
-    }
-}
-
-fn table(header: &[&str], rows: &[Vec<String>]) {
-    let width = |column: usize| {
-        let cells = rows.iter().filter_map(|row| row.get(column));
-        cells
-            .map(|cell| cell.chars().count())
-            .chain([header[column].chars().count()])
-            .max()
-            .unwrap_or_default()
-    };
-    let widths: Vec<_> = (0..header.len()).map(width).collect();
-    let line = |cells: &mut dyn Iterator<Item = &str>| {
-        let cells: Vec<_> = cells
-            .zip(&widths)
-            .map(|(cell, &width)| format!("{cell:<width$}"))
-            .collect();
-        out!("{}", cells.join("  ").trim_end());
-    };
-    line(&mut header.iter().copied());
-    for row in rows {
-        line(&mut row.iter().map(String::as_str));
-    }
-}
-
-fn pairs(rows: &[(&str, String)]) {
-    let width = rows.iter().map(|(name, _)| name.len()).max();
-    let width = width.unwrap_or_default();
-    for (name, value) in rows.iter().filter(|(_, value)| !value.is_empty()) {
-        out!("{name:<width$}  {value}");
-    }
-}
-
-fn text<T: ToString>(value: Option<T>) -> String {
-    value.map(|value| value.to_string()).unwrap_or_default()
-}
+use super::output::{clean, json, list, note, out, pairs, table, tell, text, unit, yes};
+use super::session::Outcome;
 
 /// The name of a variant without a name for people.
 fn word(value: &impl Serialize) -> String {
@@ -96,46 +32,15 @@ fn word(value: &impl Serialize) -> String {
     }
 }
 
-fn yes(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
-}
-
-/// Text that comes from elsewhere, without what could confuse a terminal.
-fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
-        .collect()
-}
-
 fn mbps(value: f64) -> String {
     format!("{value:.0} Mbps")
 }
 
-fn clock(unix_time: f64) -> String {
-    // Times are only compared with each other, and with other tools that use UTC.
-    let seconds = Duration::try_from_secs_f64(unix_time).unwrap_or_default();
-    let day = seconds.as_secs() % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}Z",
-        day / 3600,
-        day / 60 % 60,
-        day % 60,
-        seconds.subsec_millis()
-    )
-}
-
-fn now() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    clock(now.unwrap_or_default().as_secs_f64())
-}
-
-/// The result of a command that has no other.
-pub fn done(as_json: bool, text: &str) -> Result<()> {
-    if as_json {
-        return json(&json!({ "result": text }));
+/// Says what is not known.
+fn not_read(errors: &[String]) {
+    for error in errors {
+        note!("Not read: {error}.");
     }
-    out!("{text}");
-    Ok(())
 }
 
 pub fn properties(as_json: bool) -> Result<()> {
@@ -145,40 +50,37 @@ pub fn properties(as_json: bool) -> Result<()> {
         });
         return json(&list.collect::<Vec<_>>());
     }
-    let rows: Vec<_> = PROPERTIES
-        .iter()
-        .map(|property| {
-            vec![
-                property.name.to_owned(),
-                property.about.to_owned(),
-                property.values(),
-            ]
-        })
-        .collect();
-    table(&["name", "about", "values"], &rows);
-    Ok(())
+    let row = |property: &Property| {
+        vec![
+            property.name.to_owned(),
+            property.about.to_owned(),
+            property.values(),
+        ]
+    };
+    table(&["name", "about", "values"], PROPERTIES.iter().map(row))
 }
 
 fn addresses(adapter: &Adapter) -> String {
     let shown = |address: &&Address| !address.temporary && !address.deprecated;
-    let list: Vec<_> = adapter
-        .addresses
-        .iter()
-        .filter(shown)
-        .map(|address| address.cidr.to_string())
-        .collect();
-    list.join(" ")
+    let shown = adapter.addresses.iter().filter(shown);
+    list(shown.map(|address| address.cidr), " ")
 }
 
 fn speed(facts: &Facts, interface: &str) -> String {
-    if let Some(wifi) = facts.wifi.get(interface) {
-        let link = wifi.link.as_ref();
-        let rate = link.and_then(|link| link.tx.as_ref());
-        return rate.map(|rate| mbps(rate.mbps)).unwrap_or_default();
+    if let Some(wifi) = facts.wifi.as_ref().and_then(|wifi| wifi.get(interface)) {
+        let rate = wifi.connection().and_then(|link| link.tx.as_ref());
+        return text(rate.map(|rate| mbps(rate.mbps)));
     }
     let cable = facts.cables.get(interface);
-    let speed = cable.and_then(|cable| cable.speed_mbps);
-    speed.map(|speed| mbps(speed.into())).unwrap_or_default()
+    unit(cable.and_then(|cable| cable.speed_mbps), "Mbps")
+}
+
+fn link_state(adapter: &Adapter) -> &'static str {
+    match (adapter.up, adapter.carrier) {
+        (false, _) => "off",
+        (_, false) => "down",
+        (_, true) => "up",
+    }
 }
 
 pub fn status(facts: &Facts, as_json: bool) -> Result<()> {
@@ -190,80 +92,97 @@ pub fn status(facts: &Facts, as_json: bool) -> Result<()> {
             "cables": facts.cables,
             "wifi": wifi_json(facts),
             "dns": facts.dns,
-            "default_routes": default_routes(facts).collect::<Vec<_>>(),
+            "default_routes": facts.routes.as_ref().map(|routes| default_routes(routes)),
+            "rules": facts.rules,
+            "paths": facts.paths,
+            "unreadable_profiles": facts.unreadable_profiles,
             "unread": facts.unread,
         }));
     }
-    let rows: Vec<_> = facts
-        .adapters
-        .iter()
-        .filter(|adapter| {
-            let known = facts.device(&adapter.name);
-            known.is_none_or(|device| !matches!(device.kind.as_str(), "loopback" | "wifi-p2p"))
-        })
-        .map(|adapter| {
-            let device = facts.device(&adapter.name);
-            let role = facts.layout.port(&adapter.name);
-            let profile = device.and_then(|device| device.active.as_ref());
-            vec![
-                adapter.name.clone(),
-                adapter.kind.to_string(),
-                role.map(|port| port.role.clone()).unwrap_or_default(),
-                if adapter.carrier { "up" } else { "down" }.to_owned(),
-                speed(facts, &adapter.name),
-                profile
-                    .map(|profile| clean(&profile.id))
-                    .unwrap_or_default(),
-                addresses(adapter),
-            ]
-        })
-        .collect();
-    table(
-        &[
-            "adapter",
-            "kind",
-            "role",
-            "link",
-            "speed",
-            "profile",
-            "addresses",
-        ],
-        &rows,
-    );
-    out!("");
+    if let Some(adapters) = &facts.adapters {
+        status_table(facts, adapters)?;
+        out!("");
+    }
     if let Some(overview) = &facts.overview {
         out!("Internet: {} ({})", overview.connectivity, overview.state);
     }
-    for route in default_routes(facts) {
-        out!(
-            "default route: {} through {}, metric {}",
-            text(route.gateway),
-            route.interface.as_deref().unwrap_or("several adapters"),
-            route.metric.unwrap_or(0)
-        );
+    for (address, family) in INTERNET.iter().zip(["IPv4", "IPv6"]) {
+        if let Some(lookup) = facts.paths.get(address) {
+            out!("{family} to the Internet: {}", path_line(lookup));
+        }
     }
-    for (name, wifi) in &facts.wifi {
-        if let Some(link) = &wifi.link {
+    for route in default_routes(facts.routes.as_deref().unwrap_or_default()) {
+        out!("route: {}", route_line(route));
+    }
+    for rule in facts.rules.iter().flatten() {
+        if !rule.is_usual() {
+            out!("rule {}: {rule}", rule.priority);
+        }
+    }
+    for (name, wifi) in facts.wifi.iter().flatten() {
+        if let Some(link) = wifi.connection() {
             out!("{name}: {}", wifi_line(link));
         }
     }
-    for error in &facts.unread {
-        note!("Not read: {error}.");
+    if facts.unreadable_profiles > 0 {
+        let count = facts.unreadable_profiles;
+        note!("Not read: {count} profiles, as this user may not read them.");
     }
+    not_read(&facts.unread);
     Ok(())
 }
 
-fn default_routes(facts: &Facts) -> impl Iterator<Item = &Route> {
-    facts.routes.iter().filter(|route| {
-        route.to.is_none() && route.table == MAIN_TABLE && route.kind == RouteKind::Unicast
-    })
+fn status_table(facts: &Facts, adapters: &[Adapter]) -> Result<()> {
+    let is_shown = |adapter: &&Adapter| {
+        let known = facts.device(&adapter.name);
+        known.is_none_or(|device| !matches!(device.kind.as_str(), "loopback" | "wifi-p2p"))
+    };
+    let row = |adapter: &Adapter| {
+        let device = facts.device(&adapter.name);
+        let role = facts.layout.port(&adapter.name);
+        let profile = device.and_then(|device| device.active.as_ref());
+        vec![
+            adapter.name.clone(),
+            adapter.kind.to_string(),
+            text(role.map(|port| &port.role)),
+            link_state(adapter).to_owned(),
+            speed(facts, &adapter.name),
+            text(profile.map(|profile| clean(&profile.id))),
+            addresses(adapter),
+        ]
+    };
+    let header = [
+        "adapter",
+        "kind",
+        "role",
+        "link",
+        "speed",
+        "profile",
+        "addresses",
+    ];
+    table(&header, adapters.iter().filter(is_shown).map(row))
+}
+
+/// The default routes in the main table that can be used.
+fn default_routes(routes: &[Route]) -> Vec<&Route> {
+    let is_default = |route: &&Route| {
+        route.to.is_none()
+            && route.table == MAIN_TABLE
+            && route.kind == RouteKind::Unicast
+            && !route.dead
+    };
+    routes.iter().filter(is_default).collect()
 }
 
 fn wifi_json(facts: &Facts) -> serde_json::Value {
-    let list = facts.wifi.iter().map(|(name, wifi)| {
+    let Some(wifi) = &facts.wifi else {
+        return serde_json::Value::Null;
+    };
+    let list = wifi.iter().map(|(name, wifi)| {
         let value = json!({
             "interface": wifi.interface,
-            "link": wifi.link,
+            "connected": wifi.link.as_ref().map(Option::is_some),
+            "link": wifi.connection(),
             "power_save": wifi.power_save,
             "access_points": wifi.access_points,
         });
@@ -273,23 +192,15 @@ fn wifi_json(facts: &Facts) -> serde_json::Value {
 }
 
 fn wifi_line(link: &WifiLink) -> String {
-    let mut parts = vec![
+    let parts = [
         printable_ssid(link.ssid.as_deref().unwrap_or_default()),
         link.bssid.to_string(),
+        text(link.channel.map(|channel| format!("channel {channel}"))),
+        unit(link.frequency_mhz, "MHz"),
+        text(link.width_mhz.map(|width| format!("{width} MHz wide"))),
+        unit(link.signal_average_dbm.or(link.signal_dbm), "dBm"),
     ];
-    if let Some(channel) = link.channel {
-        parts.push(format!("channel {channel}"));
-    }
-    if let Some(frequency) = link.frequency_mhz {
-        parts.push(format!("{frequency} MHz"));
-    }
-    if let Some(width) = link.width_mhz {
-        parts.push(format!("{width} MHz wide"));
-    }
-    if let Some(signal) = link.signal_average_dbm.or(link.signal_dbm) {
-        parts.push(format!("{signal} dBm"));
-    }
-    parts.join(", ")
+    list(parts.iter().filter(|part| !part.is_empty()), ", ")
 }
 
 pub fn findings(findings: &[Finding], all: bool, as_json: bool) -> Result<()> {
@@ -320,6 +231,7 @@ pub fn findings(findings: &[Finding], all: bool, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Everything about an adapter. `facts` say what could not be read.
 pub fn adapter(
     facts: &Facts,
     interface: &str,
@@ -329,63 +241,57 @@ pub fn adapter(
     let adapter = facts.adapter(interface);
     let device = facts.device(interface);
     let cable = facts.cables.get(interface);
-    let wifi = facts.wifi.get(interface);
+    let wifi = facts.wifi.as_ref().and_then(|wifi| wifi.get(interface));
     let dns = facts.dns.as_ref().and_then(|dns| {
         let mut links = dns.links.iter();
         links.find(|link| link.interface.as_deref() == Some(interface))
     });
-    let routes: Vec<_> = facts
-        .routes
-        .iter()
-        .filter(|route| route.table == MAIN_TABLE)
-        .filter(|route| route.interface.as_deref() == Some(interface))
-        .collect();
+    let routes = facts.routes.as_ref().map(|routes| {
+        let is_it = |name: &Option<String>| name.as_deref() == Some(interface);
+        let uses = |route: &&Route| {
+            let mut hops = route.next_hops.iter();
+            is_it(&route.interface) || hops.any(|hop| is_it(&hop.interface))
+        };
+        let main = routes.iter().filter(|route| route.table == MAIN_TABLE);
+        main.filter(uses).collect::<Vec<_>>()
+    });
     if as_json {
         return json(&json!({
             "adapter": adapter,
             "device": device,
             "cable": cable,
             "driver": driver,
-            "wifi": wifi.and_then(|wifi| wifi.link.as_ref()),
+            "wifi": wifi.and_then(WifiFacts::connection),
             "power_save": wifi.and_then(|wifi| wifi.power_save),
             "dns": dns,
             "routes": routes,
             "settings": facts.applied.get(interface).map(host_network::Settings::list),
+            "unread": facts.unread,
         }));
     }
     if let Some(adapter) = adapter {
-        show_adapter(adapter);
+        show_adapter(adapter)?;
     }
     if let Some(device) = device {
-        show_device(device);
+        show_device(device)?;
     }
     if let Some(driver) = driver {
         pairs(&[
             ("driver", text(driver.driver.as_ref())),
             ("driver version", text(driver.version.as_ref())),
             ("firmware", text(driver.firmware.as_ref())),
-        ]);
+        ])?;
     }
     if let Some(cable) = cable {
-        show_cable(cable);
+        show_cable(cable)?;
     }
-    if let Some(WifiFacts {
-        link: Some(link),
-        power_save,
-        ..
-    }) = wifi
-    {
-        show_link(link, *power_save);
+    if let Some(wifi) = wifi {
+        show_wifi(wifi)?;
     }
     if let Some(dns) = dns {
-        let servers: Vec<_> = dns
-            .servers
-            .iter()
-            .map(|server| server.address.to_string())
-            .collect();
-        pairs(&[("DNS servers", servers.join(" "))]);
+        out!("DNS: {}", link_dns(dns));
     }
-    for route in routes {
+    for route in routes.into_iter().flatten() {
         out!("route: {}", route_line(route));
     }
     if let Some(settings) = facts.applied.get(interface) {
@@ -395,11 +301,13 @@ pub fn adapter(
             out!("  {name} = {}", clean(&value));
         }
     }
+    not_read(&facts.unread);
     Ok(())
 }
 
-fn show_adapter(adapter: &Adapter) {
+fn show_adapter(adapter: &Adapter) -> Result<()> {
     let hardware = adapter.device.as_ref();
+    let permanent = adapter.permanent_mac;
     pairs(&[
         ("adapter", adapter.name.clone()),
         ("other names", adapter.alternative_names.join(" ")),
@@ -407,11 +315,7 @@ fn show_adapter(adapter: &Adapter) {
         ("MAC", text(adapter.mac)),
         (
             "permanent MAC",
-            text(
-                adapter
-                    .permanent_mac
-                    .filter(|mac| Some(*mac) != adapter.mac),
-            ),
+            text(permanent.filter(|mac| Some(*mac) != adapter.mac)),
         ),
         (
             "product",
@@ -420,33 +324,15 @@ fn show_adapter(adapter: &Adapter) {
         ("bus", text(hardware.and_then(|device| device.bus.as_ref()))),
         (
             "USB",
-            hardware
-                .and_then(|device| device.usb_speed_mbps)
-                .map(|speed| mbps(speed.into()))
-                .unwrap_or_default(),
+            unit(hardware.and_then(|device| device.usb_speed_mbps), "Mbps"),
         ),
         ("MTU", text(adapter.mtu)),
         ("state", adapter.state.clone()),
-        ("link", yes(adapter.carrier).to_owned()),
+        ("link", link_state(adapter).to_owned()),
         ("link changes", text(adapter.carrier_changes)),
-    ]);
+    ])?;
     for address in &adapter.addresses {
-        let mut notes = Vec::new();
-        for (is, note) in [
-            (address.dynamic, "dynamic"),
-            (address.temporary, "temporary"),
-            (address.deprecated, "deprecated"),
-            (address.tentative, "tentative"),
-            (address.duplicate, "DUPLICATE"),
-        ] {
-            if is {
-                notes.push(note.to_owned());
-            }
-        }
-        if let Some(valid) = address.valid_for_seconds {
-            notes.push(format!("valid for {valid} s"));
-        }
-        out!("address: {} {}", address.cidr, notes.join(", "));
+        out!("address: {}", address_line(address));
     }
     if let Some(counters) = &adapter.counters {
         out!(
@@ -465,126 +351,110 @@ fn show_adapter(adapter: &Adapter) {
             counters.tx_dropped
         );
     }
+    Ok(())
 }
 
-fn show_device(device: &Device) {
+fn address_line(address: &Address) -> String {
+    let mut parts = vec![address.cidr.to_string()];
+    let notes = [
+        (address.dynamic, "dynamic"),
+        (address.temporary, "temporary"),
+        (address.deprecated, "deprecated"),
+        (address.tentative, "tentative"),
+        (address.duplicate, "DUPLICATE"),
+    ];
+    let notes = notes.iter().filter(|(is, _)| *is);
+    parts.extend(notes.map(|(_, note)| (*note).to_owned()));
+    let valid = address.valid_for_seconds;
+    parts.extend(valid.map(|seconds| format!("valid for {seconds} s")));
+    parts.join(", ")
+}
+
+fn show_device(device: &Device) -> Result<()> {
     let mut state = device.state.name().to_owned();
     if !device.reason.is_empty() {
         state = format!("{state}: {}", device.reason);
     }
+    let profile = device.active.as_ref();
     pairs(&[
         ("NetworkManager", state),
-        (
-            "profile",
-            device
-                .active
-                .as_ref()
-                .map(|active| clean(&active.id))
-                .unwrap_or_default(),
-        ),
+        ("profile", text(profile.map(|active| clean(&active.id)))),
         ("managed", yes(device.managed).to_owned()),
         ("Internet IPv4", device.connectivity4.to_owned()),
         ("Internet IPv6", device.connectivity6.to_owned()),
-    ]);
+    ])?;
     for (name, value) in &device.dhcp4 {
         out!("DHCP {name}: {}", clean(value));
     }
+    Ok(())
 }
 
-fn show_cable(cable: &EthernetLink) {
+fn show_cable(cable: &EthernetLink) -> Result<()> {
+    let eee = cable.eee.as_ref().map(|eee| {
+        let enabled = if eee.enabled { "enabled" } else { "disabled" };
+        let active = if eee.active { "active" } else { "not active" };
+        format!("{enabled}, {active}")
+    });
+    let pause = cable.pause;
+    let pause = pause.map(|pause| format!("receive {}, send {}", yes(pause.rx), yes(pause.tx)));
     pairs(&[
-        (
-            "speed",
-            cable
-                .speed_mbps
-                .map(|speed| mbps(speed.into()))
-                .unwrap_or_default(),
-        ),
+        ("speed", unit(cable.speed_mbps, "Mbps")),
         ("duplex", text(cable.duplex)),
         ("negotiated", text(cable.autonegotiation.map(yes))),
         ("port", text(cable.port.as_ref())),
         ("offered", cable.advertised.join(" ")),
         ("offered by the other end", cable.partner.join(" ")),
-        (
-            "Energy Efficient Ethernet",
-            cable
-                .eee
-                .as_ref()
-                .map(|eee| {
-                    format!(
-                        "{}, {}",
-                        if eee.enabled { "enabled" } else { "disabled" },
-                        if eee.active { "active" } else { "not active" }
-                    )
-                })
-                .unwrap_or_default(),
-        ),
-        (
-            "flow control",
-            cable
-                .pause
-                .map(|pause| format!("receive {}, send {}", yes(pause.rx), yes(pause.tx)))
-                .unwrap_or_default(),
-        ),
-    ]);
-    for error in &cable.unread {
-        note!("Not read: {error}.");
-    }
+        ("Energy Efficient Ethernet", text(eee)),
+        ("flow control", text(pause)),
+    ])?;
+    not_read(&cable.unread);
+    Ok(())
 }
 
 fn rate(rate: &Rate) -> String {
-    let mut parts = vec![mbps(rate.mbps), rate.generation.to_string()];
-    if let Some(mcs) = rate.mcs {
-        parts.push(format!("MCS {mcs}"));
-    }
-    if let Some(streams) = rate.streams {
-        parts.push(format!("{streams} streams"));
-    }
-    if let Some(width) = rate.width_mhz {
-        parts.push(format!("{width} MHz"));
-    }
-    parts.join(", ")
+    let parts = [
+        Some(mbps(rate.mbps)),
+        Some(rate.generation.to_string()),
+        rate.mcs.map(|mcs| format!("MCS {mcs}")),
+        rate.streams.map(|streams| format!("{streams} streams")),
+        rate.width_mhz.map(|width| format!("{width} MHz")),
+    ];
+    list(parts.into_iter().flatten(), ", ")
 }
 
-fn show_link(link: &WifiLink, power_save: Option<bool>) {
-    let dbm = |value: Option<i32>| {
-        value
-            .map(|value| format!("{value} dBm"))
-            .unwrap_or_default()
-    };
+fn show_wifi(wifi: &WifiFacts) -> Result<()> {
+    match &wifi.link {
+        Some(Some(link)) => show_link(link, wifi.power_save),
+        Some(None) => {
+            out!("{} is not connected.", wifi.interface.name);
+            Ok(())
+        }
+        None => {
+            out!(
+                "It is not known whether {} is connected.",
+                wifi.interface.name
+            );
+            Ok(())
+        }
+    }
+}
+
+fn show_link(link: &WifiLink, power_save: Option<bool>) -> Result<()> {
     pairs(&[
         (
             "network",
             printable_ssid(link.ssid.as_deref().unwrap_or_default()),
         ),
         ("access point", link.bssid.to_string()),
-        (
-            "frequency",
-            link.frequency_mhz
-                .map(|mhz| format!("{mhz} MHz"))
-                .unwrap_or_default(),
-        ),
+        ("frequency", unit(link.frequency_mhz, "MHz")),
         ("channel", text(link.channel)),
-        (
-            "width",
-            link.width_mhz
-                .map(|mhz| format!("{mhz} MHz"))
-                .unwrap_or_default(),
-        ),
-        ("signal", dbm(link.signal_dbm)),
-        ("average signal", dbm(link.signal_average_dbm)),
-        ("beacon signal", dbm(link.beacon_signal_average_dbm)),
-        ("sends at", link.tx.as_ref().map(rate).unwrap_or_default()),
-        (
-            "receives at",
-            link.rx.as_ref().map(rate).unwrap_or_default(),
-        ),
-        (
-            "connected for",
-            link.connected_for_seconds
-                .map(|s| format!("{s} s"))
-                .unwrap_or_default(),
-        ),
+        ("width", unit(link.width_mhz, "MHz")),
+        ("signal", unit(link.signal_dbm, "dBm")),
+        ("average signal", unit(link.signal_average_dbm, "dBm")),
+        ("beacon signal", unit(link.beacon_signal_average_dbm, "dBm")),
+        ("sends at", text(link.tx.as_ref().map(rate))),
+        ("receives at", text(link.rx.as_ref().map(rate))),
+        ("connected for", unit(link.connected_for_seconds, "s")),
         ("sent", text(link.tx_packets)),
         ("sent again", text(link.tx_retries)),
         ("not delivered", text(link.tx_failed)),
@@ -592,23 +462,31 @@ fn show_link(link: &WifiLink, power_save: Option<bool>) {
         ("dropped", text(link.rx_dropped)),
         ("beacons lost", text(link.beacon_loss)),
         ("power saving", text(power_save.map(yes))),
-    ]);
+    ])
 }
 
-pub fn wifi_status(facts: &Facts, as_json: bool) -> Result<()> {
+/// The WiFi connections. Returns whether they are known.
+pub fn wifi_status(facts: &Facts, as_json: bool) -> Result<bool> {
+    let known = wifi_is_known(facts);
     if as_json {
-        return json(&wifi_json(facts));
+        json(&json!({ "adapters": wifi_json(facts), "unread": facts.unread }))?;
+        return Ok(known);
     }
-    if facts.wifi.is_empty() {
-        out!("This computer has no WiFi.");
+    match &facts.wifi {
+        None => out!("It is not known whether this computer has WiFi."),
+        Some(wifi) if wifi.is_empty() => out!("This computer has no WiFi."),
+        Some(_) => {}
     }
-    for (name, wifi) in &facts.wifi {
-        match &wifi.link {
-            Some(link) => show_link(link, wifi.power_save),
-            None => out!("{name} is not connected."),
-        }
+    for wifi in facts.wifi.iter().flat_map(|wifi| wifi.values()) {
+        show_wifi(wifi)?;
     }
-    Ok(())
+    not_read(&facts.unread);
+    Ok(known)
+}
+
+fn wifi_is_known(facts: &Facts) -> bool {
+    let wifi = facts.wifi.as_ref();
+    wifi.is_some_and(|wifi| wifi.values().all(|one| one.link.is_some()))
 }
 
 pub fn access_points(points: &[AccessPoint], as_json: bool) -> Result<()> {
@@ -620,36 +498,24 @@ pub fn access_points(points: &[AccessPoint], as_json: bool) -> Result<()> {
         let signal = |point: &AccessPoint| point.signal_dbm.unwrap_or(f64::MIN);
         signal(b).total_cmp(&signal(a))
     });
-    let rows: Vec<_> = points
-        .into_iter()
-        .map(|point| {
-            let load = point.channel_utilization_percent;
-            vec![
-                if point.associated { "*" } else { "" }.to_owned(),
-                point.bssid.to_string(),
-                point
-                    .ssid
-                    .as_deref()
-                    .map_or_else(|| "(hidden)".to_owned(), printable_ssid),
-                text(point.band),
-                text(point.channel),
-                text(point.width_mhz),
-                point
-                    .signal_dbm
-                    .map(|dbm| format!("{dbm:.0}"))
-                    .unwrap_or_default(),
-                load.map(|percent| format!("{percent:.0}%"))
-                    .unwrap_or_default(),
-                text(point.stations),
-                text(point.generation),
-                point.security.join(" "),
-                point
-                    .seen_ms_ago
-                    .map(|ms| format!("{} s", ms / 1000))
-                    .unwrap_or_default(),
-            ]
-        })
-        .collect();
+    let row = |point: &AccessPoint| {
+        let network = point.ssid.as_deref();
+        let load = point.channel_utilization_percent;
+        vec![
+            if point.associated { "*" } else { "" }.to_owned(),
+            point.bssid.to_string(),
+            network.map_or_else(|| "(hidden)".to_owned(), printable_ssid),
+            text(point.band),
+            text(point.channel),
+            text(point.width_mhz),
+            text(point.signal_dbm.map(|dbm| format!("{dbm:.0}"))),
+            text(load.map(|percent| format!("{percent:.0}%"))),
+            text(point.stations),
+            text(point.generation),
+            point.security.join(" "),
+            unit(point.seen_ms_ago.map(|ms| ms / 1000), "s"),
+        ]
+    };
     table(
         &[
             "",
@@ -665,63 +531,80 @@ pub fn access_points(points: &[AccessPoint], as_json: bool) -> Result<()> {
             "security",
             "age",
         ],
-        &rows,
-    );
-    Ok(())
+        points.into_iter().map(row),
+    )
 }
 
-pub fn counters(counters: &BTreeMap<String, u64>, as_json: bool) -> Result<()> {
+pub fn counters(
+    counters: &BTreeMap<String, u64>,
+    unread: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
     if as_json {
-        return json(counters);
+        json(counters)?;
+    } else {
+        let width = counters.keys().map(String::len).max().unwrap_or_default();
+        for (name, value) in counters.iter().filter(|(_, value)| **value > 0) {
+            out!("{name:<width$}  {value}");
+        }
+        let zero = counters.values().filter(|value| **value == 0).count();
+        out!("{zero} others are zero.");
     }
-    let width = counters.keys().map(String::len).max().unwrap_or_default();
-    for (name, value) in counters.iter().filter(|(_, value)| **value > 0) {
-        out!("{name:<width$}  {value}");
+    if let Some(error) = unread {
+        note!("Not read: {error}.");
     }
-    let zero = counters.values().filter(|value| **value == 0).count();
-    out!("{zero} others are zero.");
     Ok(())
 }
 
-pub fn counter_changes(changes: &BTreeMap<String, u64>, as_json: bool) -> Result<()> {
-    if as_json {
-        json_line(&json!({ "time": now(), "changes": changes }));
-        return Ok(());
-    }
-    let list: Vec<_> = changes
-        .iter()
-        .map(|(name, more)| format!("{name} +{more}"))
-        .collect();
-    out!("{}  {}", now(), list.join(", "));
-    Ok(())
-}
-
-fn route_line(route: &Route) -> String {
-    let mut line = match route.to {
+/// A route, with all that decides whether it is used.
+pub fn route_line(route: &Route) -> String {
+    let to = match route.to {
         Some(to) => to.to_string(),
         None => format!("default ({})", route.family),
     };
-    if let Some(gateway) = route.gateway {
-        line.push_str(&format!(" via {gateway}"));
-    }
-    if let Some(interface) = &route.interface {
-        line.push_str(&format!(" through {interface}"));
-    }
-    for hop in &route.next_hops {
-        line.push_str(&format!(
-            " [{} through {}]",
-            text(hop.gateway),
-            text(hop.interface.as_ref())
-        ));
-    }
-    if let Some(metric) = route.metric {
-        line.push_str(&format!(", metric {metric}"));
-    }
-    line.push_str(&format!(", {}", route.protocol));
-    if route.kind != RouteKind::Unicast {
-        line.push_str(&format!(", {}", route.kind));
-    }
-    line
+    let from = route.from.map(|from| format!(" from {from}"));
+    let hops = route
+        .next_hops
+        .iter()
+        .map(|hop| format!(" [{}]", hop_line(hop)));
+    let way = format!(
+        "{to}{}{}{}",
+        text(from),
+        way(route.gateway.as_ref(), route.interface.as_deref()),
+        list(hops, "")
+    );
+    let preference = route
+        .preference
+        .filter(|preference| *preference != RoutePreference::Medium);
+    let parts = [
+        Some(way),
+        route.source.map(|source| format!("source {source}")),
+        route.metric.map(|metric| format!("metric {metric}")),
+        preference.map(|preference| format!("preference {preference}")),
+        route.mtu.map(|mtu| format!("MTU {mtu}")),
+        Some(route.protocol.to_string()),
+        (route.kind != RouteKind::Unicast).then(|| route.kind.to_string()),
+        route.dead.then(|| "DEAD".to_owned()),
+        (route.link_down && !route.dead).then(|| "NO LINK".to_owned()),
+    ];
+    list(parts.into_iter().flatten(), ", ")
+}
+
+fn way(gateway: Option<&std::net::IpAddr>, interface: Option<&str>) -> String {
+    let gateway = gateway.map(|gateway| format!(" via {gateway}"));
+    let interface = interface.map(|interface| format!(" through {interface}"));
+    format!("{}{}", text(gateway), text(interface))
+}
+
+fn hop_line(hop: &NextHop) -> String {
+    let way = way(hop.gateway.as_ref(), hop.interface.as_deref());
+    let parts = [
+        Some(way.trim_start().to_owned()),
+        (hop.weight != 1).then(|| format!("weight {}", hop.weight)),
+        hop.dead.then(|| "DEAD".to_owned()),
+        (hop.link_down && !hop.dead).then(|| "NO LINK".to_owned()),
+    ];
+    list(parts.into_iter().flatten(), ", ")
 }
 
 pub fn routes(routes: &[Route], rules: &[Rule], all: bool, as_json: bool) -> Result<()> {
@@ -739,17 +622,31 @@ pub fn routes(routes: &[Route], rules: &[Rule], all: bool, as_json: bool) -> Res
             out!("{}", route_line(route));
         }
     }
-    if all {
-        for rule in rules {
-            out!(
-                "rule {}: {} table {}",
-                rule.priority,
-                rule.action,
-                text(rule.table)
-            );
-        }
+    // Others can be used instead of the main table.
+    for rule in rules.iter().filter(|rule| all || !rule.is_usual()) {
+        out!("rule {}: {rule}", rule.priority);
     }
     Ok(())
+}
+
+fn path_line(lookup: &PathLookup) -> String {
+    let Some(path) = lookup.path() else {
+        return match lookup {
+            PathLookup::Unreachable(why) => format!("no way, {why}"),
+            _ => "no way".to_owned(),
+        };
+    };
+    let parts = [
+        path.interface
+            .as_ref()
+            .map(|name| format!("through {name}")),
+        path.gateway.map(|gateway| format!("router {gateway}")),
+        path.source.map(|source| format!("source {source}")),
+        path.table
+            .filter(|table| *table != MAIN_TABLE)
+            .map(|table| format!("table {table}")),
+    ];
+    list(parts.into_iter().flatten(), ", ")
 }
 
 pub fn path(lookup: &PathLookup, as_json: bool) -> Result<()> {
@@ -762,7 +659,9 @@ pub fn path(lookup: &PathLookup, as_json: bool) -> Result<()> {
                 ("adapter", text(path.interface.as_ref())),
                 ("router", text(path.gateway)),
                 ("source", text(path.source)),
-            ]);
+                ("table", text(path.table)),
+                ("MTU", text(path.mtu)),
+            ])?;
             if path.is_guess() {
                 out!("There is no route. The kernel guesses that the address is on this network.");
             }
@@ -777,20 +676,17 @@ pub fn neighbors(neighbors: &[Neighbor], as_json: bool) -> Result<()> {
     if as_json {
         return json(&neighbors);
     }
-    let rows: Vec<_> = neighbors
-        .iter()
-        .map(|neighbor| {
-            vec![
-                neighbor.address.to_string(),
-                text(neighbor.mac),
-                neighbor.interface.clone(),
-                neighbor.state.to_string(),
-                if neighbor.router { "router" } else { "" }.to_owned(),
-            ]
-        })
-        .collect();
-    table(&["address", "MAC", "adapter", "state", ""], &rows);
-    Ok(())
+    let row = |neighbor: &Neighbor| {
+        vec![
+            neighbor.address.to_string(),
+            text(neighbor.mac),
+            neighbor.interface.clone(),
+            neighbor.state.to_string(),
+            if neighbor.router { "router" } else { "" }.to_owned(),
+        ]
+    };
+    let header = ["address", "MAC", "adapter", "state", ""];
+    table(&header, neighbors.iter().map(row))
 }
 
 pub fn dns(state: &DnsState, as_json: bool) -> Result<()> {
@@ -800,41 +696,67 @@ pub fn dns(state: &DnsState, as_json: bool) -> Result<()> {
     if let Some(mode) = &state.mode {
         out!("/etc/resolv.conf: {mode}");
     }
+    for line in global_dns(&state.global) {
+        out!("{line}");
+    }
     for link in &state.links {
-        let servers: Vec<_> = link
-            .servers
-            .iter()
-            .map(|server| server.address.to_string())
-            .collect();
-        let domains: Vec<_> = link
-            .domains
-            .iter()
-            .map(|domain| clean(&domain.name))
-            .collect();
-        out!(
-            "{}: {}{}{}",
-            link.interface.as_deref().unwrap_or("?"),
-            if servers.is_empty() {
-                "no servers".to_owned()
-            } else {
-                servers.join(" ")
-            },
-            if domains.is_empty() {
-                String::new()
-            } else {
-                format!(", for {}", domains.join(" "))
-            },
-            if link.default_route == Some(true) {
-                ", for all names"
-            } else {
-                ""
-            }
-        );
+        let name = link.interface.as_deref().unwrap_or("?");
+        out!("{name}: {}", link_dns(link));
     }
-    for error in &state.unread {
-        note!("Not read: {error}.");
-    }
+    not_read(&state.unread);
     Ok(())
+}
+
+/// The servers that are not those of one adapter.
+fn global_dns(global: &GlobalDns) -> Vec<String> {
+    let mut lines = Vec::new();
+    // The current server can be of either kind.
+    let used = |servers: &[DnsServer]| {
+        let current = global.current_server.as_ref();
+        current.filter(|server| servers.contains(server)).cloned()
+    };
+    if !global.servers.is_empty() {
+        let servers = servers(&global.servers, used(&global.servers).as_ref());
+        lines.push(format!(
+            "all adapters: {servers}{}",
+            domains(&global.domains)
+        ));
+    }
+    if !global.fallback_servers.is_empty() {
+        let fallback = &global.fallback_servers;
+        let servers = servers(fallback, used(fallback).as_ref());
+        lines.push(format!("if there are no others: {servers}"));
+    }
+    lines
+}
+
+fn link_dns(link: &LinkDns) -> String {
+    let all = if link.default_route == Some(true) {
+        ", for all names"
+    } else {
+        ""
+    };
+    let servers = servers(&link.servers, link.current_server.as_ref());
+    format!("{servers}{}{all}", domains(&link.domains))
+}
+
+/// The servers, and which one is in use if there are several.
+fn servers(servers: &[DnsServer], current: Option<&DnsServer>) -> String {
+    match (servers, current) {
+        ([], _) => "no servers".to_owned(),
+        ([_, _, ..], Some(current)) => {
+            format!("{}, {current} is in use", list(servers, " "))
+        }
+        _ => list(servers, " "),
+    }
+}
+
+fn domains(domains: &[SearchDomain]) -> String {
+    if domains.is_empty() {
+        return String::new();
+    }
+    let domains = domains.iter().map(|domain| clean(&domain.name));
+    format!(", for {}", list(domains, " "))
 }
 
 pub fn lookup(found: &Lookup, as_json: bool) -> Result<()> {
@@ -844,15 +766,14 @@ pub fn lookup(found: &Lookup, as_json: bool) -> Result<()> {
     for address in &found.addresses {
         out!("{}", address.address);
     }
-    let protocols: Vec<_> = found.how.protocols.iter().map(word).collect();
-    let sources: Vec<_> = found.how.sources.iter().map(word).collect();
     out!(
         "{} by {} ({}) in {} ms",
         clean(&found.name),
-        protocols.join(" "),
-        sources.join(" "),
+        list(found.how.protocols.iter().map(word), " "),
+        list(found.how.sources.iter().map(word), " "),
         found.took_ms
     );
+    not_read(&found.unread);
     Ok(())
 }
 
@@ -860,114 +781,19 @@ pub fn services(found: &MdnsBrowse, as_json: bool) -> Result<()> {
     if as_json {
         return json(found);
     }
-    let rows: Vec<_> = found
-        .services
-        .iter()
-        .map(|service| {
-            vec![
-                clean(&service.service_type),
-                clean(&service.name),
-                text(service.interface.as_ref()),
-                clean(&text(service.host.as_ref())),
-                text(service.address),
-                text(service.port),
-            ]
-        })
-        .collect();
-    table(
-        &["service", "name", "adapter", "host", "address", "port"],
-        &rows,
-    );
-    for error in &found.unread {
-        note!("Not read: {error}.");
-    }
-    Ok(())
-}
-
-pub fn ping_event(event: &PingEvent, verbose: bool, as_json: bool) {
-    if as_json {
-        let boring = matches!(
-            event,
-            PingEvent::Reply {
-                late: false,
-                duplicate: false,
-                ..
-            }
-        );
-        if verbose || !boring {
-            json_line(event);
-        }
-        return;
-    }
-    match event {
-        PingEvent::Reply {
-            sequence,
-            rtt_ms,
-            late,
-            duplicate,
-            ..
-        } => {
-            let note = match (late, duplicate) {
-                (true, _) => " too late",
-                (_, true) => " again",
-                _ => "",
-            };
-            if verbose || *late || *duplicate {
-                out!("{}  {sequence}: {rtt_ms:.3} ms{note}", now());
-            }
-        }
-        PingEvent::Lost { sequence } => out!("{}  {sequence}: lost", now()),
-        PingEvent::Error {
-            sequence,
-            what,
-            from,
-        } => {
-            let from = from
-                .map(|from| format!(", says {from}"))
-                .unwrap_or_default();
-            out!("{}  {sequence}: {what}{from}", now());
-        }
-        _ => {}
-    }
-}
-
-pub fn ping_summary(summary: &PingSummary, as_json: bool) -> Result<()> {
-    if as_json {
-        json_line(&json!({ "event": "summary", "summary": summary }));
-        return Ok(());
-    }
-    let ms = |value: Option<f64>| value.map(|ms| format!("{ms:.3}")).unwrap_or_default();
-    out!(
-        "sent {}, received {}, lost {} ({:.2}%), late {}, duplicates {}",
-        summary.sent,
-        summary.received,
-        summary.lost,
-        summary.loss_percent.unwrap_or_default(),
-        summary.late,
-        summary.duplicates
-    );
-    if summary.min_ms.is_some() {
-        out!(
-            "ms: min {}, median {}, average {}, 95% {}, 99% {}, max {}, jitter {}",
-            ms(summary.min_ms),
-            ms(summary.median_ms),
-            ms(summary.average_ms),
-            ms(summary.p95_ms),
-            ms(summary.p99_ms),
-            ms(summary.max_ms),
-            ms(summary.jitter_ms)
-        );
-    }
-    if let Some(outage) = &summary.longest_outage {
-        out!(
-            "longest outage: {} pings, {:.0} ms",
-            outage.lost,
-            outage.duration_ms
-        );
-    }
-    for (kind, count) in &summary.errors {
-        out!("{kind}: {count}");
-    }
+    let row = |service: &MdnsService| {
+        vec![
+            clean(&service.service_type),
+            clean(&service.name),
+            text(service.interface.as_ref()),
+            clean(&text(service.host.as_ref())),
+            text(service.address),
+            text(service.port),
+        ]
+    };
+    let header = ["service", "name", "adapter", "host", "address", "port"];
+    table(&header, found.services.iter().map(row))?;
+    not_read(&found.unread);
     Ok(())
 }
 
@@ -976,130 +802,43 @@ pub fn trace(hops: &[Hop], as_json: bool) -> Result<()> {
         return json(&hops);
     }
     for hop in hops {
-        let responders: Vec<_> = hop
-            .responders
-            .iter()
-            .map(|responder| {
-                let times: Vec<_> = responder
-                    .rtts_ms
-                    .iter()
-                    .map(|ms| format!("{ms:.1}"))
-                    .collect();
-                let error = responder.error.as_ref();
-                let error = error.map(|error| format!(" ({error})")).unwrap_or_default();
-                format!("{} {} ms{error}", responder.address, times.join(" "))
-            })
-            .collect();
-        let lost = if hop.lost > 0 {
-            format!("  {} lost", hop.lost)
-        } else {
-            String::new()
-        };
-        out!("{:>2}  {}{lost}", hop.ttl, responders.join("  "));
+        let responders = hop.responders.iter().map(|responder| {
+            let times = responder.rtts_ms.iter().map(|ms| format!("{ms:.1}"));
+            let error = responder.error.as_ref();
+            let error = error.map(|error| format!(" ({error})"));
+            let times = list(times, " ");
+            format!("{} {times} ms{}", responder.address, text(error))
+        });
+        let lost = (hop.lost > 0).then(|| format!("  {} lost", hop.lost));
+        out!("{:>2}  {}{}", hop.ttl, list(responders, "  "), text(lost));
     }
     Ok(())
 }
 
-pub fn connection_change(change: &ConnectionChange, as_json: bool) {
-    if as_json {
-        json_line(&json!({
-            "time": now(),
-            "check": change.name,
-            "up": change.up,
-            "lasted_seconds": change.lasted.map(|lasted| lasted.as_secs_f64()),
-        }));
-        return;
-    }
-    let lasted = match (change.lasted, change.up) {
-        (Some(lasted), true) => format!(" after {:.1} s", lasted.as_secs_f64()),
-        _ => String::new(),
-    };
-    let state = if change.up { "up" } else { "DOWN" };
-    out!("{}  {}: {state}{lasted}", now(), change.name);
-}
-
-fn adapter_change(change: &AdapterChange) -> String {
-    match change {
-        AdapterChange::Name { before, after } => format!("renamed from {before} to {after}"),
-        AdapterChange::Up { after } => format!("turned {}", if *after { "on" } else { "off" }),
-        AdapterChange::Carrier { after, times } => {
-            let times = times
-                .map(|times| format!(" ({times} changes)"))
-                .unwrap_or_default();
-            format!("link {}{times}", if *after { "up" } else { "DOWN" })
-        }
-        AdapterChange::State { after, .. } => format!("state {after}"),
-        AdapterChange::Mtu { after, .. } => format!("MTU {after}"),
-        AdapterChange::Mac { after, .. } => format!("MAC {after}"),
-        _ => "changed".to_owned(),
-    }
-}
-
-fn event_line(event: &Event) -> String {
-    match event {
-        Event::AdapterAppeared { link, .. } => format!("{}: appeared", link.name),
-        Event::AdapterChanged { interface, changes } => {
-            let changes: Vec<_> = changes.iter().map(adapter_change).collect();
-            format!("{interface}: {}", changes.join(", "))
-        }
-        Event::AdapterRemoved { interface } => format!("{interface}: removed"),
-        Event::AddressAdded { interface, address } => {
-            format!("{interface}: address {} added", address.cidr)
-        }
-        Event::AddressChanged { interface, address } => {
-            format!("{interface}: address {} changed", address.cidr)
-        }
-        Event::AddressRemoved { interface, address } => {
-            format!("{interface}: address {} removed", address.cidr)
-        }
-        Event::RouteAdded { route } => format!("route added: {}", route_line(route)),
-        Event::RouteRemoved { route } => format!("route removed: {}", route_line(route)),
-        Event::MessagesLost => "the kernel dropped messages".to_owned(),
-        _ => "something changed".to_owned(),
-    }
-}
-
-pub fn event(event: &TimedEvent, as_json: bool) {
-    if as_json {
-        json_line(event);
-        return;
-    }
-    out!("{}  {}", clock(event.unix_time), event_line(&event.event));
-}
-
 pub fn profiles(profiles: &[Profile], devices: &[Device], as_json: bool) -> Result<()> {
     if as_json {
-        return json(&profiles);
+        let list = profiles.iter().map(profile_json);
+        return json(&list.collect::<Vec<_>>());
     }
-    let rows: Vec<_> = profiles
-        .iter()
-        .map(|profile| {
-            let user = devices.iter().find(|device| {
-                let active = device.active.as_ref();
-                active.is_some_and(|active| active.uuid == profile.uuid)
-            });
-            let method = |name| {
-                profile
-                    .settings
-                    .get(name)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-            };
-            let kind = profile.settings.kind().unwrap_or_default();
-            vec![
-                clean(&profile.id),
-                kind.trim_start_matches("802-3-").to_owned(),
-                user.map(|device| device.interface.clone())
-                    .unwrap_or_default(),
-                profile.settings.interface().unwrap_or_default().to_owned(),
-                yes(profile.settings.autoconnect()).to_owned(),
-                method("ipv4.method"),
-                method("ipv6.method"),
-                if profile.in_memory { "memory" } else { "disk" }.to_owned(),
-            ]
-        })
-        .collect();
+    let row = |profile: &Profile| {
+        let settings = &profile.settings;
+        let user = devices.iter().find(|device| {
+            let active = device.active.as_ref();
+            active.is_some_and(|active| active.uuid == profile.uuid)
+        });
+        let method = |name| text(settings.get(name).ok().flatten());
+        let kind = settings.kind().unwrap_or_default();
+        vec![
+            clean(&profile.id),
+            kind.trim_start_matches("802-3-").to_owned(),
+            text(user.map(|device| &device.interface)),
+            text(settings.interface()),
+            yes(settings.autoconnect()).to_owned(),
+            method("ipv4.method"),
+            method("ipv6.method"),
+            if profile.in_memory { "memory" } else { "disk" }.to_owned(),
+        ]
+    };
     table(
         &[
             "profile",
@@ -1111,20 +850,26 @@ pub fn profiles(profiles: &[Profile], devices: &[Device], as_json: bool) -> Resu
             "IPv6",
             "stored",
         ],
-        &rows,
-    );
-    Ok(())
+        profiles.iter().map(row),
+    )
+}
+
+fn profile_json(profile: &Profile) -> serde_json::Value {
+    json!({
+        "id": profile.id,
+        "uuid": profile.uuid,
+        "file": profile.file,
+        "in_memory": profile.in_memory,
+        "generated": profile.generated,
+        "volatile": profile.volatile,
+        "external": profile.external,
+        "settings": profile.settings.list(),
+    })
 }
 
 pub fn profile(profile: &Profile, as_json: bool) -> Result<()> {
     if as_json {
-        return json(&json!({
-            "id": profile.id,
-            "uuid": profile.uuid,
-            "file": profile.file,
-            "in_memory": profile.in_memory,
-            "settings": profile.settings.list(),
-        }));
+        return json(&profile_json(profile));
     }
     for (name, value) in profile.settings.list() {
         out!("{name} = {}", clean(&value));
@@ -1146,62 +891,67 @@ fn diff_line(diff: &PropertyDiff) -> String {
     )
 }
 
-/// Says what is going to happen. With JSON, only if nothing else will be said.
-pub fn plan(what: &str, diffs: &[PropertyDiff], dry_run: bool, as_json: bool) -> Result<()> {
+/// The result of a command that has no other.
+pub fn done(as_json: bool, text: &str) -> Result<()> {
     if as_json {
-        if dry_run {
-            return json(&json!({ "would": what, "diffs": diffs }));
-        }
-        return Ok(());
+        return document(&json!({ "result": text }));
     }
-    out!("{}{what}", if dry_run { "Would " } else { "Going to " });
+    tell!("{text}");
+    Ok(())
+}
+
+/// Says what is going to happen.
+pub fn plan(what: &str, diffs: &[PropertyDiff], dry_run: bool) {
+    tell!("{}{what}", if dry_run { "Would " } else { "Going to " });
     for diff in diffs {
-        out!("  {}", diff_line(diff));
+        tell!("  {}", diff_line(diff));
     }
-    Ok(())
 }
 
-pub fn change_done(done: &Done, report: Option<&WatchReport>, as_json: bool) -> Result<()> {
-    if as_json {
-        return json(&json!({ "result": "kept", "done": done, "report": report }));
-    }
-    let how = match done.applied {
-        Applied::Reapplied => "without taking the adapter down",
-        Applied::Reactivated => "by taking the adapter down and up again",
-        Applied::NotActive => "and is not in use",
-    };
-    out!("Done, {how}.");
-    if let Some(report) = report {
-        out!(
-            "The connection survived it ({}; {} of {} checks failed).",
-            report.watched.join(", "),
-            report.failed_rounds,
-            report.rounds
-        );
-    }
-    Ok(())
-}
-
-pub fn undone(
-    reason: &UndoReason,
-    outcome: &Result<(), String>,
-    report: &WatchReport,
-    as_json: bool,
-) -> Result<()> {
-    if as_json {
-        return json(&json!({
-            "result": "undone",
-            "reason": reason,
-            "complete": outcome.is_ok(),
-            "problem": outcome.as_ref().err(),
-            "report": report,
-        }));
-    }
-    out!("Undone: {reason}.");
+/// Says what became of a change, unless it failed.
+pub fn outcome(outcome: &Outcome) {
     match outcome {
-        Ok(()) => out!("Everything is as it was."),
-        Err(problem) => out!("NOT everything is as it was: {problem}."),
+        Outcome::Planned | Outcome::Failed { .. } => {}
+        Outcome::Made { applied } => tell!("Done{}.", applied.map(how).unwrap_or_default()),
+        Outcome::Kept { applied, report } => {
+            tell!("Done{}.", how(*applied));
+            tell!(
+                "The connection survived it ({}; {} of {} checks failed).",
+                report.watched.join(", "),
+                report.failed_rounds,
+                report.rounds
+            );
+        }
+        Outcome::Undone {
+            reason, problem, ..
+        } => {
+            tell!("Undone: {reason}.");
+            match problem {
+                None => tell!("Everything is as it was."),
+                Some(problem) => tell!("NOT everything is as it was: {problem}."),
+            }
+        }
     }
+}
+
+fn how(applied: Applied) -> &'static str {
+    match applied {
+        Applied::Reapplied => ", without taking the adapter down",
+        Applied::Reactivated => ", by taking the adapter down and up again",
+        Applied::NotActive => ". No adapter uses it",
+        Applied::ByItself => ". NetworkManager uses it by itself now",
+        Applied::Disconnected => ". The adapter is down",
+    }
+}
+
+/// One line of text.
+pub fn line(text: &str) {
+    tell!("{text}");
+}
+
+/// The result of a command that changes something.
+pub fn document(value: &impl Serialize) -> Result<()> {
+    tell!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 
@@ -1221,6 +971,20 @@ pub fn snapshot_diffs(diffs: &[SnapshotDiff], as_json: bool) -> Result<()> {
                 for diff in diffs {
                     out!("  {}", diff_line(diff));
                 }
+            }
+            SnapshotDiff::Stored { profile, in_memory } => {
+                let now = match in_memory {
+                    true => "is only in memory, and was on disk",
+                    false => "is on disk, and was only in memory",
+                };
+                out!("{}: {now}", clean(profile));
+            }
+            SnapshotDiff::Usable { interface, usable } => {
+                let now = match usable {
+                    true => "may be used by itself, and could not",
+                    false => "is not used by itself any more",
+                };
+                out!("{interface}: {now}");
             }
             SnapshotDiff::Moved {
                 interface,
@@ -1245,15 +1009,242 @@ pub fn snapshot_diffs(diffs: &[SnapshotDiff], as_json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use host_network::kernel::{Family, Path, RouteProtocol, Scope, Unreachable};
+    use host_network::wifi::{InterfaceKind, WifiInterface};
 
-    #[test]
-    fn times_are_shown() {
-        assert_eq!(clock(1_700_000_000.25), "22:13:20.250Z");
-        assert_eq!(clock(-1.0), "00:00:00.000Z");
+    fn route(to: Option<&str>) -> Route {
+        Route {
+            family: Family::Ipv4,
+            to: to.map(|to| to.parse().unwrap()),
+            from: None,
+            table: MAIN_TABLE,
+            kind: RouteKind::Unicast,
+            protocol: RouteProtocol::Dhcp,
+            scope: Scope::Global,
+            gateway: Some("192.0.2.1".parse().unwrap()),
+            interface: Some("eth1".to_owned()),
+            source: None,
+            metric: None,
+            preference: None,
+            mtu: None,
+            expires_in_seconds: None,
+            on_link: false,
+            dead: false,
+            link_down: false,
+            next_hops: Vec::new(),
+        }
     }
 
     #[test]
-    fn control_characters_do_not_reach_the_terminal() {
-        assert_eq!(clean("a\u{1b}[2Jb\n"), "a\u{fffd}[2Jb\u{fffd}");
+    fn wifi_that_could_not_be_read_is_not_missing() {
+        let mut facts = Facts::default();
+        assert!(!wifi_is_known(&facts) && wifi_json(&facts).is_null());
+        facts.wifi = Some(BTreeMap::new());
+        assert!(wifi_is_known(&facts) && wifi_json(&facts).is_object());
+        let interface = WifiInterface {
+            index: 1,
+            name: "wlan0".to_owned(),
+            phy: None,
+            kind: InterfaceKind::Station,
+            mac: None,
+            ssid: None,
+            frequency_mhz: None,
+            channel: None,
+            band: None,
+            width_mhz: None,
+            center_mhz: None,
+            tx_power_dbm: None,
+        };
+        for (link, known) in [(None, false), (Some(None), true)] {
+            let wifi = WifiFacts {
+                interface: interface.clone(),
+                link,
+                power_save: None,
+                access_points: None,
+            };
+            facts.wifi = Some(BTreeMap::from([("wlan0".to_owned(), wifi)]));
+            assert_eq!(wifi_is_known(&facts), known);
+            let connected = wifi_json(&facts)["wlan0"]["connected"].clone();
+            assert_eq!(connected.is_null(), !known, "{connected}");
+        }
+    }
+
+    #[test]
+    fn routes_are_shown_with_what_decides() {
+        let hop = |gateway: Option<&str>, weight, dead, link_down| NextHop {
+            gateway: gateway.map(|gateway| gateway.parse().unwrap()),
+            interface: Some("eth2".to_owned()),
+            weight,
+            dead,
+            link_down,
+        };
+        for (route, line) in [
+            (
+                route(None),
+                "default (IPv4) via 192.0.2.1 through eth1, dhcp",
+            ),
+            (
+                Route {
+                    from: Some("203.0.113.0/24".parse().unwrap()),
+                    source: Some("192.0.2.2".parse().unwrap()),
+                    metric: Some(600),
+                    preference: Some(RoutePreference::High),
+                    mtu: Some(1400),
+                    dead: true,
+                    link_down: true,
+                    ..route(Some("198.51.100.0/24"))
+                },
+                "198.51.100.0/24 from 203.0.113.0/24 via 192.0.2.1 through eth1, source 192.0.2.2, metric 600, \
+                 preference high, MTU 1400, dhcp, DEAD",
+            ),
+            (
+                Route {
+                    preference: Some(RoutePreference::Medium),
+                    link_down: true,
+                    ..route(None)
+                },
+                "default (IPv4) via 192.0.2.1 through eth1, dhcp, NO LINK",
+            ),
+            (
+                Route {
+                    kind: RouteKind::Blackhole,
+                    gateway: None,
+                    interface: None,
+                    ..route(Some("198.51.100.0/24"))
+                },
+                "198.51.100.0/24, dhcp, blackhole",
+            ),
+            (
+                Route {
+                    gateway: None,
+                    interface: None,
+                    next_hops: vec![
+                        hop(None, 1, false, false),
+                        hop(Some("192.0.2.9"), 5, true, true),
+                        hop(Some("192.0.2.8"), 1, false, true),
+                    ],
+                    ..route(None)
+                },
+                "default (IPv4) [through eth2] [via 192.0.2.9 through eth2, weight 5, DEAD] [via 192.0.2.8 \
+                 through eth2, NO LINK], dhcp",
+            ),
+        ] {
+            assert_eq!(route_line(&route), line);
+        }
+    }
+
+    #[test]
+    fn default_routes_are_those_that_can_be_used() {
+        let usable = Route {
+            link_down: true,
+            ..route(None)
+        };
+        let routes = [
+            usable.clone(),
+            route(Some("198.51.100.0/24")),
+            Route {
+                dead: true,
+                ..route(None)
+            },
+            Route {
+                table: 100,
+                ..route(None)
+            },
+            Route {
+                kind: RouteKind::Unreachable,
+                ..route(None)
+            },
+        ];
+        assert_eq!(default_routes(&routes), [&usable]);
+    }
+
+    #[test]
+    fn paths_are_shown_in_one_line() {
+        let path = |table| {
+            PathLookup::Reachable(Path {
+                to: "203.0.113.1".parse().unwrap(),
+                kind: RouteKind::Unicast,
+                interface: Some("wg0".to_owned()),
+                gateway: Some("192.0.2.1".parse().unwrap()),
+                source: Some("192.0.2.2".parse().unwrap()),
+                table,
+                mtu: None,
+            })
+        };
+        let usual = "through wg0, router 192.0.2.1, source 192.0.2.2";
+        assert_eq!(path_line(&path(Some(MAIN_TABLE))), usual);
+        assert_eq!(path_line(&path(None)), usual);
+        let other = format!("{usual}, table 51820");
+        assert_eq!(path_line(&path(Some(51_820))), other);
+        let none = path_line(&PathLookup::Unreachable(Unreachable::NoRoute));
+        assert!(none.starts_with("no way, "), "{none}");
+    }
+
+    fn server(address: &str) -> DnsServer {
+        DnsServer {
+            address: address.parse().unwrap(),
+            port: None,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn dns_servers_are_shown_with_the_one_in_use() {
+        let (one, two) = (server("192.0.2.1"), server("192.0.2.2"));
+        let both = [one.clone(), two.clone()];
+        assert_eq!(servers(&[], None), "no servers");
+        assert_eq!(servers(&both[..1], Some(&one)), "192.0.2.1");
+        assert_eq!(servers(&both, None), "192.0.2.1 192.0.2.2");
+        assert_eq!(
+            servers(&both, Some(&two)),
+            "192.0.2.1 192.0.2.2, 192.0.2.2 is in use"
+        );
+        let mut global = GlobalDns {
+            servers: Vec::new(),
+            fallback_servers: Vec::new(),
+            current_server: None,
+            domains: vec![SearchDomain {
+                name: "example.com\u{1b}".to_owned(),
+                route_only: false,
+            }],
+            llmnr: None,
+            mdns: None,
+            dnssec: None,
+            dnssec_supported: None,
+            dns_over_tls: None,
+            stub_listener: None,
+            hostname: None,
+        };
+        assert_eq!(global_dns(&global), [""; 0]);
+        global.servers = vec![server("198.51.100.1")];
+        global.fallback_servers = both.to_vec();
+        global.current_server = Some(one);
+        assert_eq!(
+            global_dns(&global),
+            [
+                "all adapters: 198.51.100.1, for example.com\u{fffd}",
+                "if there are no others: 192.0.2.1 192.0.2.2, 192.0.2.1 is in use",
+            ]
+        );
+    }
+
+    #[test]
+    fn dns_of_adapters_is_shown_with_what_it_is_for() {
+        let link = |default_route| LinkDns {
+            index: 1,
+            interface: None,
+            servers: vec![server("192.0.2.1")],
+            current_server: None,
+            domains: Vec::new(),
+            default_route,
+            scopes: Vec::new(),
+            mdns: None,
+            llmnr: None,
+            dnssec: None,
+            dnssec_supported: None,
+            dns_over_tls: None,
+        };
+        assert_eq!(link_dns(&link(Some(true))), "192.0.2.1, for all names");
+        assert_eq!(link_dns(&link(Some(false))), "192.0.2.1");
     }
 }

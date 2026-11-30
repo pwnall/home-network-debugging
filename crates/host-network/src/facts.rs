@@ -1,18 +1,38 @@
 //! Everything that is known about this computer's connections, in one place.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+use connection_check::ConnectionCheck;
+use futures_util::future::join_all;
+use serde::Serialize;
 
 use crate::error::Result;
 use crate::ethernet::{Ethernet, EthernetLink};
 use crate::kernel::{Adapter, AdapterKind, Kernel, PathLookup, Route, Rule};
-use crate::layout::Layout;
+use crate::layout::{Layout, Port};
 use crate::manager::{Device, Manager, Overview, Profile};
 use crate::profile::Settings;
 use crate::resolver::{DnsState, Resolver};
 use crate::wifi::{AccessPoint, Wifi, WifiInterface, WifiLink};
 
-/// What is known. Parts that could not be read are missing.
+/// An IPv4 and an IPv6 address on the Internet. The kernel tells which way packets to them take, which includes
+/// rules, VPNs and routes to parts of the Internet. Nothing is sent to them.
+pub const INTERNET: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+    IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+];
+
+/// How long a device can take to answer. Long enough for a second attempt of the kernel.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+/// The port of the devices' web pages. Devices that refuse connections to it answer too.
+const ANSWER_PORT: u16 = 80;
+
+/// What is known.
+///
+/// Parts that could not be read are `None`, or missing if there is one for each adapter or address.
+/// [`Facts::unread`] says why.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     /// How this computer should be connected.
@@ -20,25 +40,29 @@ pub struct Facts {
     /// NetworkManager's overall state.
     pub overview: Option<Overview>,
     /// The adapters, as NetworkManager sees them.
-    pub devices: Vec<Device>,
-    /// The stored profiles.
-    pub profiles: Vec<Profile>,
+    pub devices: Option<Vec<Device>>,
+    /// The stored profiles that this user may read.
+    pub profiles: Option<Vec<Profile>>,
+    /// How many stored profiles this user may not read. They can belong to another user.
+    pub unreadable_profiles: usize,
     /// The settings that adapters have right now.
     pub applied: BTreeMap<String, Settings>,
     /// The adapters, as the kernel sees them.
-    pub adapters: Vec<Adapter>,
+    pub adapters: Option<Vec<Adapter>>,
     /// The routes of all tables.
-    pub routes: Vec<Route>,
+    pub routes: Option<Vec<Route>>,
     /// Which table of routes is used when.
-    pub rules: Vec<Rule>,
+    pub rules: Option<Vec<Rule>>,
     /// The cables.
     pub cables: BTreeMap<String, EthernetLink>,
-    /// The WiFi connections.
-    pub wifi: BTreeMap<String, WifiFacts>,
+    /// The WiFi adapters.
+    pub wifi: Option<BTreeMap<String, WifiFacts>>,
     /// DNS.
     pub dns: Option<DnsState>,
-    /// How the devices of the layout are reached, by address, without choosing an adapter.
+    /// How the layout's devices, its router and [`INTERNET`] are reached, without choosing an adapter.
     pub paths: BTreeMap<IpAddr, PathLookup>,
+    /// Which devices of the layout answered. Empty until [`Facts::ask`].
+    pub answers: Vec<Answer>,
     /// What could not be read, and why.
     pub unread: Vec<String>,
 }
@@ -48,16 +72,35 @@ pub struct Facts {
 pub struct WifiFacts {
     /// The adapter.
     pub interface: WifiInterface,
-    /// The connection.
-    pub link: Option<WifiLink>,
+    /// The connection. `None` if it could not be read, and `Some(None)` if there is none.
+    pub link: Option<Option<WifiLink>>,
     /// Whether the adapter sleeps between packets.
     pub power_save: Option<bool>,
     /// The access points that it received.
-    pub access_points: Vec<AccessPoint>,
+    pub access_points: Option<Vec<AccessPoint>>,
+}
+
+impl WifiFacts {
+    /// The connection, if it is known that there is one.
+    #[must_use]
+    pub fn connection(&self) -> Option<&WifiLink> {
+        self.link.as_ref()?.as_ref()
+    }
+}
+
+/// Whether a device of the layout answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Answer {
+    /// The device.
+    pub device: IpAddr,
+    /// The adapter that it was asked through. `None` if the routes decided.
+    pub interface: Option<String>,
+    /// Whether it accepted or refused a TCP connection.
+    pub answered: bool,
 }
 
 impl Facts {
-    /// Reads everything.
+    /// Reads everything that this computer knows. Nothing is sent to other devices.
     ///
     /// Parts that fail are left out, and named in [`Facts::unread`].
     pub async fn read(layout: Layout) -> Self {
@@ -65,103 +108,221 @@ impl Facts {
             layout,
             ..Self::default()
         };
-        let mut unread = Vec::new();
-        if let Some(kernel) = keep(Kernel::open(), &mut unread) {
-            facts.read_kernel(&kernel, &mut unread).await;
+        if let Some(kernel) = facts.keep(Kernel::open()) {
+            facts.read_kernel(&kernel).await;
         }
-        if let Some(manager) = keep(Manager::connect().await, &mut unread) {
-            facts.read_manager(&manager, &mut unread).await;
+        if let Some(manager) = facts.keep(Manager::connect().await) {
+            facts.read_manager(&manager).await;
         }
-        if let Some(resolver) = keep(Resolver::connect().await, &mut unread) {
-            facts.dns = keep(resolver.state().await, &mut unread);
+        if let Some(resolver) = facts.keep(Resolver::connect().await) {
+            facts.read_dns(&resolver).await;
         }
-        facts.read_hardware(&mut unread).await;
-        facts.unread = unread;
+        facts.read_cables().await;
+        facts.wifi = facts.read_wifi().await;
         facts
     }
 
-    async fn read_kernel(&mut self, kernel: &Kernel, unread: &mut Vec<String>) {
-        self.adapters = keep(kernel.adapters().await, unread).unwrap_or_default();
-        self.routes = keep(kernel.routes().await, unread).unwrap_or_default();
-        self.rules = keep(kernel.rules().await, unread).unwrap_or_default();
+    /// Asks the layout's devices whether they are there, all at the same time. Each is asked through the
+    /// adapter that leads to it, and if it does not answer, also through others that are in the same network.
+    /// The router is asked without choosing an adapter.
+    pub async fn ask(&mut self) {
+        let ports = self.layout.ports.iter().filter_map(|port| {
+            let device = port.device?;
+            Some(ask_port(&self.layout, port, device))
+        });
+        let router = async {
+            match self.layout.router {
+                Some(router) => Some(ask(router, None).await),
+                None => None,
+            }
+        };
+        let (ports, router) = tokio::join!(join_all(ports), router);
+        self.answers = ports.into_iter().flatten().chain(router).collect();
+    }
+
+    fn keep<T>(&mut self, result: Result<T>) -> Option<T> {
+        let error = |error: crate::Error| self.unread.push(error.chain());
+        result.map_err(error).ok()
+    }
+
+    async fn read_kernel(&mut self, kernel: &Kernel) {
+        self.adapters = self.keep(kernel.adapters().await);
+        self.routes = self.keep(kernel.routes().await);
+        self.rules = self.keep(kernel.rules().await);
         let devices = self.layout.ports.iter().filter_map(|port| port.device);
-        let addresses: Vec<_> = devices.chain(self.layout.router).collect();
-        for address in addresses {
-            if let Some(path) = keep(kernel.path_to(address, None, None).await, unread) {
+        let devices: Vec<_> = devices.chain(self.layout.router).collect();
+        for address in devices.into_iter().chain(INTERNET) {
+            if let Some(path) = self.keep(kernel.path_to(address, None, None).await) {
                 self.paths.insert(address, path);
             }
         }
     }
 
-    async fn read_manager(&mut self, manager: &Manager, unread: &mut Vec<String>) {
-        self.overview = keep(manager.overview().await, unread);
-        self.devices = keep(manager.devices().await, unread).unwrap_or_default();
-        self.profiles = keep(manager.profiles().await, unread).unwrap_or_default();
-        for device in self.devices.iter().filter(|device| device.active.is_some()) {
-            if let Some((settings, _)) = keep(manager.applied(&device.interface).await, unread) {
-                self.applied.insert(device.interface.clone(), settings);
+    async fn read_manager(&mut self, manager: &Manager) {
+        self.overview = self.keep(manager.overview().await);
+        self.devices = self.keep(manager.devices().await);
+        if let Some((profiles, unreadable)) = self.keep(manager.readable_profiles().await) {
+            self.profiles = Some(profiles);
+            self.unreadable_profiles = unreadable;
+        }
+        let devices = self.devices.iter().flatten();
+        let in_use: Vec<_> = devices
+            .filter(|device| device.active.is_some())
+            .map(|device| device.interface.clone())
+            .collect();
+        for interface in in_use {
+            if let Some((settings, _)) = self.keep(manager.applied(&interface).await) {
+                self.applied.insert(interface, settings);
             }
         }
     }
 
-    async fn read_hardware(&mut self, unread: &mut Vec<String>) {
-        let named = |kind: &AdapterKind| -> Vec<_> {
-            self.adapters
-                .iter()
-                .filter(|adapter| adapter.kind == *kind)
-                .map(|adapter| adapter.name.clone())
-                .collect()
+    async fn read_dns(&mut self, resolver: &Resolver) {
+        self.dns = self.keep(resolver.state().await);
+        let unread = self.dns.iter().flat_map(|dns| &dns.unread);
+        self.unread
+            .extend(unread.map(|error| format!("DNS: {error}")));
+    }
+
+    async fn read_cables(&mut self) {
+        let Some(cables) = self.named(&AdapterKind::Ethernet) else {
+            return;
         };
-        let (cables, radios) = (named(&AdapterKind::Ethernet), named(&AdapterKind::Wifi));
-        if !cables.is_empty()
-            && let Some(ethernet) = keep(Ethernet::open(), unread)
-        {
-            for name in cables {
-                if let Some(link) = keep(ethernet.link(&name).await, unread) {
-                    self.cables.insert(name, link);
-                }
+        if cables.is_empty() {
+            return;
+        }
+        let Some(ethernet) = self.keep(Ethernet::open()) else {
+            return;
+        };
+        for name in cables {
+            if let Some(link) = self.keep(ethernet.link(&name).await) {
+                self.cables.insert(name, link);
             }
         }
+    }
+
+    async fn read_wifi(&mut self) -> Option<BTreeMap<String, WifiFacts>> {
+        let radios = self.named(&AdapterKind::Wifi)?;
+        let mut all = BTreeMap::new();
         // Computers without WiFi may not have nl80211 either.
         if radios.is_empty() {
-            return;
+            return Some(all);
         }
-        let Some(wifi) = keep(Wifi::open(), unread) else {
-            return;
-        };
-        let interfaces = keep(wifi.interfaces().await, unread).unwrap_or_default();
-        for interface in interfaces {
+        let wifi = self.keep(Wifi::open())?;
+        for interface in self.keep(wifi.interfaces().await)? {
             if !radios.contains(&interface.name) {
                 continue;
             }
             let index = interface.index;
             let facts = WifiFacts {
-                link: keep(wifi.link(index).await, unread).flatten(),
-                power_save: keep(wifi.power_save(index).await, unread).flatten(),
-                access_points: keep(wifi.scan_results(index).await, unread).unwrap_or_default(),
+                link: self.keep(wifi.link(index).await),
+                power_save: self.keep(wifi.power_save(index).await).flatten(),
+                access_points: self.keep(wifi.scan_results(index).await),
                 interface,
             };
-            self.wifi.insert(facts.interface.name.clone(), facts);
+            all.insert(facts.interface.name.clone(), facts);
         }
+        Some(all)
+    }
+
+    /// The names of the adapters of a kind.
+    fn named(&self, kind: &AdapterKind) -> Option<Vec<String>> {
+        let adapters = self.adapters.as_ref()?.iter();
+        let of_kind = adapters.filter(|adapter| adapter.kind == *kind);
+        Some(of_kind.map(|adapter| adapter.name.clone()).collect())
     }
 
     /// An adapter, as the kernel sees it.
     #[must_use]
     pub fn adapter(&self, interface: &str) -> Option<&Adapter> {
-        self.adapters
-            .iter()
-            .find(|adapter| adapter.name == interface)
+        let mut adapters = self.adapters.iter().flatten();
+        adapters.find(|adapter| adapter.name == interface)
     }
 
     /// An adapter, as NetworkManager sees it.
     #[must_use]
     pub fn device(&self, interface: &str) -> Option<&Device> {
-        self.devices
-            .iter()
-            .find(|device| device.interface == interface)
+        let mut devices = self.devices.iter().flatten();
+        devices.find(|device| device.interface == interface)
+    }
+
+    /// Whether a device answered that was asked through an adapter, or without choosing one. `None` if it was
+    /// not asked.
+    #[must_use]
+    pub fn answered(&self, device: IpAddr, interface: Option<&str>) -> Option<bool> {
+        let mut answers = self.answers.iter();
+        let answer = answers
+            .find(|answer| answer.device == device && answer.interface.as_deref() == interface);
+        answer.map(|answer| answer.answered)
     }
 }
 
-fn keep<T>(result: Result<T>, unread: &mut Vec<String>) -> Option<T> {
-    result.map_err(|error| unread.push(error.chain())).ok()
+async fn ask_port(layout: &Layout, port: &Port, device: IpAddr) -> Vec<Answer> {
+    let own = ask(device, Some(&port.interface)).await;
+    if own.answered {
+        return vec![own];
+    }
+    let others = layout
+        .ports
+        .iter()
+        .filter(|other| other.interface != port.interface && other.address.contains(device));
+    let others = others.map(|other| ask(device, Some(&other.interface)));
+    let mut answers = join_all(others).await;
+    answers.push(own);
+    answers
+}
+
+async fn ask(device: IpAddr, interface: Option<&str>) -> Answer {
+    let address = SocketAddr::new(device, ANSWER_PORT);
+    let check = ConnectionCheck::device("device", address, interface);
+    Answer {
+        device,
+        interface: interface.map(str::to_owned),
+        answered: check.answers(ANSWER_TIMEOUT).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn devices_are_asked_through_their_adapters() {
+        // The loopback adapter takes everything, and nothing answers that this computer does not have.
+        let layout = r#"{
+            "primary": {
+                "eth-main": { "interface": "lo", "ip": "127.0.0.2", "prefix": 8 },
+                "eth-silent": { "interface": "lo0", "ip": "192.0.2.2" },
+                "eth-swapped": { "interface": "zz-missing0", "ip": "127.0.0.3", "prefix": 8 }
+            },
+            "switch": { "ip": "127.0.0.4" },
+            "silent": { "ip": "192.0.2.1" },
+            "swapped": { "ip": "127.0.0.5" },
+            "router": { "ip": "127.0.0.1" }
+        }"#;
+        let mut facts = Facts {
+            layout: Layout::parse(layout).unwrap(),
+            ..Facts::default()
+        };
+        facts.layout.ports[1].interface = "lo".to_owned();
+        assert_eq!(facts.answered("127.0.0.1".parse().unwrap(), None), None);
+        facts.ask().await;
+        for (device, interface, answered) in [
+            ("127.0.0.1", None, Some(true)),
+            ("127.0.0.4", Some("lo"), Some(true)),
+            // It was not asked elsewhere, as it answered.
+            ("127.0.0.4", Some("zz-missing0"), None),
+            ("127.0.0.5", Some("zz-missing0"), Some(false)),
+            ("127.0.0.5", Some("lo"), Some(true)),
+            ("192.0.2.1", Some("lo"), Some(false)),
+            ("192.0.2.1", Some("zz-missing0"), None),
+        ] {
+            let device = device.parse().unwrap();
+            assert_eq!(
+                facts.answered(device, interface),
+                answered,
+                "{device} {interface:?}"
+            );
+        }
+    }
 }

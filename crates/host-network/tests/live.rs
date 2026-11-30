@@ -2,28 +2,42 @@
 //!
 //! * `just host-test-read` only reads.
 //! * `just host-test-write` makes changes to an adapter that only exists for the test. NetworkManager makes
-//!   it, and keeps its profile in memory, so that nothing is left after a restart.
+//!   it, and keeps its profile in memory. The profile is on disk for moments, with the same name, and without
+//!   being used by itself. The next run removes what one that was killed left behind.
 //!
 //! The README has the strategy. These tests never touch a real adapter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
 use std::time::Duration;
 
 use connection_check::ConnectionCheck;
-use host_network::facts::Facts;
+use host_network::facts::{Facts, INTERNET};
 use host_network::guard::UndoReason;
 use host_network::health::judge;
-use host_network::manager::{Applied, Storage};
+use host_network::kernel::AdapterKind;
+use host_network::manager::{Applied, Profile, Storage};
+use host_network::resolver::Resolver;
 use host_network::{Change, Guard, Guarded, Layout, Manager, Settings};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 const PROFILE: &str = "zz-test";
 const ADAPTER: &str = "zztest0";
 
+/// The names of the files that profiles are stored in on Ubuntu.
+fn files() -> BTreeSet<String> {
+    let entries = std::fs::read_dir("/etc/netplan").into_iter().flatten();
+    entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
 /// All profiles and what uses them, without what NetworkManager keeps track of by itself.
 async fn everything(manager: &Manager) -> BTreeMap<String, String> {
     let mut all = BTreeMap::new();
+    all.insert("files".to_owned(), format!("{:?}", files()));
     for profile in manager.profiles().await.unwrap() {
         let mut settings = profile.settings.list();
         settings.remove("connection.timestamp");
@@ -32,14 +46,17 @@ async fn everything(manager: &Manager) -> BTreeMap<String, String> {
     }
     for device in manager.devices().await.unwrap() {
         let active = device.active.map(|active| active.uuid);
-        all.insert(device.interface, format!("{active:?}"));
+        let text = format!("{active:?} {}", device.autoconnect);
+        all.insert(device.interface, text);
     }
     all
 }
 
 async fn remove_leftovers(manager: &Manager) {
-    while let Ok(profile) = manager.profile(PROFILE).await {
-        manager.delete(&profile).await.unwrap();
+    for profile in manager.profiles().await.unwrap() {
+        if profile.id == PROFILE {
+            manager.delete(&profile).await.unwrap();
+        }
     }
 }
 
@@ -85,26 +102,48 @@ async fn read_adapters_and_profiles() {
 #[tokio::test]
 #[ignore = "reads this computer's configuration"]
 async fn read_everything() {
-    let facts = Facts::read(Layout::default()).await;
+    let mut facts = Facts::read(Layout::default()).await;
+    facts.ask().await;
     assert!(facts.unread.is_empty(), "{:?}", facts.unread);
-    assert!(facts.overview.is_some() && facts.dns.is_some());
-    assert!(!facts.adapters.is_empty() && !facts.routes.is_empty());
+    assert!(facts.overview.is_some() && facts.profiles.is_some());
+    let adapters = facts.adapters.as_deref().unwrap();
+    let hardware = adapters.iter().filter(|one| one.device.is_some());
+    assert!(hardware.clone().any(|adapter| adapter.counters.is_some()));
+    for adapter in hardware {
+        // Drivers do not have to know everything, so `EthernetLink::unread` does not matter.
+        let is_read = match adapter.kind {
+            AdapterKind::Ethernet => facts.cables.contains_key(&adapter.name),
+            AdapterKind::Wifi => facts.wifi.as_ref().unwrap().contains_key(&adapter.name),
+            _ => true,
+        };
+        assert!(is_read, "{} is not read", adapter.name);
+    }
+    assert!(!facts.routes.as_deref().unwrap().is_empty());
+    let rules = facts.rules.as_deref().unwrap();
+    assert!(rules.iter().any(|rule| rule.is_usual()), "{rules:?}");
+    assert!(!facts.dns.as_ref().unwrap().links.is_empty());
+    for address in INTERNET {
+        assert!(facts.paths.contains_key(&address));
+    }
     // NetworkManager and the kernel have to agree about the adapters that are in use.
-    for device in facts
-        .devices
-        .iter()
-        .filter(|device| device.active.is_some())
-    {
-        let adapter = facts.adapter(&device.interface);
-        assert!(
-            adapter.is_some(),
-            "{} is not in the kernel",
-            device.interface
-        );
+    let devices = facts.devices.as_deref().unwrap();
+    for device in devices.iter().filter(|device| device.active.is_some()) {
+        let name = &device.interface;
+        assert!(facts.adapter(name).is_some(), "{name} is not in the kernel");
+        assert!(facts.applied.contains_key(name), "{name} has no settings");
     }
     for finding in judge(&facts) {
         eprintln!("{:?} {}: {}", finding.severity, finding.area, finding.text);
     }
+}
+
+#[tokio::test]
+#[ignore = "asks other services, and devices on the local networks"]
+async fn read_names() {
+    let resolver = Resolver::connect().await.unwrap();
+    let found = resolver.lookup("localhost", None, None).await.unwrap();
+    assert!(found.addresses.iter().all(|one| one.address.is_loopback()));
+    resolver.browse_mdns(Duration::from_secs(1)).await.unwrap();
 }
 
 #[tokio::test]
@@ -121,11 +160,27 @@ async fn write_profile_of_a_test_adapter() {
     assert_eq!(everything(&manager).await, before);
 }
 
-/// Returns errors instead of panicking, so that the caller can clean up.
-async fn exercise(manager: &Manager) -> Result<(), String> {
-    let check = |good: bool, what: &str| if good { Ok(()) } else { Err(what.to_owned()) };
-    let text = |error: host_network::Error| error.chain();
+fn text(error: host_network::Error) -> String {
+    error.chain()
+}
 
+/// Returns errors instead of panicking, so that the caller can clean up.
+fn check(good: bool, what: &str) -> Result<(), String> {
+    if good { Ok(()) } else { Err(what.to_owned()) }
+}
+
+fn update(profile: &Profile, storage: Storage, address: &str) -> Result<Change, String> {
+    let mut settings = profile.settings.clone();
+    settings.set("ipv4.addresses", address).map_err(text)?;
+    Ok(Change::Update {
+        profile: Box::new(profile.clone()),
+        settings,
+        storage,
+        activate_on: None,
+    })
+}
+
+async fn exercise(manager: &Manager) -> Result<(), String> {
     let wanted = settings("192.0.2.2/24");
     let added = manager.add(&wanted, Storage::Memory).await.map_err(text)?;
     check(added.in_memory, "the profile is on disk")?;
@@ -142,16 +197,7 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
     )?;
 
     // Another address, while it is up.
-    let update = |profile: &host_network::manager::Profile, name: &str, value: &str| {
-        let mut settings = profile.settings.clone();
-        settings.set(name, value).map_err(text)?;
-        Ok::<_, String>(Change::Update {
-            profile: Box::new(profile.clone()),
-            settings,
-            storage: Storage::Memory,
-        })
-    };
-    let change = update(&added, "ipv4.addresses", "192.0.2.3/24")?;
+    let change = update(&added, Storage::Keep, "192.0.2.3/24")?;
     let done = manager.change(&change).await.map_err(text)?;
     check(done.applied == Applied::Reapplied, "it was taken down")?;
     check(
@@ -164,12 +210,8 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
     check(stale.is_err(), "a stale change was accepted")?;
 
     // Settings for a while only.
-    let (mut other, version) = manager.applied(ADAPTER).await.map_err(text)?;
-    other.set("ipv4.addresses", "192.0.2.2/24").map_err(text)?;
-    manager
-        .reapply_with(ADAPTER, &other, version)
-        .await
-        .map_err(text)?;
+    let change = temporary("192.0.2.2/24", manager).await?;
+    manager.change(&change).await.map_err(text)?;
     check(
         eventually(|| kernel_has("192.0.2.2")).await,
         "there is no temporary address",
@@ -180,7 +222,41 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
         "the temporary address stayed",
     )?;
 
-    // A change that breaks something.
+    for stop in [false, true] {
+        // The second one is only moved to disk if it is kept.
+        for storage in [Storage::Keep, Storage::Disk] {
+            let current = manager.profile(PROFILE).await.map_err(text)?;
+            let change = update(&current, storage, "192.0.2.2/24")?;
+            undone(manager, &change, stop).await?;
+        }
+        let change = temporary("192.0.2.2/24", manager).await?;
+        undone(manager, &change, stop).await?;
+    }
+    moved_to_disk_and_back(manager).await?;
+
+    // An adapter that cannot come up.
+    manager.disconnect(ADAPTER).await.map_err(text)?;
+    check(
+        eventually(|| !kernel_has("192.0.2.3")).await,
+        "it stayed up",
+    )
+}
+
+/// Another address for the adapter, for a while.
+async fn temporary(address: &str, manager: &Manager) -> Result<Change, String> {
+    let (mut settings, version) = manager.applied(ADAPTER).await.map_err(text)?;
+    settings.set("ipv4.addresses", address).map_err(text)?;
+    Ok(Change::Reapply {
+        interface: ADAPTER.to_owned(),
+        settings,
+        version,
+    })
+}
+
+/// Makes a change that breaks something, or that is stopped. It must leave nothing behind.
+async fn undone(manager: &Manager, change: &Change, stop: bool) -> Result<(), String> {
+    let before = everything(manager).await;
+    let (applied, _) = manager.applied(ADAPTER).await.map_err(text)?;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| e.to_string())?;
@@ -190,19 +266,31 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
         grace: Duration::from_secs(1),
         settle: Duration::from_secs(5),
         retry: Duration::from_millis(500),
+        give_up: Duration::from_secs(60),
         checks: vec![ConnectionCheck::device("test", address, None)],
+        required: Vec::new(),
     };
-    let current = manager.profile(PROFILE).await.map_err(text)?;
-    let change = update(&current, "ipv4.addresses", "192.0.2.2/24")?;
-    let mut listener = Some(listener);
     let effect = async || {
         let missing = (!kernel_has("192.0.2.2")).then(|| "there is no address".to_owned());
         Ok(missing.into_iter().collect())
     };
+    let (sender, receiver) = oneshot::channel();
+    let mut sender = Some(sender);
+    let mut listener = Some(listener);
+    let stopped = async {
+        if receiver.await.is_err() {
+            pending().await
+        }
+    };
     let result = manager
-        .change_guarded(&change, &guard, effect, pending(), |text| {
+        .change_guarded(change, &guard, effect, stopped, |text| {
             eprintln!("Guard: {text}.");
-            if text.starts_with("changed") {
+            if !text.starts_with("changed") {
+                return;
+            }
+            if stop {
+                let _ = sender.take().map(|sender| sender.send(()));
+            } else {
                 listener.take();
             }
         })
@@ -214,25 +302,47 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
     else {
         return Err(format!("the change was kept: {result:?}"));
     };
-    check(
-        matches!(reason, UndoReason::ConnectionFailed(_)),
-        &reason.to_string(),
-    )?;
+    let wanted = match reason {
+        UndoReason::Stopped => stop,
+        UndoReason::ConnectionFailed(_) => !stop,
+        _ => false,
+    };
+    check(wanted, &reason.to_string())?;
     outcome?;
     check(
         eventually(|| kernel_has("192.0.2.3") && !kernel_has("192.0.2.2")).await,
         "the address was not put back",
     )?;
-    let now = manager.profile(PROFILE).await.map_err(text)?;
+    let (now, _) = manager.applied(ADAPTER).await.map_err(text)?;
     check(
-        now.settings.diff(&current.settings).is_empty(),
+        applied.diff_applied(&now).is_empty(),
+        "the adapter's settings were not put back",
+    )?;
+    let now = everything(manager).await;
+    check(now == before, "something else is not as it was")
+}
+
+/// A profile that is moved to disk, and back to memory. The file must not stay.
+async fn moved_to_disk_and_back(manager: &Manager) -> Result<(), String> {
+    let before = files();
+    let current = manager.profile(PROFILE).await.map_err(text)?;
+    let change = update(&current, Storage::Disk, "192.0.2.3/25")?;
+    manager.change(&change).await.map_err(text)?;
+    let on_disk = manager.profile(PROFILE).await.map_err(text)?;
+    check(!on_disk.in_memory, "it was not moved to disk")?;
+    let back = manager
+        .update(&on_disk, &current.settings, Storage::MemoryOnly)
+        .await
+        .map_err(text)?;
+    check(back.in_memory, "it was not moved to memory")?;
+    check(
+        back.settings.diff(&current.settings).is_empty(),
         "the settings were not put back",
     )?;
-
-    // An adapter that cannot come up.
-    manager.disconnect(ADAPTER).await.map_err(text)?;
+    check(files() == before, "there is another file")?;
+    manager.apply(&back).await.map_err(text)?;
     check(
-        eventually(|| !kernel_has("192.0.2.3")).await,
-        "it stayed up",
+        eventually(|| kernel_has("192.0.2.3")).await,
+        "there is no address any more",
     )
 }

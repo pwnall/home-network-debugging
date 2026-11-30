@@ -27,6 +27,7 @@ wl-nl80211 = { version = "0.9", default-features = false, features = ["tokio_soc
 zbus = { version = "6.5", default-features = false, features = ["proxy", "tokio"] }
 
 [dev-dependencies]
+nix = { version = "0.31", features = ["signal"] }
 zbus = { version = "6.5", default-features = false, features = ["bus-impl", "service"] }
 tempfile = "3.27"
 tokio = { version = "1.54", features = ["io-util", "process"] }

@@ -1,15 +1,19 @@
 //! Rules for which table of routes is used.
 
+use std::fmt;
+
 use netlink_packet_core::Nla;
 use rtnetlink::packet_route::rule::{RuleAttribute, RuleFlags, RuleMessage};
 use serde::Serialize;
 
 use super::names::named_numbers;
-use super::route::{Family, RouteProtocol};
+use super::route::{Family, MAIN_TABLE, RouteProtocol};
 use crate::address::Cidr;
 
 /// The kernel's number for "no limit".
 const NO_LIMIT: u32 = u32::MAX;
+/// The rules that the kernel starts with: their priorities and tables.
+const USUAL: [(u32, u32); 3] = [(0, 255), (32_766, MAIN_TABLE), (32_767, 253)];
 
 named_numbers! {
     /// What a rule does with packets.
@@ -117,6 +121,69 @@ impl Rule {
         rule.table = rule.table.filter(|table| *table != 0);
         Some(rule)
     }
+
+    /// Whether it is one of those that the kernel starts with. Others can send packets another way than the
+    /// main table says.
+    #[must_use]
+    pub fn is_usual(&self) -> bool {
+        let usual = USUAL
+            .iter()
+            .any(|(priority, table)| *priority == self.priority && Some(*table) == self.table);
+        usual
+            && self.action == RuleAction::Lookup
+            && self.is_for_all()
+            && self.suppress_prefix_length.is_none()
+    }
+
+    /// Whether it is for all packets.
+    fn is_for_all(&self) -> bool {
+        !self.inverted && self.conditions().is_empty()
+    }
+
+    fn conditions(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        let mut add = |condition: Option<String>| all.extend(condition);
+        add(self.from.map(|from| format!("from {from}")));
+        add(self.to.map(|to| format!("to {to}")));
+        // The kernel leaves a mark out that has to be zero, but not its mask.
+        let mark = self.mark.unwrap_or(0);
+        add(match self.mark_mask {
+            Some(mask) if mask != u32::MAX => Some(format!("with the mark {mark:#x}/{mask:#x}")),
+            mask => mask
+                .or(self.mark)
+                .map(|_| format!("with the mark {mark:#x}")),
+        });
+        let incoming = self.incoming_interface.as_ref();
+        add(incoming.map(|name| format!("that came in through {name}")));
+        let outgoing = self.outgoing_interface.as_ref();
+        add(outgoing.map(|name| format!("of programs that chose {name}")));
+        all.extend(self.other.iter().cloned());
+        all
+    }
+}
+
+impl fmt::Display for Rule {
+    /// Which packets it is for, and what it does with them.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let family = self.family;
+        let conditions = self.conditions().join(", ");
+        match (self.inverted, conditions.as_str()) {
+            (false, "") => write!(f, "all {family} packets: ")?,
+            (false, conditions) => write!(f, "{family} packets {conditions}: ")?,
+            (true, "") => write!(f, "no {family} packets: ")?,
+            (true, conditions) => write!(f, "all {family} packets but those {conditions}: ")?,
+        }
+        match (self.action, self.table, self.goto) {
+            (RuleAction::Lookup, Some(table), _) => write!(f, "table {table}")?,
+            (RuleAction::Goto, _, Some(priority)) => write!(f, "go on with rule {priority}")?,
+            (action, ..) => write!(f, "{action}")?,
+        }
+        match self.suppress_prefix_length {
+            None => Ok(()),
+            Some(0) => f.write_str(", but not its default routes"),
+            Some(length) => write!(f, ", but not its routes with prefixes up to /{length}"),
+        }
+    }
 }
 
 /// Describes a condition or an option. `None` if it is not in use.
@@ -178,6 +245,75 @@ mod tests {
         assert_eq!(rule.suppress_prefix_length, None);
         assert_eq!(rule.protocol, Some(RouteProtocol::Kernel));
         assert!(!rule.inverted && rule.other.is_empty(), "{rule:?}");
+        assert!(rule.is_usual());
+        assert_eq!(rule.to_string(), "all IPv4 packets: table 254");
+    }
+
+    #[test]
+    fn unusual_rules_are_known() {
+        let mut fixed = [0; 12];
+        (fixed[0], fixed[4], fixed[7]) = (libc::AF_INET as u8, 254, 1);
+        let usual = || rule(fixed, &[number(6, 32_766)]).unwrap();
+        assert!(usual().is_usual());
+        let changes: [fn(&mut Rule); 8] = [
+            |rule| rule.priority = 32_765,
+            |rule| rule.table = Some(51_820),
+            |rule| rule.action = RuleAction::Prohibit,
+            |rule| rule.inverted = true,
+            |rule| rule.from = Some("192.0.2.0/24".parse().unwrap()),
+            |rule| rule.mark = Some(1),
+            |rule| rule.other.push("uid 0-9".to_owned()),
+            |rule| rule.suppress_prefix_length = Some(0),
+        ];
+        for change in changes {
+            let mut rule = usual();
+            change(&mut rule);
+            assert!(!rule.is_usual(), "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn rules_are_shown_with_their_conditions() {
+        let mut fixed = [0; 12];
+        (fixed[0], fixed[7]) = (libc::AF_INET as u8, 1);
+        let plain = rule(fixed, &[number(6, 5209), number(15, 51_820)]).unwrap();
+        let with = |change: fn(&mut Rule)| {
+            let mut rule = plain.clone();
+            change(&mut rule);
+            rule.to_string()
+        };
+        assert_eq!(
+            with(|rule| (rule.inverted, rule.mark) = (true, Some(0xca6c))),
+            "all IPv4 packets but those with the mark 0xca6c: table 51820"
+        );
+        assert_eq!(
+            with(|rule| {
+                rule.from = Some("192.0.2.0/24".parse().unwrap());
+                rule.to = Some("198.51.100.0/24".parse().unwrap());
+                (rule.mark, rule.mark_mask) = (Some(1), Some(0xff));
+                rule.incoming_interface = Some("lo".to_owned());
+                rule.outgoing_interface = Some("eth1".to_owned());
+                rule.other.push("uid 0-9".to_owned());
+                rule.suppress_prefix_length = Some(0);
+            }),
+            "IPv4 packets from 192.0.2.0/24, to 198.51.100.0/24, with the mark 0x1/0xff, that came in through \
+             lo, of programs that chose eth1, uid 0-9: table 51820, but not its default routes"
+        );
+        assert_eq!(
+            with(|rule| rule.mark_mask = Some(u32::MAX)),
+            "IPv4 packets with the mark 0x0: table 51820"
+        );
+        assert_eq!(
+            with(|rule| (rule.action, rule.goto) = (RuleAction::Goto, Some(7))),
+            "all IPv4 packets: go on with rule 7"
+        );
+        assert_eq!(
+            with(|rule| {
+                rule.action = RuleAction::Prohibit;
+                rule.suppress_prefix_length = Some(16);
+            }),
+            "all IPv4 packets: prohibit, but not its routes with prefixes up to /16"
+        );
     }
 
     #[test]

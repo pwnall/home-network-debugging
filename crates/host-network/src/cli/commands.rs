@@ -1,24 +1,28 @@
 //! Commands that only read.
 
-use std::collections::BTreeMap;
-use std::future::{Future, pending};
+use std::future::{Future, pending, poll_fn};
 use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::task::Poll;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
 use connection_check::ConnectionCheck;
 use host_network::ethernet::Ethernet;
 use host_network::facts::Facts;
 use host_network::health::{Severity, judge};
-use host_network::kernel::{Counters, EventOptions, Kernel};
+use host_network::kernel::{EventOptions, Kernel};
 use host_network::ping::{PingOptions, ping};
 use host_network::resolver::Resolver;
 use host_network::trace::{TraceOptions, trace};
-use host_network::wifi::Wifi;
+use host_network::wifi::{InterfaceKind, Wifi};
 use host_network::{Error, Layout, Manager};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Notify;
 
-use super::{Command, Context, PingArgs, WifiCommand, changes, print};
+use super::counters::{Follower, Reader};
+use super::{Command, Context, PROBLEM, PingArgs, WatchArgs, WifiCommand, changes, events};
+use super::{output, print};
 
 /// How often the parts of the connection are checked.
 const WATCH_POLL: Duration = Duration::from_secs(1);
@@ -26,21 +30,8 @@ const WATCH_POLL: Duration = Duration::from_secs(1);
 pub async fn run(context: &Context, command: Command) -> Result<ExitCode> {
     let json = context.json;
     match command {
-        Command::Properties => print::properties(json)?,
-        Command::Status => {
-            let facts = Facts::read(context.layout.clone()).await;
-            print::status(&facts, json)?;
-        }
-        Command::Health { all } => {
-            let findings = judge(&Facts::read(context.layout.clone()).await);
-            print::findings(&findings, all, json)?;
-            if findings
-                .iter()
-                .any(|finding| finding.severity == Severity::Problem)
-            {
-                return Ok(ExitCode::from(2));
-            }
-        }
+        Command::Status => print::status(&read(context).await, json)?,
+        Command::Health { all } => return health(context, all).await,
         Command::Show { adapter } => show(context, &adapter).await?,
         Command::Counters { adapter, every } => counters(context, &adapter, every).await?,
         Command::Routes { all } => {
@@ -57,9 +48,7 @@ pub async fn run(context: &Context, command: Command) -> Result<ExitCode> {
                 .path_to(address, interface.as_deref(), from)
                 .await?;
             print::path(&path, json)?;
-            if path.path().is_none() {
-                return Ok(ExitCode::FAILURE);
-            }
+            return Ok(success(path.path().is_some()));
         }
         Command::Neighbors => print::neighbors(&Kernel::open()?.neighbors().await?, json)?,
         Command::Dns => print::dns(&Resolver::connect().await?.state().await?, json)?,
@@ -84,10 +73,9 @@ pub async fn run(context: &Context, command: Command) -> Result<ExitCode> {
             };
             print::trace(&trace(address, &options).await?, json)?;
         }
-        Command::Watch { seconds, no_events } => watch(context, seconds, !no_events).await?,
+        Command::Watch(args) => watch(context, &args).await?,
         Command::Wifi(WifiCommand::Status) => {
-            let facts = Facts::read(context.layout.clone()).await;
-            print::wifi_status(&facts, json)?;
+            return Ok(success(print::wifi_status(&read(context).await, json)?));
         }
         Command::Wifi(WifiCommand::List { scan, network }) => {
             wifi_list(context, scan, network.as_deref()).await?;
@@ -97,58 +85,73 @@ pub async fn run(context: &Context, command: Command) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn success(good: bool) -> ExitCode {
+    if good {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+async fn read(context: &Context) -> Facts {
+    Facts::read(context.layout.clone()).await
+}
+
+async fn health(context: &Context, all: bool) -> Result<ExitCode> {
+    let mut facts = read(context).await;
+    facts.ask().await;
+    let findings = judge(&facts);
+    print::findings(&findings, all, context.json)?;
+    let mut severities = findings.iter().map(|finding| finding.severity);
+    Ok(match severities.any(|one| one == Severity::Problem) {
+        true => ExitCode::from(PROBLEM),
+        false => ExitCode::SUCCESS,
+    })
+}
+
 async fn show(context: &Context, adapter: &str) -> Result<()> {
     let interface = context.interface(adapter);
-    let facts = Facts::read(context.layout.clone()).await;
-    if facts.adapter(&interface).is_none() && facts.device(&interface).is_none() {
-        bail!(Error::NoSuchAdapter(interface));
-    }
-    let ethernet = Ethernet::open()?;
-    let driver = ethernet.driver(&interface).ok();
+    let mut facts = read(context).await;
+    ensure_there(&facts, &interface)?;
+    let driver = Ethernet::open().and_then(|ethernet| ethernet.driver(&interface));
+    let driver = driver
+        .map_err(|error| facts.unread.push(error.chain()))
+        .ok();
     print::adapter(&facts, &interface, driver.as_ref(), context.json)
+}
+
+/// Fails if there is no such adapter, or if that is not known.
+fn ensure_there(facts: &Facts, interface: &str) -> Result<()> {
+    if facts.adapter(interface).is_some() || facts.device(interface).is_some() {
+        return Ok(());
+    }
+    if facts.adapters.is_none() {
+        bail!("cannot list the adapters: {}", facts.unread.join(". "));
+    }
+    bail!(Error::NoSuchAdapter(interface.to_owned()))
 }
 
 async fn counters(context: &Context, adapter: &str, every: Option<u64>) -> Result<()> {
     let interface = context.interface(adapter);
-    let kernel = Kernel::open()?;
-    let ethernet = Ethernet::open()?;
-    let read = async || -> Result<BTreeMap<String, u64>> {
-        let adapter = kernel.adapter(&interface).await?;
-        let mut all = named(adapter.counters.as_ref())?;
-        // Drivers have more, some with the same names.
-        for (name, value) in ethernet.counters(&adapter.name).unwrap_or_default() {
-            all.insert(format!("driver.{name}"), value);
-        }
-        Ok(all)
-    };
-    let mut before = read().await?;
+    let reader = Reader::open(&interface)?;
+    let first = reader.read().await?;
     let Some(every) = every else {
-        return print::counters(&before, context.json);
+        return print::counters(&first.values, first.unread.as_deref(), context.json);
     };
-    let mut stop = std::pin::pin!(stop_signal()?);
+    let every = Duration::from_secs(every.max(1));
+    let mut follower = Follower::new(first, Instant::now());
+    let mut end = std::pin::pin!(end()?);
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(every.max(1))) => {}
-            () = &mut stop => return Ok(()),
+            () = tokio::time::sleep(every) => {}
+            () = &mut end => return Ok(()),
         }
-        let now = read().await?;
-        let changed: BTreeMap<_, _> = now
-            .iter()
-            .filter_map(|(name, value)| {
-                let more = value.saturating_sub(before.get(name).copied().unwrap_or_default());
-                (more > 0).then(|| (name.clone(), more))
-            })
-            .collect();
-        print::counter_changes(&changed, context.json)?;
-        before = now;
+        let reading = reader.read().await;
+        let time = SystemTime::now();
+        if let Some(event) = follower.next(reading, Instant::now()) {
+            events::counters(&interface, &event, time, context.json)?;
+        }
     }
-}
-
-fn named(counters: Option<&Counters>) -> Result<BTreeMap<String, u64>> {
-    let Some(counters) = counters else {
-        return Ok(BTreeMap::new());
-    };
-    Ok(serde_json::from_value(serde_json::to_value(counters)?)?)
 }
 
 async fn lookup(
@@ -193,25 +196,33 @@ async fn run_ping(context: &Context, args: &PingArgs) -> Result<ExitCode> {
         dont_fragment: args.whole,
         ..PingOptions::default()
     };
-    let stop = stop_signal()?;
-    let summary = ping(args.address, &options, stop, |event| {
-        print::ping_event(event, args.verbose, context.json);
+    let (end, not_written) = (end()?, Notify::new());
+    let stop = async {
+        tokio::select! {
+            () = end => {}
+            () = not_written.notified() => {}
+        }
+    };
+    let mut problem = None;
+    let running = ping(args.address, &options, stop, |event| {
+        if let Err(error) = events::ping(event, args.verbose, context.json) {
+            problem.get_or_insert(error);
+            not_written.notify_one();
+        }
     });
-    let summary = summary.await?;
-    print::ping_summary(&summary, context.json)?;
-    Ok(if summary.received == 0 && summary.sent > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    let summary = running.await?;
+    if let Some(error) = problem {
+        return Err(error);
+    }
+    events::ping_summary(&summary, context.json)?;
+    Ok(success(summary.received > 0 || summary.sent == 0))
 }
 
 async fn wifi_list(context: &Context, scan: bool, network: Option<&str>) -> Result<()> {
     let wifi = Wifi::open()?;
     let mut all = Vec::new();
     for interface in wifi.interfaces().await? {
-        let station = interface.kind == host_network::wifi::InterfaceKind::Station;
-        if !station || interface.name.is_empty() {
+        if interface.kind != InterfaceKind::Station || interface.name.is_empty() {
             continue;
         }
         if scan {
@@ -253,17 +264,28 @@ pub fn connection_checks(layout: &Layout) -> Vec<ConnectionCheck> {
     checks
 }
 
-async fn watch(context: &Context, seconds: Option<u64>, events: bool) -> Result<()> {
-    let checks = connection_checks(&context.layout);
-    let mut changes = connection_check::follow(checks, WATCH_POLL);
-    let mut kernel_events = if events {
-        Some(Kernel::open()?.events(EventOptions::default()).await?)
-    } else {
-        None
+/// Whether something accepts TCP connections, for each of them.
+pub fn tcp_checks(addresses: &[SocketAddr]) -> Vec<ConnectionCheck> {
+    let checks = addresses.iter();
+    checks
+        .map(|address| ConnectionCheck::device(address.to_string(), *address, None))
+        .collect()
+}
+
+async fn watch(context: &Context, args: &WatchArgs) -> Result<()> {
+    let checks = match &args.check[..] {
+        [] => connection_checks(&context.layout),
+        addresses => tcp_checks(addresses),
     };
-    let mut stop = std::pin::pin!(stop_signal()?);
+    let mut changes = connection_check::follow(checks, WATCH_POLL);
+    let mut kernel_events = if args.no_events {
+        None
+    } else {
+        Some(Kernel::open()?.events(EventOptions::default()).await?)
+    };
+    let mut end = std::pin::pin!(end()?);
     let mut limit = std::pin::pin!(async {
-        match seconds {
+        match args.seconds {
             Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
             None => pending().await,
         }
@@ -276,34 +298,83 @@ async fn watch(context: &Context, seconds: Option<u64>, events: bool) -> Result<
             }
         };
         tokio::select! {
-            () = &mut stop => return Ok(()),
+            () = &mut end => return Ok(()),
             () = &mut limit => return Ok(()),
-            Some(change) = changes.recv() => print::connection_change(&change, context.json),
+            Some(change) = changes.recv() => events::connection(&change, context.json)?,
             event = next_event => {
-                print::event(&event.context("cannot follow the kernel's changes")?, context.json);
+                let event = event.context("cannot follow the kernel's changes")?;
+                events::kernel(&event, context.json)?;
             }
         }
     }
 }
 
-/// Ends when somebody wants the program to end.
-pub fn stop_signal() -> Result<impl Future<Output = ()>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
-    Ok(async move {
+/// Completes when somebody wants the program to end, or nobody reads its output any more.
+fn end() -> Result<impl Future<Output = ()>> {
+    let signal = stop_signal()?;
+    Ok(async {
         tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
-            _ = hangup.recv() => {}
+            () = signal => {}
+            () = output::no_reader() => {}
         }
     })
+}
+
+/// Completes when somebody wants the program to end.
+pub fn stop_signal() -> Result<impl Future<Output = ()>> {
+    let mut signals = vec![
+        signal(SignalKind::interrupt())?,
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::quit())?,
+    ];
+    // `nohup` starts programs like this, so that they outlive their terminal.
+    if !is_ignored(SignalKind::hangup()) {
+        signals.push(signal(SignalKind::hangup())?);
+    }
+    Ok(poll_fn(move |context| {
+        let mut signals = signals.iter_mut();
+        match signals.any(|signal| signal.poll_recv(context).is_ready()) {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    }))
+}
+
+/// Keeps Ctrl-Z from stopping the program. A guard has work to do.
+pub fn no_pause() -> Result<()> {
+    // It has no other effect as soon as somebody asked for it once.
+    let _ = signal(SignalKind::from_raw(libc::SIGTSTP))?;
+    Ok(())
+}
+
+/// Whether the program was started so that a signal has no effect.
+fn is_ignored(signal: SignalKind) -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mut lines = status.lines();
+    let ignored = lines.find_map(|line| line.strip_prefix("SigIgn:"));
+    let ignored = ignored.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+    let bit = signal.as_raw_value() - 1;
+    ignored.is_some_and(|mask| mask >> bit & 1 == 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapters_are_only_missing_if_that_is_known() {
+        let mut facts = Facts::default();
+        facts.unread.push("the kernel is silent".to_owned());
+        let error = ensure_there(&facts, "eth1").unwrap_err();
+        let wanted = "cannot list the adapters: the kernel is silent";
+        assert_eq!(error.to_string(), wanted);
+        facts.adapters = Some(Vec::new());
+        let error = ensure_there(&facts, "eth1").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(Error::NoSuchAdapter(_))
+        ));
+    }
 
     #[test]
     fn everything_in_the_layout_is_watched() {
