@@ -12,6 +12,7 @@ pub use fiber::{Fiber, Reading, Thresholds};
 pub use lan::{Interface, Lan, Port, PortCounters};
 pub use tables::{
     Device, DeviceAddress, LogEntry, NatSession, NatTable, SpeedResult, parse_devices, parse_logs,
+    public_address_is_used,
 };
 pub use wan::{Broadband, SystemInfo, WanCounters};
 

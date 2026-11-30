@@ -9,7 +9,10 @@ use crate::client::Gateway;
 use crate::error::Result;
 use crate::page::Page;
 use crate::settings::PageSettings;
-use crate::status::{Broadband, Fiber, Firewall, Lan, NatTable, SpeedResult, SystemInfo};
+use crate::status::{
+    Broadband, Device, Fiber, Firewall, Lan, NatTable, SpeedResult, SystemInfo,
+    public_address_is_used,
+};
 
 /// The software version that this library was tested with.
 pub const TESTED_SOFTWARE: &str = "6.40.4";
@@ -53,6 +56,7 @@ pub struct Facts {
     pub fiber: Option<Fiber>,
     pub lan: Option<Lan>,
     pub firewall: Option<Firewall>,
+    pub devices: Option<Vec<Device>>,
     pub nat: Option<NatTable>,
     pub speed: Option<Vec<SpeedResult>>,
     pub passthrough: Option<PageSettings>,
@@ -78,6 +82,7 @@ impl Gateway {
         facts.fiber = keep(self.fiber().await, &mut unread);
         facts.lan = keep(self.lan().await, &mut unread);
         facts.firewall = keep(self.firewall().await, &mut unread);
+        facts.devices = keep(self.devices().await, &mut unread);
         if self.can_read(Page::NatTable) {
             facts.nat = keep(self.nat_table().await, &mut unread);
             facts.speed = keep(self.speed_history().await, &mut unread);
@@ -411,6 +416,25 @@ fn judge_firewall(facts: &Facts, report: &mut Report) {
                 },
             );
         }
+        let used = facts.devices.as_ref().and_then(|devices| {
+            let public = facts.wan.as_ref().and_then(|wan| wan.ipv4.as_deref());
+            public_address_is_used(devices, public)
+        });
+        if let (Some(true), Some(used)) = (firewall.ip_passthrough, used) {
+            report.check(
+                used,
+                Severity::Problem,
+                "passthrough",
+                if used {
+                    "a device has the public address".to_owned()
+                } else {
+                    "IP Passthrough is on, but no device has the public address, so addresses are \
+                     translated twice. The router keeps a private address until its lease ends. \
+                     Restarting the router makes it ask again"
+                        .to_owned()
+                },
+            );
+        }
         if firewall.packet_filter == Some(true) {
             report.add(
                 Severity::Notice,
@@ -625,6 +649,31 @@ mod tests {
         let first = worst(&facts("dhcps-fcfs")).unwrap();
         assert_eq!(first.severity, Severity::Notice);
         assert!(first.text.contains("dhcps-fixed"));
+    }
+
+    #[test]
+    fn passthrough_without_a_public_device_is_a_problem() {
+        let facts = |on, ipv4: &str| Facts {
+            wan: Broadband::parse(&Document::parse(
+                "<h2>Primary Broadband</h2><table><tr><th>Broadband Connection</th><td>Up</td></tr>
+                 <tr><th>Broadband IPv4 Address</th><td>192.0.2.7</td></tr></table>",
+            )),
+            firewall: Some(Firewall {
+                ip_passthrough: Some(true),
+                ..Firewall::default()
+            }),
+            devices: Some(vec![Device {
+                mac: "02:00:00:00:00:01".into(),
+                on: Some(on),
+                ipv4: Some(ipv4.into()),
+                ..Device::default()
+            }]),
+            ..Facts::default()
+        };
+        let severity = |facts| worst(&facts).unwrap().severity;
+        assert_eq!(severity(facts(true, "192.0.2.7")), Severity::Good);
+        assert_eq!(severity(facts(true, "192.168.1.65")), Severity::Problem);
+        assert_eq!(severity(facts(false, "192.0.2.7")), Severity::Problem);
     }
 
     #[test]

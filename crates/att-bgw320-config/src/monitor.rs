@@ -5,7 +5,9 @@ use serde::Serialize;
 use crate::client::Gateway;
 use crate::error::Result;
 use crate::page::Page;
-use crate::status::{Broadband, Fiber, Lan, Port, SystemInfo, WanCounters};
+use crate::status::{
+    Broadband, Device, Fiber, Lan, Port, SystemInfo, WanCounters, public_address_is_used,
+};
 
 /// How far, in seconds, this computer's clock and the gateway's uptime can drift apart between samples
 /// without meaning a restart. A sample takes some seconds, and more while the gateway is busy.
@@ -28,6 +30,8 @@ pub struct Sample {
     pub ipv6_up: Option<bool>,
     /// The public IPv4 address.
     pub ipv4: Option<String>,
+    /// Whether an active device has the public address, if IP Passthrough is on.
+    pub passthrough_works: Option<bool>,
     /// The state of the optical link.
     pub pon_state: Option<String>,
     /// Counters of the Internet connection.
@@ -52,6 +56,7 @@ impl Sample {
         system: &SystemInfo,
         wan: Broadband,
         lan: Lan,
+        devices: &[Device],
         fiber: Option<&Fiber>,
         nat_sessions: Option<u32>,
     ) -> Self {
@@ -62,6 +67,10 @@ impl Sample {
             software: system.software.clone(),
             wan_up: wan.up,
             ipv6_up: wan.ipv6_up,
+            passthrough_works: lan
+                .ip_passthrough
+                .filter(|on| *on)
+                .and_then(|_| public_address_is_used(devices, wan.ipv4.as_deref())),
             ipv4: wan.ipv4,
             pon_state: wan.pon_state,
             wan: wan.counters,
@@ -124,6 +133,16 @@ impl Interval {
         changed("IPv6", old.ipv6_up.and_then(up), new.ipv6_up.and_then(up));
         changed("optical link", old.pon_state.clone(), new.pon_state.clone());
         changed("software", old.software.clone(), new.software.clone());
+        if old.passthrough_works != new.passthrough_works {
+            events.push(
+                match new.passthrough_works {
+                    Some(true) => "a device has the public address",
+                    Some(false) => "IP Passthrough is on, but no device has the public address",
+                    None => "IP Passthrough is off, or it cannot be told",
+                }
+                .to_owned(),
+            );
+        }
         if old.ipv4 != new.ipv4 {
             // The address itself is nobody's business.
             events.push("the public IPv4 address changed".to_owned());
@@ -215,6 +234,7 @@ impl Gateway {
         let wan = self.broadband().await?;
         let unix_time = crate::unix_time_f64();
         let lan = self.lan().await?;
+        let devices = self.devices().await?;
         // Not there when the gateway is connected through its Ethernet port.
         let fiber = self.fiber().await.ok();
         let nat_sessions = if nat && self.can_read(Page::NatTable) {
@@ -227,6 +247,7 @@ impl Gateway {
             &system,
             wan,
             lan,
+            &devices,
             fiber.as_ref(),
             nat_sessions,
         ))
@@ -246,6 +267,7 @@ mod tests {
             wan_up: true,
             ipv6_up: Some(true),
             ipv4: Some("192.0.2.1".into()),
+            passthrough_works: Some(true),
             pon_state: Some("OPERATION (O5)".into()),
             wan: WanCounters {
                 rx_bytes: Some(10_000_000_000),
@@ -295,6 +317,7 @@ mod tests {
         new.ipv4 = Some("198.51.100.1".into());
         new.ports[0].mbps = Some(100);
         new.pon_state = None;
+        new.passthrough_works = Some(false);
         let events = Interval::between(&old, &new).events.join("\n");
         assert!(
             events.contains("Internet connection: up -> down"),
@@ -303,6 +326,7 @@ mod tests {
         assert!(events.contains("port 1: 1000 -> 100 Mbps"), "{events}");
         assert!(events.contains("OPERATION (O5) -> unknown"), "{events}");
         assert!(events.contains("address changed"), "{events}");
+        assert!(events.contains("no device has"), "{events}");
         assert!(!events.contains("198.51"), "{events}");
     }
 

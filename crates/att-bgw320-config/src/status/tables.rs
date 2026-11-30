@@ -86,6 +86,21 @@ pub fn parse_devices(doc: &Document) -> Vec<Device> {
     devices
 }
 
+/// Whether an active device has the public address, as IP Passthrough is meant to bring about. `None` if
+/// that cannot be told.
+///
+/// The status pages say that passthrough is on, and show the public address, even while the device in
+/// question has a private one.
+#[must_use]
+pub fn public_address_is_used(devices: &[Device], public: Option<&str>) -> Option<bool> {
+    let public = public.filter(|address| !address.is_empty())?;
+    Some(
+        devices
+            .iter()
+            .any(|device| device.on == Some(true) && device.ipv4.as_deref() == Some(public)),
+    )
+}
+
 /// The NAT Table page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NatTable {

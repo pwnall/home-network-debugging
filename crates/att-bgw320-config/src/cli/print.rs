@@ -16,6 +16,7 @@ use att_bgw320_config::page::Access;
 use att_bgw320_config::settings::{Applied, HIDDEN, SnapshotDiff};
 use att_bgw320_config::status::{
     Broadband, Device, Fiber, Lan, LogEntry, NatTable, Reading, SpeedResult, SystemInfo,
+    public_address_is_used,
 };
 use att_bgw320_config::{Change, Document, Page};
 use serde::Serialize;
@@ -147,7 +148,16 @@ pub fn status(facts: &Facts, as_json: bool) -> Result<()> {
                 format!("{}: {mbps} Mbps, {drops} drops", port.number),
             ));
         }
-        rows.push(("passthrough", on(lan.ip_passthrough).to_owned()));
+        let used = facts.devices.as_ref().and_then(|devices| {
+            let public = facts.wan.as_ref().and_then(|wan| wan.ipv4.as_deref());
+            public_address_is_used(devices, public)
+        });
+        let detail = match (lan.ip_passthrough, used) {
+            (Some(true), Some(true)) => ", and a device has the public address",
+            (Some(true), Some(false)) => ", BUT NO DEVICE HAS THE PUBLIC ADDRESS",
+            _ => "",
+        };
+        rows.push(("passthrough", format!("{}{detail}", on(lan.ip_passthrough))));
     }
     if let Some(nat) = &facts.nat {
         rows.push((
