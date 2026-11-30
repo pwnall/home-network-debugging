@@ -35,6 +35,7 @@ We have gathered extensive documentation and performed analyses on the network h
 Manuals are copyrighted, so they are not distributed. Download links are in the `-basics.md` files.
 * **Switch:** `docs/switch-manual/all.pdf` (original) | `docs/switch-manual/all.txt` (`pdftotext -layout` output)
 * **Gateway:** not collected yet.
+* **Modem:** not collected. The link is in `docs/modem-basics.md`.
 
 ## Utility Code (Rust Crates)
 
@@ -48,5 +49,5 @@ known vulnerabilities in dependencies.
 * [`crates/host-network`](crates/host-network/README.md) - Monitors and configures the primary host's own Ethernet and WiFi connections.
 * [`crates/meet-workload`](crates/meet-workload/README.md) - A synthetic Google Meet call, to measure the network without a real one.
 * [`crates/nest-wifi-pro-ethernet`](crates/nest-wifi-pro-ethernet/README.md) - A tool for detecting and analyzing packets from the Nest WiFi Pro.
-* [`crates/netgear-cm3000-config`](crates/netgear-cm3000-config/README.md) - A configuration utility for the previous ISP's Netgear cable modem.
+* [`crates/netgear-cm3000-config`](crates/netgear-cm3000-config/README.md) - Reads and configures the previous ISP's Netgear cable modem. Cannot be tested any more.
 * [`crates/trendnet-teg3102ws-config`](crates/trendnet-teg3102ws-config/README.md) - A configuration utility and API client for the TRENDnet switch.
