@@ -27,6 +27,29 @@ Follow these steps when extending the Rust-based configuration and diagnostic to
 2. **Consult Vendor Documentation:** Read relevant sections of the hardware manuals in `docs/*-manual/`.
 3. **Implement Feature Enhancements:** Add the missing functionality by expanding on the existing codebase. Avoid replacing existing, working functionality unless necessary.
 4. **Add Unit Tests:** Implement comprehensive unit tests to verify the behavior and document your understanding of the system.
-5. **Validate Against Hardware:** Run the modified tool against the actual networking equipment to ensure it behaves as intended in a live environment.
+5. **Validate Against Hardware:** Run the modified tool against the actual networking equipment to ensure it behaves as intended in a live environment. See below.
 6. **Update Documentation:** Revise the tool's README, inline comments, and command-line help text to reflect the new functionality.
 7. **Synchronize Analysis Documents:** Update the analysis documentation if your findings contradict or expand upon the existing information.
+
+Every commit has to pass `just check`. Write tests for what was learned from the hardware, so that the next
+change does not have to learn it again.
+
+## Testing Against Live Hardware
+
+The equipment is in use, and an AI agent's own Internet access goes through it. Somebody has to walk over to
+fix what cannot be reached any more. `crates/att-bgw320-config/README.md` has a full example of the following.
+
+1. **Go from harmless to risky:** tests against a fake device, parsers against captured output, reading from
+   the device, changing settings that do nothing, and only then what interrupts the network.
+2. **Never run a command that can change a device just to see whether its arguments parse.** Use a unit test,
+   or a fake device on the loopback interface.
+3. **Save all settings first**, and compare them afterwards from a new session. Do not trust a device's
+   "saved" message, nor the session that made the change.
+4. **Put the old value back before judging the result** of a test.
+5. **Guard risky changes** with something that runs locally and undoes them when the connection fails, and
+   that does not need the Internet. Run it in the background.
+6. **Learn limits by accident only once:** when a device does something unexpected, write it down in
+   `docs/*-analysis.md`, and make the fake device do the same.
+7. **Ask the user** when a change is likely to need a rescue, and say what they would have to do. Missing
+   out on an improvement is worse than asking for help now and then.
+8. **Keep captured data private.** It goes to `data/`, which is ignored by Git. Tests use made-up values.

@@ -1,0 +1,164 @@
+# AT&T BGW320-500 Gateway
+
+A library and a command-line tool that monitor and configure the AT&T Fiber gateway. The gateway has no
+API, so they read its web pages and submit its web forms. Tested with the HUMAX unit, software version
+6.40.4.
+
+[`docs/gateway-analysis.md`](../../docs/gateway-analysis.md) has what is known about the gateway itself.
+
+## Usage
+
+The tool needs Rust 1.100.1. It reads `ip`, `access-code` and `default-access-code` under `gateway` in
+`data/network.json`. All commands take `--json`.
+
+```bash
+alias gw='cargo run -q -p att-bgw320-config --'
+
+# Monitoring. Most of it needs no access code.
+gw status                              # the most important values
+gw health                              # what is wrong, and what could be better
+gw broadband; gw fiber; gw lan         # one area in full
+gw devices; gw nat; gw logs --last 20; gw speed
+gw monitor --every 60 --log data/gateway-monitor.jsonl
+
+# Tests by the gateway itself.
+gw ping 8.8.8.8; gw trace 8.8.8.8; gw diagnose
+gw speed-test --yes                    # fills the connection for about 20 seconds
+
+# Any page, also those without a command of their own.
+gw pages
+gw show wconfig
+
+# Settings.
+gw settings get ippass                 # names, values and choices
+gw settings save data/gateway-before.json
+gw set ippass passmode=dhcps-fixed passmac=02:00:00:00:00:01 --dry-run
+gw set dosprotect algsip=off
+gw settings diff data/gateway-before.json
+gw settings restore data/gateway-before.json --dry-run
+
+# Lists and other forms, step by step: NAME=VALUE fills in a field, @NAME presses a button.
+gw form services Service=game extMinPort=7000 extMaxPort=7000 intStartPort=7000 protocol=udp @Add
+
+# Interruptions. These need --yes.
+gw reset connection --yes
+gw reset restart --yes
+gw access-code check
+```
+
+`--yes` is needed for everything that interrupts the network, discards data, erases settings or opens the
+gateway to others.
+
+## Changing Settings Safely
+
+`set` and `settings restore` do the following. The library does the same in `Gateway::apply`.
+
+1.  **Check** names and values against the page's form. Nothing is sent if they are wrong, or if the
+    settings already have the values.
+2.  **Save** the form, pulldowns that unlock other fields first. Nothing is submitted twice.
+3.  **Read back** the settings, after leaving the page. The gateway shows stale values otherwise.
+4.  **Roll back** if the gateway refused the change or kept something else. It can keep part of a refused
+    change. The error says whether the old values are back.
+
+Changes on pages that can cut the connection are also **guarded**, or all changes with `--guard`. The tool
+watches the gateway, IPv4, IPv6 and DNS for a while (`--hold`), and puts the old settings back if one of
+them fails for too long (`--grace`). Ctrl-C, SIGTERM and SIGHUP also put them back.
+
+*   The guard runs on this computer, and needs no Internet access. An AI agent that loses its own
+    connection because of a change gets it back without help. Start such a change in the background, so
+    that it outlives the agent's turn, and read its result later.
+*   Changes to IP Passthrough and DHCP are watched for 12 minutes. Devices keep their old address until
+    its lease ends, which takes 10 minutes for IP Passthrough.
+*   A guard cannot help if the gateway itself cannot be reached for 15 minutes, or if the tool is killed
+    with SIGKILL. Use `settings restore` then, or see [Recovery](#recovery).
+
+`form` has neither verification nor a guard. Prefer `set` where both work.
+
+## Testing
+
+| Tier | Command | What it does | When |
+| :--- | :--- | :--- | :--- |
+| 1 | `just check` | Unit tests, and the library and tool against a fake gateway | Every commit |
+| 2 | `gw capture`, then `just check` | The parsers against pages captured from the real gateway | After the gateway's software changes, and after changes to parsers |
+| 3 | `just gateway-test-read` | Reads every page, and has the gateway run a ping | After changes to the client |
+| 4 | `just gateway-test-write` | Changes inert settings, and changes them back | After changes to how forms are submitted |
+| 5 | By hand, see below | Interrupts the network | Rarely, and when the user expects it |
+
+**The fake gateway** (`tests/support/mod.rs`) has the behaviors that were observed on the real one, odd ones
+included: stale views, partly kept changes, few sessions. When the real gateway does something unexpected,
+first teach it to the fake gateway so that a test fails, and then fix the library.
+
+**Captured pages** go to `data/gateway-pages`, which is not in the repository, because they have passwords,
+addresses and serial numbers. Never copy them into tests. Write short markup with the same structure
+instead, with addresses from the documentation ranges (192.0.2.0/24, 2001:db8::/32) and locally
+administered MAC addresses (02:...).
+
+**Live write tests** follow these rules. New ones should as well.
+
+*   Only touch what does nothing: a checkbox about a notification, a service definition that is not
+    assigned to a device, syslog without a server.
+*   Save a snapshot of all settings to `data/gateway-before-*.json` first, so that a failed test can be
+    undone with `settings restore`.
+*   Put the old value back before asserting anything.
+*   Compare all settings with the snapshot at the end, from a new session. The session that made a change
+    can show what it wants to see.
+*   Use few sessions. The gateway has about 20, and they last for 10 to 15 minutes. Each write test takes
+    one or two.
+
+**Tier 5** is for restarts, resets, and changes that can cut the connection.
+
+1.  Save the settings, and read `gw health`.
+2.  Tell the user what will be interrupted and for how long. Check with `gw monitor` that the connection
+    is quiet. A steady upload with little download is cameras. A call has both.
+3.  Run the command in the background with its output in a file, so that it ends without the Internet.
+4.  Afterwards compare `gw settings diff` and `gw health` with step 1.
+
+### What was tested on the real gateway
+
+All of tiers 3 and 4, `speed-test`, `access-code change`, and `access-code reset` (the printed code, without
+the current one). Guards were only tested on a setting that cannot cut the connection.
+
+Not tested: `reset`, changes on the pages that `set` guards, packet filter rules, port forwarding, Wi-Fi
+settings (the radios are off), IP allocation, MAC filters, remote access. Uploading software is not
+possible on purpose.
+
+### Recovery
+
+*   **Wrong settings, gateway reachable:** `gw settings restore FILE`.
+*   **Access code lost:** `gw access-code reset --yes` sets it to the printed one, then
+    `gw access-code change --yes < file`.
+*   **"All web sessions are in use":** wait for 10 to 15 minutes. Other tools that do not keep the session
+    cookie cause this, such as `curl` in a loop.
+*   **Gateway not reachable:** plug a computer into one of the gateway's other Ethernet ports, and open
+    `http://192.168.1.254`.
+*   **Factory reset** (holding the reset button): the code is the printed one, Wi-Fi is on, and IP
+    Passthrough is off. The Nest router then still has Internet access, but behind a second NAT.
+    `settings restore` brings back everything but lists and secrets.
+
+## Working on This Crate
+
+| File | Contents |
+| :--- | :--- |
+| `src/page.rs` | The list of pages, and what their buttons can do |
+| `src/document.rs` | HTML to headings, tables, forms and messages |
+| `src/form.rs` | Filling in forms like a browser |
+| `src/client.rs`, `src/session.rs` | HTTP, logins, and the session that runs share |
+| `src/settings.rs` | Changing settings, snapshots. Explains how the gateway's forms behave |
+| `src/guard.rs` | Undoing changes that cut the connection |
+| `src/actions.rs` | Tests, resets, access code, forms step by step |
+| `src/status/`, `src/monitor.rs`, `src/health.rs` | Typed views of pages, changes over time, judgement |
+| `src/cli/` | The tool |
+
+*   **A new page** needs a line in `src/page.rs`. `show`, `set` and `form` then work on it. Give buttons
+    that do more than save a risk in `button_risk`.
+*   **A new value** goes into the structure in `src/status/` whose page shows it. Missing values are
+    `None`, because the gateway leaves rows out.
+*   **A new rule** in `src/health.rs` should say what to do about it.
+*   **After AT&T updates the software**, `health` says so. Run tiers 2 and 3, and then change
+    `TESTED_SOFTWARE`.
+
+Do not follow links on the gateway's pages. `crestart.ha`, `wrestart.ha` and `vrestart.ha` restart things on
+a plain `GET`. The library only requests pages from its list.
+
+Ideas: typed commands for port forwarding and packet filters once somebody needs them, and long-term
+statistics from the monitor's log.

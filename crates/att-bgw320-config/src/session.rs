@@ -1,6 +1,6 @@
 //! The gateway session that consecutive runs of the tool share.
 //!
-//! The gateway only has room for about 16 web sessions, and shows protected pages to nobody else until
+//! The gateway only has room for about 20 web sessions, and shows protected pages to nobody else until
 //! old ones expire, 10 to 15 minutes after they were last used. Any request without a session cookie
 //! starts a session, even for a page that needs no login. A tool that starts over on every run locks
 //! its own user out after a few minutes of scripting. So the session cookie is kept in a private file.

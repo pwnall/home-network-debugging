@@ -15,9 +15,9 @@ Netgear CM3000 cable modem described in [`modem-basics.md`](modem-basics.md).
     *   `access-code` is the current code. It was changed, and is not the one on the label.
     *   `default-access-code` is the code printed on the side or bottom of the device. It does not
         need to be read off the device again after a reset.
-*   **Resetting the code:** `routerpasswd` (Device > Access Code) has a "Use Default Access Code"
-    button. The page is behind the current code. The login page also has a "Forgot your Access
-    Code?" link, which has not been tried.
+*   **Resetting the code:** `att-bgw320-config access-code reset` sets the code back to
+    `default-access-code`, without the current one. It does what the login page's "Forgot your Access
+    Code?" link does.
 
 ## Operating Mode
 
@@ -34,5 +34,7 @@ The gateway is upstream of the Nest router. Hosts on the home network reach `192
 routing through the Nest router.
 
 **Pitfall:** a host that has any `192.168.1.0/24` address on another interface sends this traffic
-to that interface instead. The primary host had this problem. Either remove that address, or bind
-to the right interface: `curl --interface wlp170s0 http://192.168.1.254/cgi-bin/home.ha`.
+to that interface instead. The primary host had this problem. Remove that address.
+
+Use [`att-bgw320-config`](../crates/att-bgw320-config/README.md) rather than `curl`. Every request without a
+session cookie takes one of the gateway's few sessions.

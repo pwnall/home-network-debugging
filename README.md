@@ -39,8 +39,10 @@ Manuals are copyrighted, so they are not distributed. Download links are in the 
 ## Utility Code (Rust Crates)
 
 The project directory is a Cargo workspace hosting custom tools to interact with and monitor the network hardware.
-The tools need Rust 1.100.1 or later:
+The tools need Rust 1.100.1 or later. `just check` is what every commit has to pass, and `just audit` reports
+known vulnerabilities in dependencies.
 
+* [`crates/att-bgw320-config`](crates/att-bgw320-config/README.md) - Monitors and configures the AT&T gateway.
 * [`crates/dev-runner`](crates/dev-runner/README.md) - Runs the other tools with packet capture privileges, without sudo.
 * [`crates/meet-workload`](crates/meet-workload/README.md) - A synthetic Google Meet call, to measure the network without a real one.
 * [`crates/nest-wifi-pro-ethernet`](crates/nest-wifi-pro-ethernet/README.md) - A tool for detecting and analyzing packets from the Nest WiFi Pro.
