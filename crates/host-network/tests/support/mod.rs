@@ -24,6 +24,7 @@ type Wire = HashMap<String, HashMap<String, OwnedVariant>>;
 type Failure = (&'static str, String);
 type Reply = Result<Vec<Variant<'static>>, Failure>;
 type Hook = Box<dyn FnMut(&str) + Send>;
+type Meanwhile = Box<dyn FnMut(&str, &mut State) + Send>;
 
 const ROOT: &str = "/org/freedesktop/NetworkManager";
 const SETTINGS: &str = "/org/freedesktop/NetworkManager/Settings";
@@ -125,6 +126,8 @@ pub struct FakeDevice {
     /// Whether there is a cable.
     pub carrier: bool,
     pub managed: bool,
+    /// How often it is read until it is down.
+    pub going_down: u32,
 }
 
 #[derive(Default)]
@@ -142,6 +145,8 @@ pub struct State {
     pub denied: Vec<&'static str>,
     /// Adapters that do not come up with a profile of this name.
     pub unusable: Vec<String>,
+    /// How often an adapter that was told to go down is read until it is.
+    pub lingering: u32,
     /// Settings that are lost when a profile is stored.
     pub forgotten: Vec<(&'static str, &'static str)>,
     /// Methods that are answered later.
@@ -151,6 +156,8 @@ pub struct State {
     late: Vec<(u32, Message)>,
     /// Is told about every call before it is carried out.
     pub hook: Option<Hook>,
+    /// The same, for what others do at that time.
+    pub meanwhile: Option<Meanwhile>,
 }
 
 #[derive(Clone)]
@@ -332,6 +339,10 @@ impl Fake {
             hook(&method);
             state.hook = Some(hook);
         }
+        if let Some(mut meanwhile) = state.meanwhile.take() {
+            meanwhile(&method, &mut state);
+            state.meanwhile = Some(meanwhile);
+        }
         if let Some(looks) = state.silent.remove(method.as_str()) {
             state.late.push((looks, call.clone()));
             return None;
@@ -464,6 +475,7 @@ impl State {
             autoconnect: true,
             carrier: true,
             managed: true,
+            going_down: 0,
         });
     }
 
@@ -669,7 +681,8 @@ impl State {
             profile.disk = Some(settings.clone());
         }
         profile.settings = settings;
-        profile.eligible |= flags & 0x20 == 0;
+        // If it is blocked, it is not used by itself until it is used on purpose.
+        profile.eligible = flags & 0x20 == 0;
         self.use_by_itself();
         let nothing: HashMap<String, OwnedVariant> = HashMap::new();
         Ok(vec![Variant::from(nothing)])
@@ -743,6 +756,7 @@ impl State {
         device.version = 1;
         device.reason = 0;
         device.autoconnect = true;
+        device.going_down = 0;
         let now = device.active.clone();
         self.drop_external(old.filter(|old| Some(old) != now.as_ref()));
         activation
@@ -764,8 +778,7 @@ impl State {
             zbus::OwnedObjectPath,
             zbus::OwnedObjectPath,
         ) = call.body().deserialize().unwrap();
-        let profile = self.profile(&profile)?;
-        profile.eligible = true;
+        let profile = self.profile(&profile)?.clone();
         let settings = profile.settings.clone();
         let id = settings.id().unwrap_or_default().to_owned();
         let interface = settings.interface().unwrap_or_default().to_owned();
@@ -780,6 +793,8 @@ impl State {
         }
         self.calls
             .push(format!("activate {id} on {}", self.devices[at].interface));
+        // Not if it is refused.
+        self.profile(&profile_path(profile.number))?.eligible = true;
         let activation = self.bring_up(at, &settings);
         if self.unusable.contains(&id) {
             // NetworkManager gives up on it, and uses another one by itself.
@@ -791,13 +806,17 @@ impl State {
     }
 
     fn disconnect(&mut self, path: &str) -> Reply {
+        let lingering = self.lingering;
         let device = self.device_at(path)?;
         if device.active.is_none() {
             return Err((NOT_ACTIVE, "Device is not active".to_owned()));
         }
         let uuid = device.active.clone();
-        device.release(39);
         device.autoconnect = false;
+        device.going_down = lingering;
+        if lingering == 0 {
+            device.release(39);
+        }
         let text = format!("disconnect {}", device.interface);
         self.calls.push(text);
         for profile in &mut self.profiles {
@@ -929,8 +948,17 @@ impl State {
         if interface.ends_with("Wireless") {
             return Ok(vec![("Bitrate", Variant::U32(1_201_000))]);
         }
+        if device.going_down > 0 {
+            device.going_down -= 1;
+            if device.going_down == 0 {
+                device.release(39);
+            }
+        }
         let state = match device {
-            FakeDevice { managed: false, .. } => 10_u32,
+            FakeDevice {
+                going_down: 1.., ..
+            } => 110_u32,
+            FakeDevice { managed: false, .. } => 10,
             FakeDevice { carrier: false, .. } => 20,
             FakeDevice { active: None, .. } => 30,
             FakeDevice { polls_left: 0, .. } => 100,

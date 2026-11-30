@@ -185,7 +185,8 @@ async fn set(manager: &Manager, id: &str, name: &str, value: &str) -> host_netwo
         storage: Storage::Keep,
         activate_on: None,
     };
-    manager.change(&change).await.map(|_| ())
+    manager.change(&change).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -302,6 +303,17 @@ async fn activations_can_be_waited_for() {
     assert!(device.active.unwrap().up);
     fake.state().device("eth2").carrier = false;
     assert!(manager.request_activation(&profile, None).await.is_err());
+}
+
+#[tokio::test]
+async fn changed_profiles_can_be_used_by_themselves() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    fake.store(support::automatic("spare", "eth2"));
+    let spare = manager.profile("spare").await.unwrap();
+    let updated = manager.update(&spare, &spare.settings, Storage::Keep).await;
+    updated.unwrap();
+    assert_eq!(fake.active("eth2").as_deref(), Some("spare"));
 }
 
 #[tokio::test]

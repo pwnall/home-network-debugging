@@ -210,6 +210,8 @@ pub enum Applied {
     NotActive,
     /// It was not active, and NetworkManager used it by itself.
     ByItself,
+    /// It was not to reach the adapter, which keeps the settings that it has.
+    LeftAlone,
     /// The adapter was taken down.
     Disconnected,
 }
@@ -653,24 +655,34 @@ impl Manager {
         settings: &Settings,
         storage: Storage,
     ) -> Result<Profile> {
-        self.request_update(profile, settings, storage).await?;
+        self.request_update(profile, settings, storage, true)
+            .await?;
         // The object can be another one now.
         self.profile(&profile.uuid).await
     }
 
     /// Like [`Manager::update`], without reading what was stored.
+    ///
+    /// `by_itself` is whether NetworkManager may use the profile by itself afterwards, if its settings say so.
+    /// Otherwise, it does not until it was told to.
     pub(crate) async fn request_update(
         &self,
         profile: &Profile,
         settings: &Settings,
         storage: Storage,
+        by_itself: bool,
     ) -> Result<()> {
         let what = || format!("change the profile {:?}", profile.id);
+        let flags = storage.flags()
+            | match by_itself {
+                true => 0,
+                false => BLOCK_AUTOCONNECT,
+            };
         let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
         if let Some(version) = profile.version {
             options.insert("version-id", Variant::U64(version));
         }
-        let body = (settings.to_wire()?, storage.flags(), options);
+        let body = (settings.to_wire()?, flags, options);
         self.call(&profile.path, PROFILE_INTERFACE, "Update2", what(), &body)
             .await?;
         Ok(())
@@ -678,7 +690,8 @@ impl Manager {
 
     /// Deletes a profile. Adapters that use it go down.
     ///
-    /// On Ubuntu, netplan rewrites all of its files then, if the profile was on disk ([`Profile::uses_netplan`]).
+    /// On Ubuntu, netplan rewrites all of its files then, if the profile was on disk ([`Profile::uses_netplan`]), or
+    /// hid another version there ([`Profile::can_hide_another`]).
     pub async fn delete(&self, profile: &Profile) -> Result<()> {
         let what = format!("delete the profile {:?}", profile.id);
         self.call(&profile.path, PROFILE_INTERFACE, "Delete", what, &())
@@ -963,6 +976,13 @@ impl Profile {
         !self.in_memory && name.starts_with("netplan-")
     }
 
+    /// Whether the profile can hide another version of itself on disk, which is deleted with it. NetworkManager does
+    /// not say whether there is one. It marks the profiles that it made by itself, which hide nothing.
+    #[must_use]
+    pub const fn can_hide_another(&self) -> bool {
+        self.in_memory && !self.generated
+    }
+
     /// Where the profile should be stored when it is changed on purpose: on disk, as the change would be lost at
     /// a restart otherwise.
     #[must_use]
@@ -972,6 +992,12 @@ impl Profile {
         } else {
             Storage::Keep
         }
+    }
+
+    /// Whether the profile is lost when the computer restarts, although it does not go away by itself before.
+    #[must_use]
+    pub const fn is_not_stored(&self) -> bool {
+        matches!(self.storage(), Storage::Disk) && !self.is_passing()
     }
 
     /// How much NetworkManager prefers the profile to others that it could use: its priority, and when it was

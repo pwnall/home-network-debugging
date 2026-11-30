@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, bail};
 use connection_check::{ConnectionCheck, Probe, WatchReport};
 use host_network::effect::Expectation;
 use host_network::guard::UndoReason;
-use host_network::manager::{Applied, Device, Profile};
+use host_network::manager::{Applied, Device};
 use host_network::profile::PropertyDiff;
 use host_network::{Change, Guard, Guarded, Manager, Settings, Snapshot};
 use serde::Serialize;
@@ -45,6 +45,9 @@ impl Wanted {
     pub fn new(what: impl Into<String>, change: Change) -> Self {
         let diffs = match &change {
             Change::Update {
+                profile, settings, ..
+            }
+            | Change::Store {
                 profile, settings, ..
             } => profile.settings.diff(settings),
             Change::Add { settings, .. } => Settings::new().diff(settings),
@@ -131,13 +134,17 @@ pub enum Outcome {
         complete: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         problem: Option<String>,
+        /// What cannot be compared.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
         report: WatchReport,
     },
     /// It was not attempted, or failed without a guard.
     Failed {
         problem: String,
+        /// Whether something can be different from before.
         #[serde(skip)]
-        unguarded: bool,
+        changed: bool,
     },
 }
 
@@ -161,10 +168,7 @@ impl Outcome {
                 _ => Made::No,
             },
             // Without a guard, it can be made in part.
-            Self::Undone { .. }
-            | Self::Failed {
-                unguarded: true, ..
-            } => Made::End,
+            Self::Undone { .. } | Self::Failed { changed: true, .. } => Made::End,
             Self::Failed { .. } => Made::No,
         }
     }
@@ -175,7 +179,7 @@ impl Outcome {
             Self::Made { .. } | Self::Kept { .. } => true,
             Self::Planned => false,
             Self::Undone { complete, .. } => !*complete,
-            Self::Failed { unguarded, .. } => *unguarded,
+            Self::Failed { changed, .. } => *changed,
         }
     }
 
@@ -185,6 +189,7 @@ impl Outcome {
             Self::Undone {
                 reason,
                 problem,
+                notes,
                 report,
                 ..
             } if !gone.is_empty() => {
@@ -197,6 +202,7 @@ impl Outcome {
                     reason,
                     complete: false,
                     problem: Some(problem.join("; ")),
+                    notes,
                     report,
                 }
             }
@@ -215,16 +221,18 @@ impl From<Guarded> for Outcome {
             Guarded::Undone {
                 reason,
                 outcome,
+                notes,
                 report,
             } => Self::Undone {
                 reason,
                 complete: outcome.is_ok(),
                 problem: outcome.err(),
+                notes,
                 report,
             },
             other => Self::Failed {
                 problem: format!("it is not known what became of it: {other:?}"),
-                unguarded: true,
+                changed: true,
             },
         }
     }
@@ -286,8 +294,8 @@ pub struct Session<'a> {
     said: Notes,
     /// The names of the checks that worked before one of the steps, and should still do.
     worked: BTreeSet<String>,
-    /// The file to go back to.
-    stored: Option<PathBuf>,
+    /// The file to go back to, and what is in it.
+    stored: Option<(PathBuf, Snapshot)>,
     /// Whether something may be different from what is in the file.
     changed: bool,
     steps: Vec<Step>,
@@ -353,10 +361,17 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Stores all profiles, if that was not done yet.
-    pub async fn remember(&mut self) -> Result<()> {
-        if self.stored.is_none() {
-            self.stored = Some(remember(self.manager, self.prefix).await?);
+    /// Stores all profiles, if that was not done yet, and whose secrets a change is about to replace.
+    pub async fn remember(&mut self, change: Option<&Change>) -> Result<()> {
+        let secrets_of = change.and_then(Change::replaces_secrets_of);
+        let Some((file, snapshot)) = &mut self.stored else {
+            let stored = remember(self.manager, self.prefix, secrets_of).await?;
+            self.stored = Some(stored);
+            return Ok(());
+        };
+        let known = snapshot.secrets_of.get_or_insert_default();
+        if secrets_of.is_some_and(|uuid| known.insert(uuid.to_owned())) {
+            write_private(file, snapshot)?;
         }
         Ok(())
     }
@@ -367,7 +382,7 @@ impl Session<'_> {
             Ok(()) => Outcome::Made { applied: None },
             Err(error) => Outcome::Failed {
                 problem: error.chain(),
-                unguarded: true,
+                changed,
             },
         };
         if let Outcome::Failed { .. } = outcome {
@@ -408,7 +423,7 @@ impl Session<'_> {
             self.add_step(wanted, Vec::new(), Outcome::Planned);
             return Ok(Made::Yes);
         }
-        self.remember().await?;
+        self.remember(Some(&wanted.change)).await?;
         let (outcome, not_watched) = if self.args.no_guard {
             (self.make_unguarded(&wanted).await, Vec::new())
         } else {
@@ -449,9 +464,9 @@ impl Session<'_> {
             Ok(done) => Outcome::Made {
                 applied: Some(done.applied),
             },
-            Err(error) => Outcome::Failed {
-                problem: error.chain(),
-                unguarded: true,
+            Err(failed) => Outcome::Failed {
+                problem: failed.error.chain(),
+                changed: failed.changed,
             },
         }
     }
@@ -461,7 +476,7 @@ impl Session<'_> {
         let outcome = self.try_guarded(wanted, &mut not_watched).await;
         let outcome = outcome.unwrap_or_else(|error| Outcome::Failed {
             problem: chain(&error),
-            unguarded: false,
+            changed: false,
         });
         (outcome, not_watched)
     }
@@ -555,18 +570,29 @@ impl Session<'_> {
         not_watched: &mut Vec<String>,
     ) -> Result<Vec<ConnectionCheck>> {
         let mut checks = chosen_checks(self.context, self.args)?;
-        let profiles = self.manager.profiles().await?;
+        let changed = expectation.and_then(|expectation| {
+            let settings = expectation.settings()?;
+            Some((expectation.interface(), settings))
+        });
+        let before = match changed {
+            Some((interface, _)) => self.present_settings(interface, devices).await?,
+            None => None,
+        };
         let effects = Effects {
             down: match change {
                 Change::Disconnect { interface, .. } => Some(interface),
                 _ => None,
             },
-            joins: joins_another_network(change, devices, &profiles),
-            settings: expectation.and_then(|expectation| {
-                let interface = expectation.interface();
-                let before = used_settings(interface, devices, &profiles)?;
-                Some((interface, before, expectation.settings()?))
-            }),
+            joins: match network(change, devices) {
+                Some((interface, settings)) => {
+                    let present = self.present_settings(interface, devices).await?;
+                    present.is_some_and(|present| joins_another(&present, settings))
+                }
+                None => false,
+            },
+            settings: changed
+                .zip(before.as_ref())
+                .map(|((interface, after), before)| (interface, before, after)),
             restore: self.is_restore(),
         };
         checks.retain(|check| {
@@ -579,9 +605,29 @@ impl Session<'_> {
         Ok(checks)
     }
 
+    /// The settings that an adapter has, which can differ from those of its profile. If they cannot be read, those
+    /// of the profile.
+    async fn present_settings(
+        &self,
+        interface: &str,
+        devices: &[Device],
+    ) -> Result<Option<Settings>> {
+        let mut devices = devices.iter();
+        let device = devices.find(|device| device.interface == interface);
+        let Some(active) = device.and_then(|device| device.active.as_ref()) else {
+            return Ok(None);
+        };
+        if let Ok((applied, _)) = self.manager.applied(interface).await {
+            return Ok(Some(applied));
+        }
+        let mut profiles = self.manager.profiles().await?.into_iter();
+        let profile = profiles.find(|profile| profile.uuid == active.uuid);
+        Ok(profile.map(|profile| profile.settings))
+    }
+
     /// Says what became of everything.
     fn finish(mut self, result: Result<()>) -> Result<ExitCode> {
-        if let Some(file) = self.stored.take()
+        if let Some((file, _)) = self.stored.take()
             && !self.changed
         {
             // There is nothing to go back from. It does not matter much if it stays.
@@ -694,22 +740,6 @@ impl Effects<'_> {
     }
 }
 
-/// The settings of the profile that an adapter uses.
-fn used_settings<'a>(
-    interface: &str,
-    devices: &[Device],
-    profiles: &'a [Profile],
-) -> Option<&'a Settings> {
-    let device = devices
-        .iter()
-        .find(|device| device.interface == interface)?;
-    let active = device.active.as_ref()?;
-    let profile = profiles
-        .iter()
-        .find(|profile| profile.uuid == active.uuid)?;
-    Some(&profile.settings)
-}
-
 /// What others than NetworkManager set up on an adapter that is brought back to its profile.
 async fn read_others(wanted: &Wanted) -> Vec<String> {
     match &wanted.expectation {
@@ -719,8 +749,8 @@ async fn read_others(wanted: &Wanted) -> Vec<String> {
     }
 }
 
-/// Whether an adapter that is in a WiFi network leaves it for another one.
-fn joins_another_network(change: &Change, devices: &[Device], profiles: &[Profile]) -> bool {
+/// The adapter that can join another WiFi network, and its settings then.
+fn network<'a>(change: &'a Change, devices: &'a [Device]) -> Option<(&'a str, &'a Settings)> {
     let user = |uuid: &str| {
         let mut devices = devices.iter();
         let device = devices.find(|device| {
@@ -729,27 +759,31 @@ fn joins_another_network(change: &Change, devices: &[Device], profiles: &[Profil
         });
         device.map(|device| device.interface.as_str())
     };
-    let (settings, interface) = match change {
+    let (interface, settings) = match change {
         Change::Update {
             profile,
             settings,
             activate_on,
             ..
         } => (
-            settings,
             activate_on.as_deref().or_else(|| user(&profile.uuid)),
+            settings,
         ),
         Change::Add {
             settings,
             activate_on,
             ..
-        } => (settings, activate_on.as_deref()),
-        Change::Activate { profile, interface } => (&profile.settings, Some(interface.as_str())),
-        Change::Reapply { .. } | Change::Disconnect { .. } => return false,
+        } => (activate_on.as_deref(), settings),
+        Change::Activate { profile, interface } => (Some(interface.as_str()), &profile.settings),
+        Change::Store { .. } | Change::Reapply { .. } | Change::Disconnect { .. } => return None,
     };
-    let present = interface.and_then(|interface| used_settings(interface, devices, profiles));
-    let present = present.and_then(Settings::ssid);
-    present.is_some() && present != settings.ssid()
+    Some((interface?, settings))
+}
+
+/// Whether an adapter that is in a WiFi network leaves it for another one.
+fn joins_another(before: &Settings, after: &Settings) -> bool {
+    let present = before.ssid();
+    present.is_some() && present != after.ssid()
 }
 
 /// Where the profiles are stored before each change.
@@ -797,10 +831,15 @@ fn lock() -> Result<File> {
     }
 }
 
-/// Stores all profiles, so that there is a way back.
-pub async fn remember(manager: &Manager, prefix: &str) -> Result<PathBuf> {
+/// Stores all profiles, so that there is a way back, and the one whose secrets are about to be replaced.
+async fn remember(
+    manager: &Manager,
+    prefix: &str,
+    secrets_of: Option<&str>,
+) -> Result<(PathBuf, Snapshot)> {
     let directory = make_state_directory()?;
-    let snapshot = Snapshot::take(manager).await?;
+    let mut snapshot = Snapshot::take(manager).await?;
+    snapshot.secrets_of = Some(secrets_of.into_iter().map(str::to_owned).collect());
     let time = SystemTime::now().duration_since(UNIX_EPOCH);
     let time = time.unwrap_or_default().as_millis();
     let file = directory.join(format!("{prefix}{time:013}.json"));
@@ -810,7 +849,7 @@ pub async fn remember(manager: &Manager, prefix: &str) -> Result<PathBuf> {
         // It does not matter much if it stays.
         let _ = fs::remove_file(old);
     }
-    Ok(file)
+    Ok((file, snapshot))
 }
 
 /// The stored files, oldest first.
@@ -971,11 +1010,12 @@ mod tests {
             reason,
             complete,
             problem: None,
+            notes: Vec::new(),
             report: WatchReport::default(),
         };
-        let failed = |unguarded| Outcome::Failed {
+        let failed = |changed| Outcome::Failed {
             problem: String::new(),
-            unguarded,
+            changed,
         };
         let broken = UndoReason::ConnectionFailed(String::new());
         for (outcome, next, left) in [
@@ -1003,6 +1043,7 @@ mod tests {
             reason: UndoReason::Stopped,
             complete: true,
             problem: None,
+            notes: Vec::new(),
             report: WatchReport::default(),
         };
         assert!(matches!(

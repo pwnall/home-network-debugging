@@ -50,7 +50,7 @@ uses another profile.
 `--json` works with everything. A command that changes something prints one document, with what it did in
 `steps`, what it could not do in `problems`, and what else there is to say in `notes`, even if it could not begin.
 Each step has `what`, `diffs` and an `outcome`: `planned`, `made` (without a guard), `kept`, `undone` (with a
-`reason`, and whether that is `complete`) or `failed`.
+`reason`, whether that is `complete` as far as it can be compared, and what cannot in `notes`) or `failed`.
 
 *   **What could not be read** is never taken for what is not there. It is `null` in JSON or missing from a list,
     and named in `unread`, or on the standard error. For `health`, that is a problem by itself, and neither good
@@ -120,7 +120,8 @@ This is the same for `apply`, `set`, `set --temporary`, `use`, `disconnect`, `wi
 once all that worked before works again (`--grace`). Otherwise, nothing would notice what the next one breaks.
 
 **What is watched** does not include what cannot survive the change: devices behind an adapter that is taken
-down or loses its address in their network, and the router and IPv6 when WiFi changes to another network. `--ignore
+down or loses its address in their network, and the router and IPv6 when WiFi changes to another network. What
+counts is what the adapter has, which can be other settings than those of its profile. `--ignore
 router` leaves out more, and `--check ADDRESS:PORT` replaces the whole list. Only **one change is watched at a
 time**. Another one fails at once, as two guards would notice the same failure, and undo each other's changes.
 
@@ -133,7 +134,18 @@ settings and whether NetworkManager may use them with what there was before, put
 again until nothing does, for up to 15 minutes. That is also how long it waits for an adapter that is gone or has
 no link, for example because a switch restarts. What cannot be put back does not keep the rest from being put
 back, and is reported. If an adapter cannot go back to what it used, it is taken down, rather than left with what
-was to be undone.
+was to be undone. So is an adapter that NetworkManager used by itself because the change let it do so, unless
+something else configured it.
+
+Nothing is deleted on disk, and nothing is moved from there to memory. A new profile that got to disk stays there
+with `connection.autoconnect=no`, so that it is not used by itself, and is reported. `profiles delete` deletes it,
+and `apply` and `wifi use` make it one that is used by itself.
+
+A profile that was not in use before is not used by itself once its change or its use is undone, until it is used on
+purpose, a cable is plugged in for it, or NetworkManager restarts. Nor is one that NetworkManager started because of
+the change, as taking its adapter down does that too. NetworkManager does not say whether it could use such a profile
+by itself before, for example as a fallback. So the guard names it. Everything else can be as it was then, and the
+next change is made.
 
 *   The guard runs on this computer, and needs no Internet access. Start a risky change in the background, so
     that it outlives an AI agent's turn, and read its result later. With `nohup`, it also outlives its terminal.
@@ -141,6 +153,9 @@ was to be undone.
 *   Undoing needs the same rights as the change. NetworkManager only gives them to users who are logged in at
     the computer. So do not log out or switch users until the guard is done.
 *   A guard cannot help if it is killed with SIGKILL, or stopped with SIGSTOP. Use `profiles restore --last` then.
+*   Without a guard (`--no-guard`), profiles are stored on disk at once, so that they are there after a restart even
+    if no adapter comes up with them now. A change that fails is not undone. `profiles restore --last` takes back
+    what it did. If NetworkManager refused it, nothing is different, and it does not count as the last one.
 *   A profile that somebody else changed after it was read is not overwritten. What somebody else changes in it
     while the change is watched stays, also if the change is undone. If NetworkManager refuses a change, nothing
     is undone.
@@ -148,7 +163,8 @@ was to be undone.
     of a password takes WiFi down and up, so that it is really tried, and is undone like other changes. For
     that, all the old ones are kept in memory, as NetworkManager forgets them when it gets a new one. If they
     cannot be read, the change is refused. A deleted WiFi profile cannot be restored; `wifi use` makes a new one
-    with the password from `data/network.json`.
+    with the password from `data/network.json`. Nor does `profiles restore` take back a password that a command was
+    about to change, and it says so. All that the file has for that is the UUID of the profile.
 *   `--temporary` changes the adapter, but not its profile. That is gone when the profile is used again, which
     `use PROFILE` does.
 *   An adapter that was configured by something else than NetworkManager, such as `ip`, cannot be put back once
@@ -157,9 +173,15 @@ was to be undone.
     should be. It also brings an adapter back to its profile if something else gave it addresses or routes. These
     are gone then, and cannot be put back either. It makes a new profile for an adapter that something else
     configured, and leaves adapters alone whose profile this user may not read.
-*   `profiles restore` takes adapters down that were down, and lets NetworkManager use them by itself if it could.
-    It also puts profiles back on disk. Those that only were in memory stay on disk, which it says. Older files do
-    not have all of this.
+*   `profiles restore` takes adapters down that were down, and lets NetworkManager use them by itself if it could,
+    and only then. It also puts profiles back on disk. In the end, it compares the profiles and the adapters with the
+    file once more. It only says that all is as it was if nothing differs, apart from profiles that came later and
+    are not used. What it cannot take back is a problem, also for the exit code: a profile that only was in memory
+    stays on disk, an adapter that something else configured cannot go back to that, and an adapter that had no link
+    when the file was made keeps the profile that it uses, as it would have used one with a link.
+*   `profiles restore` cannot compare passwords. It only relies on them being as they were with `--last`, if the
+    command that is taken back changed none. Otherwise it says that they were not compared. Older files do not
+    say whether a command changed passwords, which adapters were down, and what others configured.
 
 ## Things to Know
 
@@ -181,20 +203,38 @@ was to be undone.
     `Wired connection N` with the priority -999 was made by NetworkManager for a cable without a profile, and is
     only in memory. It becomes a stored one with the first change that is kept, by `apply` or by `set`. If a change
     is undone, it stays in memory, but NetworkManager does not mark it as its own any more.
+*   **A profile that only is in memory is gone after a restart.** Guards that were killed or could not undo
+    everything leave such profiles too. `apply`, `set` and `wifi use` store them on disk, also if nothing else is to
+    be changed. `set` and `wifi use` leave the adapter alone then, also if it has other settings than its profile.
+*   **A profile with `connection.autoconnect=no` is not used after a restart.** `wifi use` changes that, as it is
+    meant to last, and so does `apply`. It shows this difference.
 *   **Deleting a profile on disk makes netplan rewrite all files in `/etc/netplan`.** It reads them, and writes
     them back without comments. A file goes away if it only had adapters that other files define too, and its
     settings move to these others. That happened to the installer's file of the computer that this was made on, in
     a test that deleted its own profile. Nothing that has an effect was lost: files with the same sizes could be
     made with netplan elsewhere, and they led to the same profiles. But a file that somebody wrote can be gone. So
     new profiles, and those that only are in memory, get to disk last, after the change was kept, and undoing
-    does not delete anything there. `profiles delete` warns. `nmcli connection delete` does the same without a
-    warning.
+    does not delete anything there. That last step can still fail, for example if netplan does not store all
+    settings, and somebody else can store a profile on disk while it is watched. `profiles delete` warns,
+    also for a profile in memory, if NetworkManager did not make it by itself: it can hide one on disk, which is
+    deleted with it. `nmcli connection delete` does the same without a warning.
 *   **A profile that was stored in memory can hide one on disk**, which comes back after a restart. That is another
     reason to move it to disk last.
 *   **A profile is used by one adapter only.** Using it on another one takes it away from the first.
 *   **An adapter that was taken down is not used any more** until it is told to, not even when a cable is
-    plugged in. Nor is the profile that it used, by itself. Undoing makes use of that: if the old profile does not
-    come up, NetworkManager would go back to the one that was used last, which is the undone one.
+    plugged in. Nor is the profile that it used, by itself, until a cable is plugged in at another adapter that it is
+    for. Undoing makes use of that: if the old profile does not come up, NetworkManager would go back to the one
+    that was used last, which is the undone one.
+*   **When a cable is plugged in, NetworkManager considers all profiles for that adapter**, also those that it had
+    given up on or must not use by itself. That is from its source.
+*   **A profile that was used on purpose is used by itself later**, even if NetworkManager had given up on it or it
+    was taken down before: when its adapter has a link again, or on another adapter. One that was changed is
+    considered again too, if NetworkManager had given up on it. If the use of a profile is undone, its adapter is
+    taken down before it goes back, which changes nothing on disk. If no adapter uses the profile any more, it is
+    stored once more as it is, with the flag `block-autoconnect` (0x20), and read back, as netplan can lose settings
+    with that. That NetworkManager does not use the profile by itself then is from its documentation and its source,
+    and was not yet tried on a real one. If that is refused, the guard says that the profile can be used by itself
+    later.
 *   **Profiles of the loopback adapter, bridges and tunnels** describe what other programs set up. NetworkManager
     makes them anew when it starts, and deletes them when the adapter uses another profile. They are not part of
     what is stored.
@@ -225,10 +265,10 @@ was to be undone.
 
 *   **The fake NetworkManager** (`tests/support/mod.rs`) is on a private socket. Tests of the tool give it to the
     tool as the system's D-Bus, so that the real one is out of reach. It has the behaviors that were observed, or
-    found in the source of NetworkManager 1.54: defaults that are left out, old forms, versions, refused and
-    incomplete reapplies, secrets, what is on disk and in memory, profiles that are used by themselves, also when
-    another one fails, objects that disappear, answers that come late or never. When the real one does something
-    unexpected, first teach it to the fake.
+    found in the source or the documentation of NetworkManager 1.54: defaults that are left out, old forms,
+    versions, refused and incomplete reapplies, secrets, what is on disk and in memory, profiles that are used by
+    themselves, also when another one fails, objects that disappear, answers that come late or never. When the real
+    one does something unexpected, first teach it to the fake.
 *   **The kernel is the real one.** The fake has an adapter called `lo` for changes of the tool that have to have
     an effect, and others with names that no computer has. With `--check`, nothing on the Internet is needed.
     `--retry 0` makes undoing faster.
@@ -249,8 +289,8 @@ was to be undone.
     connection to the switch, one was kept and taken back with `profiles restore --last`, one was `--temporary` and
     taken back by `apply`, and five commands were refused while another one was being watched. Every time,
     the profiles, the addresses, the routes, and the names and sizes of netplan's files were the same in the end.
-    Not tested: tier 5, `use` and `disconnect` on an adapter with a cable, changes of passwords, and new
-    profiles, as deleting them again makes netplan rewrite its files.
+    Not tested: tier 5, `use` and `disconnect` on an adapter with a cable, changes of passwords, profiles that are
+    kept from being used by themselves, and new profiles, as deleting them again makes netplan rewrite its files.
 *   **Tests of signals:** start the tool with `setsid -w` and its output in files. A shell that runs a command which
     ends by SIGINT ends too, and `setsid` without `-w` may not wait.
 *   **Compare with other tools** when something looks wrong: `ip`, `iw`, `ethtool`, `nmcli` and `resolvectl` read

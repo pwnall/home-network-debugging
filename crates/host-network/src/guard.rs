@@ -15,7 +15,10 @@
 //!   the profile, the adapters and their settings with what there was before. It ends with a look that finds
 //!   nothing, and takes several of them if a request was not answered.
 //! * The parts are put back independently. One that fails does not keep the others from being put back.
-//! * What is undone must not come back later, when NetworkManager looks for another profile by itself.
+//! * What is undone must not come back later, when NetworkManager looks for another profile by itself. Nothing shows
+//!   whether NetworkManager could use it by itself before, so that is said and not compared.
+//! * Nothing is deleted on disk, as netplan would rewrite all of its files. A new profile that got there stays, and
+//!   is not used by itself.
 
 mod undo;
 
@@ -55,6 +58,15 @@ pub enum Change {
         /// stored.
         activate_on: Option<String>,
     },
+    /// Store other settings in a profile, or the same ones elsewhere, and leave the adapter that uses it as it is.
+    Store {
+        /// The profile, as it was read before.
+        profile: Box<Profile>,
+        /// The settings that are stored.
+        settings: Settings,
+        /// Where they are stored.
+        storage: Storage,
+    },
     /// Store a new profile.
     Add {
         /// Its settings. If the change is guarded, they need a UUID that no other profile has.
@@ -81,7 +93,7 @@ pub enum Change {
         /// The version of the old settings. See [`Manager::applied`].
         version: u64,
     },
-    /// Take an adapter down, if it is not.
+    /// Take an adapter down, if it is not, and say whether it stays so.
     Disconnect {
         /// The adapter.
         interface: String,
@@ -99,6 +111,23 @@ pub struct Done {
     pub diffs: Vec<PropertyDiff>,
     /// How that reached the adapter.
     pub applied: Applied,
+}
+
+/// A change without a guard that failed. It is not undone.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+#[non_exhaustive]
+pub struct Failed {
+    /// Why.
+    pub error: Error,
+    /// Whether something can be different from before. Not if NetworkManager refused the change.
+    pub changed: bool,
+}
+
+impl From<Failed> for Error {
+    fn from(failed: Failed) -> Self {
+        failed.error
+    }
 }
 
 /// How a change is watched.
@@ -147,8 +176,10 @@ pub enum Guarded {
     Undone {
         /// Why.
         reason: UndoReason,
-        /// Whether everything is as it was. If not, what is in the way.
+        /// Whether everything that can be compared is as it was. If not, what is in the way.
         outcome: Result<(), String>,
+        /// What cannot be compared: what NetworkManager does not do by itself now, and may have done before.
+        notes: Vec<String>,
         /// What was seen before.
         report: WatchReport,
     },
@@ -195,22 +226,59 @@ impl Change {
     pub const fn settings(&self) -> Option<&Settings> {
         match self {
             Self::Update { settings, .. }
+            | Self::Store { settings, .. }
             | Self::Add { settings, .. }
             | Self::Reapply { settings, .. } => Some(settings),
             Self::Activate { .. } | Self::Disconnect { .. } => None,
         }
     }
 
-    /// Whether a profile gets to disk that was not there. That is done at last, as it cannot be undone well: there
-    /// can be another version of the profile on disk, and netplan rewrites all of its files if one profile is
-    /// deleted there.
+    /// The UUID of the profile whose secrets the change replaces.
+    #[must_use]
+    pub fn replaces_secrets_of(&self) -> Option<&str> {
+        match self {
+            Self::Update {
+                profile, settings, ..
+            }
+            | Self::Store {
+                profile, settings, ..
+            } => settings.has_secrets().then_some(&profile.uuid),
+            _ => None,
+        }
+    }
+
+    /// Whether a profile gets to disk that was not there. A guard does that at last, as it cannot be undone well:
+    /// there can be another version of the profile on disk, and netplan rewrites all of its files if one profile
+    /// is deleted there.
     const fn moves_to_disk(&self) -> bool {
         match self {
             Self::Update {
                 profile, storage, ..
+            }
+            | Self::Store {
+                profile, storage, ..
             } => matches!(storage, Storage::Disk) && profile.in_memory,
             Self::Add { storage, .. } => matches!(storage, Storage::Disk | Storage::Keep),
             _ => false,
+        }
+    }
+
+    /// Where a profile is stored.
+    const fn storage(&self) -> Storage {
+        match self {
+            Self::Update { storage, .. }
+            | Self::Store { storage, .. }
+            | Self::Add { storage, .. } => *storage,
+            _ => Storage::Keep,
+        }
+    }
+
+    /// Where a profile is stored until the change is kept.
+    const fn storage_at_first(&self) -> Storage {
+        match self {
+            Self::Update { .. } | Self::Store { .. } if self.moves_to_disk() => Storage::Keep,
+            Self::Add { .. } if self.moves_to_disk() => Storage::Memory,
+            _ => self.storage(),
         }
     }
 }
@@ -282,22 +350,34 @@ impl Manager {
     ///
     /// # Errors
     ///
-    /// When the change fails, or when NetworkManager stores something else. It is not undone then.
-    pub async fn change(&self, change: &Change) -> Result<Done> {
+    /// When the change fails, or when NetworkManager stores something else. It is not undone then. What was stored
+    /// is where it should be, also if no adapter came up with it.
+    pub async fn change(&self, change: &Change) -> Result<Done, Failed> {
+        let mut record = Record::default();
+        let made = self.make(change, &mut record).await;
+        made.map_err(|error| Failed {
+            error,
+            changed: record.changed(),
+        })
+    }
+
+    async fn make(&self, change: &Change, record: &mut Record) -> Result<Done> {
         check_secrets(change)?;
         let secrets = match change {
-            Change::Update { profile, .. } => self.present_secrets(profile, change).await,
+            Change::Update { profile, .. } | Change::Store { profile, .. } => {
+                self.present_secrets(profile, change).await
+            }
             _ => Ok(Settings::new()),
         };
-        let mut record = Record::default();
         // Without a way back, other secrets are no reason not to change one.
         let secrets = secrets.unwrap_or_default();
-        let mut stored = self.store(change, &secrets, &mut record).await?;
-        let (applied, activation) = self.bring_up_change(change, &stored, &mut record).await?;
+        let stored = self
+            .store(change, change.storage(), &secrets, record)
+            .await?;
+        let (applied, activation) = self.bring_up_change(change, &stored, record).await?;
         if let Some(activation) = activation {
             self.wait_for(&activation).await?;
         }
-        self.move_to_disk(change, &mut stored, &mut record).await?;
         Ok(stored.done(applied))
     }
 
@@ -306,25 +386,22 @@ impl Manager {
     async fn store(
         &self,
         change: &Change,
+        storage: Storage,
         secrets: &Settings,
         record: &mut Record,
     ) -> Result<Stored> {
         match change {
             Change::Update {
-                profile,
-                settings,
-                storage,
-                ..
+                profile, settings, ..
+            }
+            | Change::Store {
+                profile, settings, ..
             } => {
                 let mut sent = settings.clone();
                 if sent.has_secrets() {
                     sent.add_hidden(secrets);
                 }
-                let storage = match change.moves_to_disk() {
-                    true => Storage::Keep,
-                    false => *storage,
-                };
-                let updated = self.request_update(profile, &sent, storage).await;
+                let updated = self.request_update(profile, &sent, storage, true).await;
                 record.noting_stored(updated)?;
                 // The object can be another one now.
                 let updated = self.profile(&profile.uuid).await?;
@@ -337,14 +414,10 @@ impl Manager {
             }
             Change::Add {
                 settings,
-                storage,
                 activate_on,
+                ..
             } => {
                 let for_later = activate_on.is_none();
-                let storage = match change.moves_to_disk() {
-                    true => Storage::Memory,
-                    false => *storage,
-                };
                 let added = self.request_addition(settings, storage, for_later).await;
                 let added = record.noting_stored(added)?;
                 let added = self.added(added, settings).await?;
@@ -369,16 +442,6 @@ impl Manager {
         stored: &Stored,
         record: &mut Record,
     ) -> Result<(Applied, Option<Activation>)> {
-        let result = self.request(change, stored).await;
-        record.brought_up |= !result.as_ref().is_err_and(Error::is_refusal);
-        record.noting(result)
-    }
-
-    async fn request(
-        &self,
-        change: &Change,
-        stored: &Stored,
-    ) -> Result<(Applied, Option<Activation>)> {
         let gently = !change.settings().is_some_and(Settings::has_secrets);
         match (change, &stored.profile) {
             (
@@ -386,7 +449,10 @@ impl Manager {
                     activate_on: None, ..
                 },
                 Some(profile),
-            ) => Ok(reached(self.bring_up(profile, gently).await?)),
+            ) => {
+                let way = self.bring_up(profile, gently).await;
+                Ok(reached(record.noting_use(way)?))
+            }
             (
                 Change::Update {
                     activate_on: Some(interface),
@@ -402,9 +468,11 @@ impl Manager {
                 let device = self.device(interface).await;
                 let active = device.ok().and_then(|device| device.active);
                 if active.is_some_and(|active| active.up && active.uuid == profile.uuid) {
-                    return Ok(reached(self.bring_up(profile, gently).await?));
+                    let way = self.bring_up(profile, gently).await;
+                    return Ok(reached(record.noting_use(way)?));
                 }
-                let activation = self.request_activation(profile, Some(interface)).await?;
+                let activation = self.request_activation(profile, Some(interface)).await;
+                let activation = record.noting_use(activation)?;
                 Ok((Applied::Reactivated, Some(activation)))
             }
             (
@@ -416,7 +484,8 @@ impl Manager {
                 _,
             ) => {
                 let (old, _) = self.applied(interface).await?;
-                self.reapply_with(interface, settings, *version).await?;
+                let reapplied = self.reapply_with(interface, settings, *version).await;
+                record.noting_use(reapplied)?;
                 let (now, _) = self.applied(interface).await?;
                 let what = format!("what {interface} uses now");
                 verify(what, settings, &now, &old, "")?;
@@ -429,19 +498,36 @@ impl Manager {
                 },
                 _,
             ) => {
-                if self.device(interface).await?.active.is_some() {
-                    self.disconnect(interface).await?;
+                let device = self.device(interface).await?;
+                let down = device.active.is_some();
+                if down {
+                    let disconnected = self.disconnect(interface).await;
+                    record.noting_use(disconnected)?;
                 }
-                if *autoconnect {
-                    self.set_autoconnect(interface, true).await?;
+                // Going down means that it is not used by itself.
+                if *autoconnect != (device.autoconnect && !down) {
+                    let said = self.set_autoconnect(interface, *autoconnect).await;
+                    record.noting_use(said)?;
                 }
                 Ok((Applied::Disconnected, None))
+            }
+            (Change::Store { .. }, Some(profile)) if self.is_used(profile).await => {
+                Ok((Applied::LeftAlone, None))
             }
             _ => Ok((Applied::NotActive, None)),
         }
     }
 
-    /// Does the part of a change that comes last, if there is one.
+    /// Whether an adapter uses a profile. It only matters for what is said about it.
+    async fn is_used(&self, profile: &Profile) -> bool {
+        let devices = self.devices().await.unwrap_or_default();
+        devices.iter().any(|device| {
+            let active = device.active.as_ref();
+            active.is_some_and(|active| active.uuid == profile.uuid)
+        })
+    }
+
+    /// Does the part of a guarded change that comes last, if there is one.
     async fn move_to_disk(
         &self,
         change: &Change,
@@ -503,6 +589,7 @@ impl Manager {
                 return Ok(Guarded::Undone {
                     reason,
                     outcome: Ok(()),
+                    notes: Vec::new(),
                     report,
                 });
             }
@@ -543,9 +630,11 @@ impl Manager {
         };
         progress(&format!("undoing the change: {reason}"));
         let undo = Undo::new(self, &before, change, &record);
+        let (outcome, notes) = undo.run(guard.retry, guard.give_up, &mut progress).await;
         Ok(Guarded::Undone {
             reason,
-            outcome: undo.run(guard.retry, guard.give_up, &mut progress).await,
+            outcome,
+            notes,
             report,
         })
     }
@@ -564,7 +653,12 @@ where
         let record = &mut self.record;
         let mut stored = self
             .manager
-            .store(self.change, &self.before.secrets, record)
+            .store(
+                self.change,
+                self.change.storage_at_first(),
+                &self.before.secrets,
+                record,
+            )
             .await?;
         stop.check().await?;
         let brought_up = self
@@ -592,23 +686,14 @@ where
         manager
             .move_to_disk(self.change, &mut stored, &mut self.record)
             .await?;
-        if applied == Applied::NotActive && self.is_used(&stored).await {
+        // NetworkManager can have used it by itself in the meantime.
+        if applied == Applied::NotActive
+            && let Some(profile) = &stored.profile
+            && manager.is_used(profile).await
+        {
             applied = Applied::ByItself;
         }
         Ok(stored.done(applied))
-    }
-
-    /// Whether NetworkManager used the profile by itself in the meantime.
-    async fn is_used(&self, stored: &Stored) -> bool {
-        let Some(profile) = &stored.profile else {
-            return false;
-        };
-        // It only matters for what is said about it.
-        let devices = self.manager.devices().await.unwrap_or_default();
-        devices.iter().any(|device| {
-            let active = device.active.as_ref();
-            active.is_some_and(|active| active.uuid == profile.uuid)
-        })
     }
 
     /// Waits until the change has its effect.
@@ -654,6 +739,11 @@ where
 }
 
 impl Record {
+    /// Whether something can be different from before.
+    const fn changed(&self) -> bool {
+        self.stored || self.brought_up || self.unanswered
+    }
+
     /// Remembers whether a request was not answered.
     fn noting<T>(&mut self, result: Result<T>) -> Result<T> {
         self.unanswered |= result.as_ref().is_err_and(Error::is_unanswered);
@@ -663,6 +753,14 @@ impl Record {
     /// The same for a request to store something.
     fn noting_stored<T>(&mut self, result: Result<T>) -> Result<T> {
         self.stored |= !result.as_ref().is_err_and(Error::is_refusal);
+        self.noting(result)
+    }
+
+    /// The same for a request to change an adapter. Nobody was asked if there is no such adapter.
+    fn noting_use<T>(&mut self, result: Result<T>) -> Result<T> {
+        let nothing =
+            |error: &Error| error.is_refusal() || matches!(error, Error::NoSuchAdapter(_));
+        self.brought_up |= !result.as_ref().is_err_and(nothing);
         self.noting(result)
     }
 }

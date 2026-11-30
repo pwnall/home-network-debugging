@@ -203,7 +203,8 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
 
     // Another address, while it is up.
     let change = update(&added, Storage::Keep, "192.0.2.3/24")?;
-    let done = manager.change(&change).await.map_err(text)?;
+    let done = manager.change(&change).await;
+    let done = done.map_err(|failed| text(failed.error))?;
     check(done.applied == Applied::Reapplied, "it was taken down")?;
     check(
         eventually(|| kernel_has("192.0.2.3") && !kernel_has("192.0.2.2")).await,
@@ -216,7 +217,8 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
 
     // Settings for a while only.
     let change = temporary("192.0.2.2/24", manager).await?;
-    manager.change(&change).await.map_err(text)?;
+    let done = manager.change(&change).await;
+    done.map_err(|failed| text(failed.error))?;
     check(
         eventually(|| kernel_has("192.0.2.2")).await,
         "there is no temporary address",

@@ -28,6 +28,13 @@ pub struct Snapshot {
     /// Those of them that NetworkManager may use by itself. `None` in older files.
     #[serde(default)]
     pub usable: Option<BTreeSet<String>>,
+    /// The adapters that something else than NetworkManager configured. `None` in older files.
+    #[serde(default)]
+    pub others: Option<BTreeSet<String>>,
+    /// The UUIDs of the profiles whose secrets were to be changed after that, by the command that the snapshot was
+    /// taken for. Not the secrets. `None` if there was no such command, and in older files.
+    #[serde(default)]
+    pub secrets_of: Option<BTreeSet<String>>,
 }
 
 /// A profile in a snapshot.
@@ -79,6 +86,11 @@ pub enum SnapshotDiff {
         /// Whether it may in the second one.
         usable: bool,
     },
+    /// An adapter that something else than NetworkManager configured, and does not any more.
+    TakenOver {
+        /// The adapter.
+        interface: String,
+    },
     /// An adapter that uses another profile.
     Moved {
         /// The adapter.
@@ -94,8 +106,10 @@ impl Snapshot {
     /// Reads all profiles. Without those that go away by themselves.
     pub async fn take(manager: &Manager) -> Result<Self> {
         let mut profiles = Vec::new();
+        let mut passing = BTreeSet::new();
         for profile in manager.profiles().await? {
             if profile.is_passing() {
+                passing.insert(profile.uuid);
                 continue;
             }
             let mut settings = profile.settings;
@@ -114,13 +128,18 @@ impl Snapshot {
                 .as_secs(),
             profiles,
             usable: Some(BTreeSet::new()),
+            others: Some(BTreeSet::new()),
             ..Self::default()
         };
         for device in manager.devices().await? {
-            if !matches!(device.kind.as_str(), "ethernet" | "wifi") {
+            if !is_relevant(&device) {
                 continue;
             }
             match device.active {
+                Some(active) if passing.contains(&active.uuid) => {
+                    let others = snapshot.others.get_or_insert_default();
+                    others.insert(device.interface);
+                }
                 Some(active) if snapshot.profile(&active.uuid).is_some() => {
                     snapshot.active.insert(device.interface, active.uuid);
                 }
@@ -160,7 +179,20 @@ impl Snapshot {
         down.then(|| usable.contains(interface))
     }
 
-    /// What differs. When the snapshots were taken does not matter.
+    /// Whether it is known that something else than NetworkManager configured an adapter.
+    fn is_of_others(&self, interface: &str) -> bool {
+        let mut others = self.others.iter().flatten();
+        others.any(|other| other == interface)
+    }
+
+    /// Whether it is known what an adapter was used for.
+    fn knows(&self, interface: &str) -> bool {
+        self.used(interface).is_some()
+            || self.down.contains(interface)
+            || self.is_of_others(interface)
+    }
+
+    /// What differs. When the snapshots were taken does not matter, nor do secrets, which they do not have.
     #[must_use]
     pub fn diff(&self, after: &Self) -> Vec<SnapshotDiff> {
         let mut found = Vec::new();
@@ -214,11 +246,20 @@ impl Snapshot {
                 });
             }
         }
+        let known = after.others.as_ref().and(self.others.as_ref());
+        for interface in known.into_iter().flatten() {
+            if !after.is_of_others(interface) {
+                found.push(SnapshotDiff::TakenOver {
+                    interface: interface.clone(),
+                });
+            }
+        }
         found
     }
 
     /// What has to be changed to get back to this snapshot, in this order. Profiles that came later are left
-    /// alone, but not used. The texts are about what cannot be restored.
+    /// alone, but not used by adapters of which it is known that they used another one, or none. The texts are
+    /// about what cannot be restored.
     ///
     /// The changes know the present state. So after one of them, the plan for the rest has to be made anew.
     pub async fn plan(&self, manager: &Manager) -> Result<(Vec<Change>, Vec<String>)> {
@@ -235,8 +276,9 @@ impl Snapshot {
             }
         }
         for interface in &self.down {
-            plan.take_down(interface, self.may_use(interface) == Some(true));
+            plan.take_down(interface, self.may_use(interface));
         }
+        plan.note_adapters(self);
         // Profiles that were not in use come last, as nothing depends on them.
         let used: BTreeSet<_> = self.active.values().collect();
         for saved in self.relevant() {
@@ -244,16 +286,16 @@ impl Snapshot {
                 plan.store(saved);
             }
         }
+        for uuid in self.secrets_of.iter().flatten() {
+            plan.note_secrets(uuid);
+        }
         Ok((plan.changes, plan.problems))
     }
 }
 
 impl SavedProfile {
     fn is_relevant(&self) -> bool {
-        matches!(
-            self.settings.kind(),
-            Some("802-3-ethernet" | "802-11-wireless")
-        )
+        is_for_adapters(&self.settings)
     }
 
     /// The settings that the profile should have. What a snapshot cannot hold stays as it is.
@@ -289,6 +331,16 @@ impl SavedProfile {
             activate_on,
         })
     }
+}
+
+/// Whether a profile is for Ethernet or WiFi.
+fn is_for_adapters(settings: &Settings) -> bool {
+    matches!(settings.kind(), Some("802-3-ethernet" | "802-11-wireless"))
+}
+
+/// Whether an adapter is one for Ethernet or WiFi.
+fn is_relevant(device: &Device) -> bool {
+    matches!(device.kind.as_str(), "ethernet" | "wifi")
 }
 
 /// The way back to a snapshot.
@@ -394,20 +446,73 @@ impl Restoring {
         });
     }
 
-    /// Plans what it takes so that an adapter uses nothing, and that NetworkManager may use it if it could.
-    fn take_down(&mut self, interface: &str, usable: bool) {
+    /// Plans what it takes so that an adapter uses nothing, and that NetworkManager may use it if it could, and
+    /// only then. `None` if that is not known.
+    fn take_down(&mut self, interface: &str, usable: Option<bool>) {
         let Some(device) = self.device(interface) else {
             return;
         };
         let differs = match &device.active {
-            Some(active) => !self.profile(&active.uuid).is_some_and(Profile::is_passing),
-            None => usable && !device.autoconnect,
+            Some(_) => !self.is_of_others(device),
+            None => usable.is_some_and(|usable| usable != device.autoconnect),
         };
         if differs {
             self.changes.push(Change::Disconnect {
                 interface: interface.to_owned(),
-                autoconnect: usable,
+                autoconnect: usable == Some(true),
             });
+        }
+    }
+
+    /// Whether something else than NetworkManager configured an adapter.
+    fn is_of_others(&self, device: &Device) -> bool {
+        let active = device.active.as_ref();
+        let profile = active.and_then(|active| self.profile(&active.uuid));
+        profile.is_some_and(Profile::is_passing)
+    }
+
+    /// Notes which adapters cannot go back, as NetworkManager did not configure them, or as it is not known what
+    /// they were used for.
+    fn note_adapters(&mut self, snapshot: &Snapshot) {
+        let mut problems = Vec::new();
+        for interface in snapshot.others.iter().flatten() {
+            let device = self.device(interface);
+            if !device.is_some_and(|device| self.is_of_others(device)) {
+                problems.push(format!(
+                    "{interface} was not configured by NetworkManager, which cannot be put back"
+                ));
+            }
+        }
+        for device in &self.devices {
+            let interface = &device.interface;
+            if is_relevant(device)
+                && !snapshot.knows(interface)
+                && let Some(id) = self.uses(device)
+            {
+                problems.push(format!(
+                    "{interface} uses {id:?}, which it did not use then"
+                ));
+            }
+        }
+        self.problems.extend(problems);
+    }
+
+    /// The name of the profile that an adapter uses, if this is about it.
+    fn uses(&self, device: &Device) -> Option<&str> {
+        let active = device.active.as_ref()?;
+        let profile = self.profile(&active.uuid)?;
+        let relevant = is_for_adapters(&profile.settings) && !profile.is_passing();
+        relevant.then_some(&*profile.id)
+    }
+
+    /// Notes that a profile can have other secrets. If it was deleted, they are gone anyway.
+    fn note_secrets(&mut self, uuid: &str) {
+        if let Some(profile) = self.profile(uuid) {
+            let id = &profile.id;
+            let problem = format!(
+                "the password of {id:?} can be the changed one, as passwords are not stored"
+            );
+            self.problems.push(problem);
         }
     }
 
@@ -453,8 +558,7 @@ mod tests {
             active: active
                 .map(|(interface, uuid)| ((*interface).to_owned(), (*uuid).to_owned()))
                 .collect(),
-            down: BTreeSet::new(),
-            usable: None,
+            ..Snapshot::default()
         }
     }
 
@@ -534,6 +638,24 @@ mod tests {
     }
 
     #[test]
+    fn what_others_configured_is_compared() {
+        let of_others = |names: &[&str]| Snapshot {
+            others: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            ..Snapshot::default()
+        };
+        let before = of_others(&["eth1", "eth2"]);
+        assert_eq!(
+            before.diff(&of_others(&["eth2", "eth3"])),
+            [SnapshotDiff::TakenOver {
+                interface: "eth1".to_owned()
+            }]
+        );
+        // Older files do not say that.
+        assert_eq!(before.diff(&Snapshot::default()), []);
+        assert_eq!(Snapshot::default().diff(&before), []);
+    }
+
+    #[test]
     fn profiles_that_others_make_are_not_compared() {
         let mut before = snapshot(&[("a", "auto")], &[("eth1", "a")]);
         let mut after = before.clone();
@@ -553,7 +675,8 @@ mod tests {
         }"#;
         let snapshot: Snapshot = serde_json::from_str(text).unwrap();
         assert!(snapshot.down.is_empty() && snapshot.profiles.len() == 1);
-        assert_eq!(snapshot.usable, None);
+        assert_eq!((snapshot.usable, snapshot.others), (None, None));
+        assert_eq!(snapshot.secrets_of, None);
     }
 
     #[test]

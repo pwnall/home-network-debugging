@@ -37,7 +37,8 @@ enum State {
 impl Expectation {
     /// What a change is meant to lead to. `devices` are the adapters before it.
     ///
-    /// `None` if it has no effect on adapters. A changed profile that no adapter uses has none.
+    /// `None` if it has no effect on adapters. A changed profile that no adapter uses has none, nor has one that only
+    /// is stored.
     #[must_use]
     pub fn of(change: &Change, devices: &[Device]) -> Option<Self> {
         let user = |uuid: &str| {
@@ -77,6 +78,7 @@ impl Expectation {
                 ..
             } => (interface.clone(), State::Settings(settings.clone())),
             Change::Disconnect { interface, .. } => (interface.clone(), State::Down),
+            Change::Store { .. } => return None,
         };
         Some(Self {
             interface,

@@ -923,12 +923,19 @@ pub fn outcome(outcome: &Outcome) {
             );
         }
         Outcome::Undone {
-            reason, problem, ..
+            reason,
+            problem,
+            notes,
+            ..
         } => {
             tell!("Undone: {reason}.");
             match problem {
-                None => tell!("Everything is as it was."),
+                None if notes.is_empty() => tell!("Everything is as it was."),
+                None => tell!("Everything that can be compared is as it was."),
                 Some(problem) => tell!("NOT everything is as it was: {problem}."),
+            }
+            for note in notes {
+                tell!("This can be different from before: {note}.");
             }
         }
     }
@@ -940,6 +947,7 @@ fn how(applied: Applied) -> &'static str {
         Applied::Reactivated => ", by taking the adapter down and up again",
         Applied::NotActive => ". No adapter uses it",
         Applied::ByItself => ". NetworkManager uses it by itself now",
+        Applied::LeftAlone => ". The adapter that uses it was left alone",
         Applied::Disconnected => ". The adapter is down",
     }
 }
@@ -963,47 +971,58 @@ pub fn snapshot_diffs(diffs: &[SnapshotDiff], as_json: bool) -> Result<()> {
         out!("No differences.");
     }
     for diff in diffs {
-        match diff {
-            SnapshotDiff::Added { profile } => out!("{}: added", clean(profile)),
-            SnapshotDiff::Removed { profile } => out!("{}: removed", clean(profile)),
-            SnapshotDiff::Changed { profile, diffs } => {
-                out!("{}:", clean(profile));
-                for diff in diffs {
-                    out!("  {}", diff_line(diff));
-                }
-            }
-            SnapshotDiff::Stored { profile, in_memory } => {
-                let now = match in_memory {
-                    true => "is only in memory, and was on disk",
-                    false => "is on disk, and was only in memory",
-                };
-                out!("{}: {now}", clean(profile));
-            }
-            SnapshotDiff::Usable { interface, usable } => {
-                let now = match usable {
-                    true => "may be used by itself, and could not",
-                    false => "is not used by itself any more",
-                };
-                out!("{interface}: {now}");
-            }
-            SnapshotDiff::Moved {
-                interface,
-                before,
-                after,
-            } => {
-                let name = |name: &Option<String>| {
-                    name.as_deref().map_or_else(|| "nothing".to_owned(), clean)
-                };
-                out!(
-                    "{interface}: uses {} instead of {}",
-                    name(after),
-                    name(before)
-                );
-            }
-            _ => {}
+        for line in snapshot_diff(diff) {
+            out!("{line}");
         }
     }
     Ok(())
+}
+
+/// A difference in one or more lines.
+pub fn snapshot_diff(diff: &SnapshotDiff) -> Vec<String> {
+    let line = match diff {
+        SnapshotDiff::Added { profile } => format!("{}: added", clean(profile)),
+        SnapshotDiff::Removed { profile } => format!("{}: removed", clean(profile)),
+        SnapshotDiff::Changed { profile, diffs } => {
+            let changes = diffs.iter().map(|diff| format!("  {}", diff_line(diff)));
+            return [format!("{}:", clean(profile))]
+                .into_iter()
+                .chain(changes)
+                .collect();
+        }
+        SnapshotDiff::Stored { profile, in_memory } => {
+            let now = match in_memory {
+                true => "is only in memory, and was on disk",
+                false => "is on disk, and was only in memory",
+            };
+            format!("{}: {now}", clean(profile))
+        }
+        SnapshotDiff::Usable { interface, usable } => {
+            let now = match usable {
+                true => "may be used by itself, and could not",
+                false => "is not used by itself any more",
+            };
+            format!("{interface}: {now}")
+        }
+        SnapshotDiff::TakenOver { interface } => {
+            format!("{interface}: is not configured by something else than NetworkManager any more")
+        }
+        SnapshotDiff::Moved {
+            interface,
+            before,
+            after,
+        } => {
+            let name =
+                |name: &Option<String>| name.as_deref().map_or_else(|| "nothing".to_owned(), clean);
+            format!(
+                "{interface}: uses {} instead of {}",
+                name(after),
+                name(before)
+            )
+        }
+        other => format!("{other:?}"),
+    };
+    vec![line]
 }
 
 #[cfg(test)]
@@ -1032,6 +1051,43 @@ mod tests {
             dead: false,
             link_down: false,
             next_hops: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn differences_of_snapshots_are_texts() {
+        let eth1 = || "eth1".to_owned();
+        let moved = SnapshotDiff::Moved {
+            interface: eth1(),
+            before: None,
+            after: Some("a profile".to_owned()),
+        };
+        let usable = SnapshotDiff::Usable {
+            interface: eth1(),
+            usable: true,
+        };
+        let taken = SnapshotDiff::TakenOver { interface: eth1() };
+        let changed = SnapshotDiff::Changed {
+            profile: "a profile".to_owned(),
+            diffs: vec![PropertyDiff {
+                name: "ethernet.mtu".to_owned(),
+                before: None,
+                after: Some("1400".to_owned()),
+            }],
+        };
+        for (diff, lines) in [
+            (moved, &["eth1: uses a profile instead of nothing"][..]),
+            (usable, &["eth1: may be used by itself, and could not"]),
+            (
+                taken,
+                &["eth1: is not configured by something else than NetworkManager any more"],
+            ),
+            (
+                changed,
+                &["a profile:", "  ethernet.mtu: (not set) -> 1400"],
+            ),
+        ] {
+            assert_eq!(snapshot_diff(&diff), lines);
         }
     }
 

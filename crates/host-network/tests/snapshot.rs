@@ -307,13 +307,102 @@ async fn adapters_can_be_used_by_themselves_as_before() {
         delete(&manager, "new").await;
         assert_eq!(fingerprint(&fake), before);
     }
-    // Files that are older do not say it.
-    fake.state().device("eth2").autoconnect = true;
+    // Also if they are still down.
+    for usable in [true, false] {
+        fake.state().device("eth2").autoconnect = usable;
+        let mut snapshot = Snapshot::take(&manager).await.unwrap();
+        fake.state().device("eth2").autoconnect = !usable;
+        assert_eq!(
+            plan(&manager, &snapshot).await.0,
+            [format!("disconnect eth2 {usable}")]
+        );
+        assert_eq!(restore(&manager, &snapshot).await, [""; 0]);
+        assert_eq!(fake.state().device("eth2").autoconnect, usable);
+        let now = Snapshot::take(&manager).await.unwrap();
+        assert_eq!(snapshot.diff(&now), []);
+        // Files that are older do not say it.
+        snapshot.usable = None;
+        fake.state().device("eth2").autoconnect = !usable;
+        assert_eq!(plan(&manager, &snapshot).await.0, [""; 0]);
+    }
+}
+
+#[tokio::test]
+async fn adapters_that_were_not_known_to_be_idle_are_named() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    fake.state().device("eth2").carrier = false;
+    let snapshot = Snapshot::take(&manager).await.unwrap();
+    assert_eq!(plan(&manager, &snapshot).await, (vec![], vec![]));
+    fake.state().device("eth2").carrier = true;
+    assert_eq!(plan(&manager, &snapshot).await, (vec![], vec![]));
+    add(&manager, support::automatic("new", "eth2"), "eth2").await;
+    let problem = "eth2 uses \"new\", which it did not use then".to_owned();
+    assert_eq!(plan(&manager, &snapshot).await, (vec![], vec![problem]));
+    // Others can do what they want.
+    delete(&manager, "new").await;
+    fake.add_external("eth2", 1, support::automatic("made by others", "eth2"));
+    assert_eq!(plan(&manager, &snapshot).await, (vec![], vec![]));
+}
+
+#[tokio::test]
+async fn adapters_that_others_configured_are_named() {
+    let problem = "eth2 was not configured by NetworkManager, which cannot be put back";
+    for step in ["nothing", "used", "down", "gone"] {
+        let fake = Fake::new();
+        let manager = fake.manager().await;
+        fake.add_external("eth2", 1, support::automatic("made by others", "eth2"));
+        let snapshot = Snapshot::take(&manager).await.unwrap();
+        let others = snapshot.others.iter().flatten();
+        assert_eq!(others.collect::<Vec<_>>(), ["eth2"]);
+        match step {
+            "used" => add(&manager, support::automatic("new", "eth2"), "eth2").await,
+            "down" => manager.disconnect("eth2").await.unwrap(),
+            "gone" => {
+                let mut state = fake.state();
+                state.devices.retain(|device| device.interface != "eth2");
+            }
+            _ => {}
+        }
+        let problems = match step {
+            "nothing" => vec![],
+            _ => vec![problem.to_owned()],
+        };
+        assert_eq!(plan(&manager, &snapshot).await, (vec![], problems.clone()));
+        let now = Snapshot::take(&manager).await.unwrap();
+        assert_eq!(snapshot.diff(&now).is_empty(), problems.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn secrets_that_were_to_be_changed_are_named() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
     let mut snapshot = Snapshot::take(&manager).await.unwrap();
-    fake.state().device("eth2").autoconnect = false;
-    assert_eq!(plan(&manager, &snapshot).await.0, ["disconnect eth2 true"]);
-    snapshot.usable = None;
-    assert_eq!(plan(&manager, &snapshot).await.0, [""; 0]);
+    assert_eq!(snapshot.secrets_of, None);
+    let home = manager.profile("home").await.unwrap();
+    let mut settings = home.settings.clone();
+    settings.set("wifi-security.psk", "another one").unwrap();
+    let change = Change::Update {
+        profile: Box::new(home.clone()),
+        settings,
+        storage: Storage::Keep,
+        activate_on: None,
+    };
+    assert_eq!(change.replaces_secrets_of(), Some(&*home.uuid));
+    snapshot.secrets_of = Some([home.uuid].into());
+    let problem = "the password of \"home\" can be the changed one, as passwords are not stored";
+    assert_eq!(
+        plan(&manager, &snapshot).await,
+        (vec![], vec![problem.to_owned()])
+    );
+    // It is not asked for twice.
+    delete(&manager, "home").await;
+    let problem = "\"home\" was deleted, and its password with it";
+    assert_eq!(
+        plan(&manager, &snapshot).await,
+        (vec![], vec![problem.to_owned()])
+    );
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use support::cidr;
 use support::rig::{LAYOUT, Rig, loopback};
+use tokio::sync::oneshot;
 
 fn send(signal: Signal, process: u32) {
     let process = Pid::from_raw(process.try_into().unwrap());
@@ -390,6 +391,75 @@ async fn an_undone_change_is_not_the_last_one() {
 }
 
 #[tokio::test]
+async fn a_refused_change_without_a_guard_is_not_the_last_one() {
+    let rig = Rig::new().await;
+    rig.fake.store(support::automatic("spare", "aaeth2"));
+    rig.fake.state().device("aaeth2").carrier = false;
+    rig.good(&["set", "aaeth1", "ethernet.mtu=1400", "--no-guard"])
+        .await;
+    let files = rig.stored();
+    for (arguments, denied, wanted) in [
+        // The user is logged in elsewhere.
+        (
+            &["set", "aaeth1", "ipv6.method=disabled"][..],
+            Some("Update2"),
+            "does not let this user",
+        ),
+        // The address is missing.
+        (
+            &["set", "aaeth1", "ipv4.method=manual"],
+            None,
+            "cannot be empty",
+        ),
+        (&["use", "spare"], None, "no carrier"),
+        (
+            &["use", "spare", "-i", "eth7"],
+            None,
+            "there is no network adapter",
+        ),
+        (
+            &["disconnect", "aaeth1"],
+            Some("Disconnect"),
+            "does not let this user",
+        ),
+    ] {
+        rig.fake.state().denied.extend(denied);
+        let before = rig.fake.calls();
+        let shown = rig.bad(&[arguments, &["--no-guard"]].concat()).await;
+        assert!(shown.contains(wanted), "{shown}");
+        assert_eq!(rig.fake.calls(), before);
+        assert_eq!(rig.stored(), files, "{arguments:?}");
+        rig.fake.state().denied.clear();
+    }
+    rig.good(&["profiles", "restore", "--last", "--no-guard"])
+        .await;
+    let mtu = rig.fake.applied("aaeth1").get("ethernet.mtu").unwrap();
+    assert_eq!(mtu, None);
+
+    // What was made in part is there to be taken back.
+    let files = rig.stored();
+    rig.fake.state().denied.push("Reapply");
+    let set = ["set", "aaeth1", "ethernet.mtu=1400", "--no-guard"];
+    rig.bad(&set).await;
+    assert_eq!(rig.stored().len(), files.len() + 1);
+    rig.fake.state().denied.clear();
+    rig.good(&["profiles", "restore", "--last", "--no-guard"])
+        .await;
+    let stored = rig.fake.settings("Wired connection 1").unwrap();
+    assert_eq!(stored.get("ethernet.mtu").unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_command_goes_on_after_a_refusal_without_a_guard() {
+    let rig = Rig::new().await;
+    rig.fake.state().denied.push("Update2");
+    let (good, json) = rig.json(&["apply", "--no-guard"]).await;
+    assert!(!good);
+    assert_eq!(outcomes(&json), ["failed", "made"], "{json}");
+    assert_eq!(rig.fake.active("aaeth2").as_deref(), Some("eth-spare"));
+}
+
+#[tokio::test]
 async fn temporary_settings_do_not_change_the_profile() {
     let rig = Rig::new().await;
     let set = |value| ["set", "eth-main", value, "--temporary", "--no-guard"];
@@ -459,11 +529,171 @@ async fn networks_are_joined_with_the_adapter_that_is_in_use() {
     rig.good(&["wifi", "use", "wifi", "--no-guard"]).await;
     // The password gets to disk too.
     let calls = rig.fake.calls();
-    assert_eq!(calls, ["add wifi", "activate wifi on wlan1", "update wifi"]);
+    assert_eq!(calls, ["add wifi", "activate wifi on wlan1"]);
     let mut state = rig.fake.state();
     let profile = state.named("wifi");
     assert!(!profile.in_memory && profile.settings.has_secrets());
     assert_eq!(profile.disk.as_ref(), Some(&profile.settings));
+}
+
+#[tokio::test]
+async fn a_network_that_is_joined_at_the_second_attempt_is_stored() {
+    let rig = Rig::new().await;
+    let join = ["wifi", "use", "backup-wifi", "--no-guard"];
+    // The access point is out of reach.
+    rig.fake.state().unusable.push("backup-wifi".to_owned());
+    rig.bad(&join).await;
+    rig.fake.state().unusable.clear();
+    let shown = rig.good(&join).await;
+    assert_eq!(rig.fake.active("wlan0").as_deref(), Some("backup-wifi"));
+    let mut state = rig.fake.state();
+    // Otherwise, it is gone after a restart.
+    let profile = state.named("backup-wifi");
+    assert!(!profile.in_memory, "{shown}");
+    assert_eq!(profile.disk.as_ref(), Some(&profile.settings));
+}
+
+#[tokio::test]
+async fn networks_that_only_are_in_memory_are_stored() {
+    // For example after a guard that was killed.
+    for in_use in [true, false] {
+        let rig = Rig::new().await;
+        {
+            let mut state = rig.fake.state();
+            let home = state.named("home");
+            (home.in_memory, home.disk) = (true, None);
+            if !in_use {
+                state.device("wlan0").active = None;
+            }
+        }
+        let shown = rig.good(&["wifi", "use", "wifi", "--no-guard"]).await;
+        let wanted = match in_use {
+            true => "store the profile of the network wifi on disk",
+            false => "use the network wifi on wlan0, and store its profile on disk",
+        };
+        assert!(shown.contains(wanted), "{shown}");
+        assert_eq!(rig.fake.active("wlan0").as_deref(), Some("home"));
+        {
+            let mut state = rig.fake.state();
+            let home = state.named("home");
+            assert!(!home.in_memory && home.settings.has_secrets());
+            assert_eq!(home.disk.as_ref(), Some(&home.settings));
+        }
+        let shown = rig.good(&["wifi", "use", "wifi", "--no-guard"]).await;
+        assert_eq!(shown, "wifi is in use already.\n");
+    }
+}
+
+#[tokio::test]
+async fn storing_a_network_that_is_in_use_does_not_interrupt_it() {
+    for guarded in [false, true] {
+        let rig = Rig::new().await;
+        {
+            // Somebody changed the profile in memory, but not the adapter yet.
+            let mut state = rig.fake.state();
+            let home = state.named("home");
+            (home.in_memory, home.disk) = (true, None);
+            let mac = "02:00:00:00:00:98";
+            home.settings.set("wifi.cloned-mac-address", mac).unwrap();
+        }
+        let applied = rig.fake.applied("wlan0");
+        let wifi = ["wifi", "use", "wifi"];
+        let shown = match guarded {
+            true => rig.good(&rig.guarded(&wifi)).await,
+            false => rig.good(&[&wifi[..], &["--no-guard"]].concat()).await,
+        };
+        let wanted = "Done. The adapter that uses it was left alone.";
+        assert!(shown.contains(wanted), "{shown}");
+        let calls = rig.fake.calls();
+        assert!(calls.iter().all(|call| call == "update home"), "{calls:?}");
+        assert_eq!(rig.fake.applied("wlan0"), applied);
+        let mut state = rig.fake.state();
+        let home = state.named("home");
+        assert_eq!(home.disk.as_ref(), Some(&home.settings));
+    }
+}
+
+/// Adds a profile with a guard. The answer to the last step is lost, so the profile stays on disk.
+async fn leave_on_disk(rig: &Rig, settings: Settings, interface: &str) {
+    let change = host_network::Change::Add {
+        settings,
+        storage: host_network::manager::Storage::Disk,
+        activate_on: Some(interface.to_owned()),
+    };
+    let manager = rig.fake.impatient_manager(Duration::from_secs(2)).await;
+    let address = rig.listener.local_addr().unwrap();
+    let check = connection_check::ConnectionCheck::device("test", address, None);
+    let guard = host_network::Guard {
+        hold: Duration::ZERO,
+        settle: Duration::ZERO,
+        retry: Duration::ZERO,
+        ..host_network::Guard::new(vec![check])
+    };
+    rig.fake.state().silent.insert("Update2", 0);
+    let nothing_missing = async || Ok(Vec::new());
+    let never = std::future::pending();
+    let result = manager.change_guarded(&change, &guard, nothing_missing, never, |_| {});
+    let host_network::Guarded::Undone { outcome, .. } = result.await.unwrap() else {
+        panic!("it was kept");
+    };
+    let problem = outcome.unwrap_err();
+    assert!(
+        problem.contains("on disk now with connection.autoconnect=no"),
+        "{problem}"
+    );
+}
+
+#[tokio::test]
+async fn a_network_that_stayed_on_disk_is_used_after_a_restart_once_it_is_joined() {
+    let rig = Rig::new().await;
+    let settings = Settings::wifi("backup-wifi", "other network", "the other password");
+    leave_on_disk(&rig, settings.unwrap(), "wlan0").await;
+    assert_eq!(rig.fake.active("wlan0").as_deref(), Some("home"));
+    // The second attempt goes well.
+    let join = ["wifi", "use", "backup-wifi", "--no-guard"];
+    let shown = rig.good(&join).await;
+    assert_eq!(rig.fake.active("wlan0").as_deref(), Some("backup-wifi"));
+    let wanted = "Going to use the network backup-wifi on wlan0, and let NetworkManager use its profile by itself\n  \
+                  connection.autoconnect: no -> (not set)\n";
+    assert!(shown.starts_with(wanted), "{shown}");
+    let on_disk = || {
+        let mut state = rig.fake.state();
+        let profile = state.named("backup-wifi");
+        let disk = profile.disk.clone().unwrap();
+        (disk.autoconnect(), disk.has_secrets())
+    };
+    assert_eq!(on_disk(), (true, true));
+
+    // Also if somebody used it in the meantime. It is not interrupted then.
+    {
+        let mut state = rig.fake.state();
+        let profile = state.named("backup-wifi");
+        profile
+            .settings
+            .set("connection.autoconnect", "no")
+            .unwrap();
+        profile.disk = Some(profile.settings.clone());
+    }
+    let before = rig.fake.calls().len();
+    let shown = rig.good(&join).await;
+    let wanted = "backup-wifi is in use already.\nGoing to let NetworkManager use the profile of the network \
+                  backup-wifi by itself\n";
+    assert!(shown.starts_with(wanted), "{shown}");
+    assert_eq!(on_disk(), (true, true));
+    assert_eq!(rig.fake.calls()[before..], ["update backup-wifi"]);
+    let shown = rig.good(&join).await;
+    assert_eq!(shown, "backup-wifi is in use already.\n");
+}
+
+#[tokio::test]
+async fn a_network_that_others_joined_is_left_to_them() {
+    let rig = Rig::new().await;
+    rig.fake.state().device("wlan0").active = None;
+    let mut made = Settings::wifi("made by others", "other network", "").unwrap();
+    made.set("connection.autoconnect", "no").unwrap();
+    rig.fake.add_external("wlan0", 2, made);
+    let shown = rig.good(&["wifi", "use", "backup-wifi"]).await;
+    assert_eq!(shown, "backup-wifi is in use already.\n");
 }
 
 #[tokio::test]
@@ -475,12 +705,7 @@ async fn networks_with_spaces_are_joined_once() {
         rig.good(&["wifi", "use", "backup-wifi", "--no-guard"])
             .await;
     }
-    let name = "backup-wifi";
-    let calls = [
-        format!("add {name}"),
-        format!("activate {name} on wlan0"),
-        format!("update {name}"),
-    ];
+    let calls = ["add backup-wifi", "activate backup-wifi on wlan0"];
     assert_eq!(rig.fake.calls(), calls);
 }
 
@@ -534,7 +759,11 @@ async fn what_is_reached_with_an_old_address_is_not_watched() {
     let ignored = ["--ignore", "IPv4", "--ignore", "IPv6", "--ignore", "DNS"];
     let set = ["set", "aaeth1", "ipv4.method=disabled", "ipv4.addresses="];
     let last = ["profiles", "restore", "--last"];
-    for arguments in [&set[..], &last] {
+    for (arguments, readable) in [(&set[..], true), (&last, true), (&last, false)] {
+        if !readable {
+            // Then the profile says what the adapter should have.
+            rig.fake.state().denied.push("GetAppliedConnection");
+        }
         let error = rig.bad(&[arguments, &ignored].concat()).await;
         assert!(
             error.contains("switch cannot survive this, so it is not watched"),
@@ -543,6 +772,45 @@ async fn what_is_reached_with_an_old_address_is_not_watched() {
         assert!(error.contains("there is nothing to watch"), "{error}");
     }
     assert_eq!(rig.fake.calls(), before);
+}
+
+#[tokio::test]
+async fn what_needs_a_temporary_address_is_not_watched() {
+    let rig = Rig::new().await;
+    let set = ["set", "aaeth1", "ipv4.method=manual", "--temporary"];
+    let address = ["ipv4.addresses=192.0.2.2/24", "--no-guard"];
+    rig.good(&[&set[..], &address].concat()).await;
+    let before = rig.fake.calls();
+    let ignored = ["--ignore", "IPv4", "--ignore", "IPv6", "--ignore", "DNS"];
+    let restore = ["profiles", "restore", "--last"];
+    let other = [&set[..], &["ipv4.addresses=198.51.100.2/24"]].concat();
+    for arguments in [&restore[..], &other] {
+        let error = rig.bad(&[arguments, &ignored].concat()).await;
+        assert!(
+            error.contains("switch cannot survive this, so it is not watched"),
+            "{error}"
+        );
+        assert!(error.contains("there is nothing to watch"), "{error}");
+    }
+    assert_eq!(rig.fake.calls(), before);
+    // Unless it is in the same network.
+    let same = [&set[..], &["ipv4.addresses=192.0.2.3/24"]].concat();
+    let error = rig.bad(&[&same[..], &ignored].concat()).await;
+    assert!(!error.contains("cannot survive"), "{error}");
+}
+
+#[tokio::test]
+async fn what_the_present_network_has_is_not_watched() {
+    // Somebody changed the profile, but WiFi is still in the old network.
+    let rig = Rig::new().await;
+    let use_it = ["use", "home", "--ignore", "IPv4", "--ignore", "DNS"];
+    let use_it = [&use_it[..], &["--ignore", "switch"]].concat();
+    let mut home = rig.fake.settings("home").unwrap();
+    home.set("wifi.ssid", "new network").unwrap();
+    rig.fake.state().named("home").settings = home;
+    let error = rig.bad(&use_it).await;
+    let wanted = "IPv6 cannot survive this, so it is not watched";
+    assert!(error.contains(wanted), "{error}");
 }
 
 #[tokio::test]
@@ -713,6 +981,79 @@ async fn set_stores_what_only_is_in_memory() {
 }
 
 #[tokio::test]
+async fn settings_that_could_not_be_used_at_once_are_stored() {
+    let rig = Rig::new().await;
+    let id = "Wired connection 1";
+    rig.fake.make_generated(id);
+    // It needs the adapter to go down, and there is no DHCP server.
+    rig.fake.state().unusable.push(id.to_owned());
+    let mac = "ethernet.cloned-mac-address=02:00:00:00:00:99";
+    let set = ["set", id, mac, "--no-guard"];
+    let shown = rig.bad(&set).await;
+    assert!(shown.contains("and store it on disk"), "{shown}");
+    assert!(rig.fake.state().named(id).disk.is_some(), "{shown}");
+    let shown = rig.good(&set).await;
+    assert!(shown.contains("has these settings already"), "{shown}");
+    let mut state = rig.fake.state();
+    let profile = state.named(id);
+    assert_eq!(profile.disk.as_ref(), Some(&profile.settings));
+}
+
+#[tokio::test]
+async fn set_stores_profiles_that_have_the_settings_already() {
+    for generated in [true, false] {
+        let rig = Rig::with_loopback().await;
+        rig.fake.make_generated("loop");
+        rig.fake.state().named("loop").generated = generated;
+        for guarded in [true, false] {
+            let set = ["set", "lo", "ipv6.method=link-local"];
+            let set = match guarded {
+                true => rig.guarded(&set),
+                false => [&set[..], &["--no-guard"]].concat(),
+            };
+            let (good, json) = rig.json(&set).await;
+            assert!(good, "{json}");
+            assert!(text(&json["notes"][0]).contains("has these settings already"));
+            let what = text(&json["steps"][0]["what"]);
+            assert!(what.starts_with("store \"loop\" on disk"), "{what}");
+            {
+                let mut state = rig.fake.state();
+                let profile = state.named("loop");
+                assert!(!profile.in_memory && !profile.generated);
+                assert_eq!(profile.disk.as_ref(), Some(&profile.settings));
+            }
+            // The next time, there is nothing to do.
+            let shown = rig.good(&set).await;
+            assert_eq!(shown, "\"loop\" has these settings already.\n");
+            rig.fake.make_generated("loop");
+        }
+    }
+    // What only describes what others did is left to them.
+    let rig = Rig::new().await;
+    let made = support::automatic("made by others", "aaeth2");
+    rig.fake.add_external("aaeth2", 1, made);
+    let set = ["set", "made by others", "ipv6.method=auto", "--no-guard"];
+    rig.good(&set).await;
+    assert_eq!(rig.fake.calls(), [""; 0]);
+}
+
+#[tokio::test]
+async fn storing_a_profile_does_not_end_temporary_settings() {
+    let rig = Rig::new().await;
+    rig.fake.make_generated("Wired connection 1");
+    let set = ["set", "aaeth1", "ipv6.method=disabled", "--temporary"];
+    rig.good(&[&set[..], &["--no-guard"]].concat()).await;
+    // The profile has this already.
+    let set = ["set", "aaeth1", "ipv6.method=auto", "--no-guard"];
+    let shown = rig.good(&set).await;
+    assert!(shown.contains("was left alone"), "{shown}");
+    let now = rig.fake.applied("aaeth1").get("ipv6.method").unwrap();
+    assert_eq!(now.as_deref(), Some("disabled"), "{shown}");
+    let mut state = rig.fake.state();
+    assert!(state.named("Wired connection 1").disk.is_some());
+}
+
+#[tokio::test]
 async fn where_profiles_are_stored_is_shown_and_put_back() {
     for generated in [true, false] {
         let rig = Rig::new().await;
@@ -752,6 +1093,212 @@ async fn adapters_can_be_used_after_a_restore() {
     assert!(rig.fake.state().device("aaeth2").autoconnect);
 }
 
+/// Removes what older files do not say.
+fn make_older(file: &str, names: &[&str]) {
+    let json = std::fs::read_to_string(file).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for name in names {
+        assert!(json.as_object_mut().unwrap().remove(*name).is_some());
+    }
+    std::fs::write(file, json.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_restore_does_not_hide_that_an_adapter_uses_a_profile() {
+    let unknown = "Not restored: aaeth2 uses \"eth-spare\", which it did not use then.";
+    let lost =
+        "Not restored: aaeth2 was not configured by NetworkManager, which cannot be put back.";
+    for (case, wanted) in [
+        ("others, new", lost),
+        ("others, stored", lost),
+        ("others, down", lost),
+        ("no link", unknown),
+        ("older file", unknown),
+    ] {
+        let rig = Rig::new().await;
+        let older = rig.file("older.json");
+        if case.starts_with("others") {
+            let made = support::automatic("made by others", "aaeth2");
+            rig.fake.add_external("aaeth2", 1, made);
+        }
+        match case {
+            "others, stored" => {
+                rig.fake.store(support::automatic("spare", "aaeth2"));
+                rig.good(&["use", "spare", "--no-guard"]).await;
+            }
+            "others, down" => {
+                rig.good(&["disconnect", "aaeth2", "--no-guard"]).await;
+            }
+            "no link" => {
+                rig.fake.state().device("aaeth2").carrier = false;
+                rig.bad(&["apply", "eth-spare", "--no-guard"]).await;
+                // The cable is plugged in.
+                let mut state = rig.fake.state();
+                state.device("aaeth2").carrier = true;
+                state.use_by_itself();
+            }
+            "older file" => {
+                rig.good(&["profiles", "save", &older]).await;
+                make_older(&older, &["down", "usable", "others", "secrets_of"]);
+                rig.good(&["apply", "eth-spare", "--no-guard"]).await;
+            }
+            _ => {
+                rig.good(&["apply", "eth-spare", "--no-guard"]).await;
+            }
+        }
+        let files = rig.stored();
+        let file = match case {
+            "older file" => &older,
+            _ => files.last().unwrap().to_str().unwrap(),
+        };
+        let diff = rig.good(&["profiles", "diff", file]).await;
+        assert!(diff.contains("aaeth2: "), "{case}: {diff}");
+        let before = rig.fake.calls();
+        for (more, prefix) in [
+            ("--dry-run", "Cannot be restored"),
+            ("--no-guard", "Not restored"),
+        ] {
+            let shown = rig.bad(&["profiles", "restore", file, more]).await;
+            let wanted = wanted.replace("Not restored", prefix);
+            assert!(shown.contains(&wanted), "{case}: {shown}");
+            for wrong in ["as it was", "as they were", "nothing to change"] {
+                assert!(!shown.contains(wrong), "{case}: {shown}");
+            }
+        }
+        // It is not known what to do about it.
+        assert_eq!(rig.fake.calls(), before, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_looks_once_more_at_the_end() {
+    let rig = Rig::new().await;
+    rig.fake.store(support::automatic("spare", "aaeth2"));
+    let file = rig.file("before.json");
+    rig.good(&["profiles", "save", &file]).await;
+    // Somebody uses a profile after it was found that there is nothing to do: for the next step, and at all.
+    let (sender, receiver) = oneshot::channel();
+    let (mut sender, mut lists) = (Some(sender), 0);
+    {
+        let mut state = rig.fake.state();
+        let method = "ListConnections";
+        state.slow.insert(method, Duration::from_millis(200));
+        state.hook = Some(Box::new(move |called| {
+            lists += usize::from(called == method);
+            if lists == 3
+                && let Some(sender) = sender.take()
+            {
+                sender.send(()).unwrap();
+            }
+        }));
+    }
+    let others = async {
+        receiver.await.unwrap();
+        rig.fake.activate("spare", "aaeth2");
+    };
+    let restore = ["profiles", "restore", &file, "--no-guard"];
+    let (shown, ()) = tokio::join!(rig.bad(&restore), others);
+    let wanted = "Not restored: aaeth2: uses spare instead of nothing.";
+    assert!(shown.contains(wanted), "{shown}");
+    assert!(!shown.contains("as they were"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_restore_does_not_say_that_a_password_is_as_it_was() {
+    let problem = "the password of \"home\" can be the changed one, as passwords are not stored.";
+    for kind in ["in use", "unused", "with more"] {
+        let rig = Rig::new().await;
+        let mut set = vec!["set", "home", "wifi-security.psk=another password"];
+        match kind {
+            "in use" => {}
+            // Nothing shows that the password is wrong.
+            "unused" => rig.fake.state().device("wlan0").active = None,
+            _ => set.push("wifi.mtu=1400"),
+        }
+        let set = match kind {
+            "unused" => rig.guarded(&set),
+            _ => [&set[..], &["--no-guard"]].concat(),
+        };
+        rig.good(&set).await;
+        let files = rig.stored();
+        let stored = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(!stored.contains("password"), "{stored}");
+        let restore = ["profiles", "restore", "--last"];
+        for (more, prefix) in [
+            ("--dry-run", "Cannot be restored: "),
+            ("--no-guard", "Not restored: "),
+        ] {
+            let shown = rig.bad(&[&restore[..], &[more]].concat()).await;
+            assert!(shown.contains(&format!("{prefix}{problem}")), "{shown}");
+            for wrong in ["as it was", "as they were", "nothing to change"] {
+                assert!(!shown.contains(wrong), "{shown}");
+            }
+        }
+        let password = rig.fake.password("home");
+        assert_eq!(password.as_deref(), Some("another password"));
+        // Everything else is taken back.
+        let home = rig.fake.settings("home").unwrap();
+        assert_eq!(home.get("wifi.mtu").unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn a_restore_says_whether_passwords_were_compared() {
+    let rig = Rig::new().await;
+    let restore = ["profiles", "restore", "--last", "--no-guard"];
+    let compared = "Passwords were not compared.";
+    let set = ["set", "aaeth1", "ethernet.mtu=1400", "--no-guard"];
+    rig.good(&set).await;
+    let files = rig.stored();
+    let file = files[0].to_str().unwrap();
+    let shown = rig.good(&restore).await;
+    assert!(shown.contains("The profiles are as they were."), "{shown}");
+    assert!(!shown.contains(compared), "{shown}");
+    // Later commands can have changed some.
+    let with_file = ["profiles", "restore", file, "--no-guard"];
+    let dry = ["profiles", "restore", file, "--dry-run"];
+    let wanted = [
+        format!("The profiles are as they were. {compared}"),
+        format!("There is nothing to change. {compared}"),
+    ];
+    for (arguments, wanted) in [&with_file, &dry].into_iter().zip(&wanted) {
+        let shown = rig.good(arguments).await;
+        assert!(shown.contains(wanted), "{shown}");
+    }
+    // Older files do not say it.
+    make_older(file, &["secrets_of"]);
+    let shown = rig.good(&restore).await;
+    assert!(shown.contains(&wanted[0]), "{shown}");
+    rig.good(&["apply", "eth-spare", "--no-guard"]).await;
+    rig.good(&["disconnect", "aaeth2", "--no-guard"]).await;
+    rig.fake.state().device("aaeth2").autoconnect = true;
+    let shown = rig.good(&with_file).await;
+    let wanted = format!("\"eth-spare\". Everything else is as it was. {compared}");
+    assert!(shown.contains(&wanted), "{shown}");
+}
+
+#[tokio::test]
+async fn adapters_that_must_not_be_used_by_themselves_stay_so_after_a_restore() {
+    let rig = Rig::new().await;
+    // A profile that any adapter can use.
+    rig.fake.store(support::automatic("free", ""));
+    rig.fake.activate("free", "aaeth2");
+    rig.good(&["disconnect", "aaeth2", "--no-guard"]).await;
+    rig.fake.activate("free", "aaeth1");
+    assert!(!rig.fake.state().device("aaeth2").autoconnect);
+    let used = ["use", "free", "-i", "aaeth2", "--no-guard"];
+    rig.good(&used).await;
+    let files = rig.stored();
+    let file = files.last().unwrap().to_str().unwrap();
+    let restore = ["profiles", "restore", "--last", "--no-guard"];
+    let shown = rig.good(&restore).await;
+    let diff = rig.good(&["profiles", "diff", file]).await;
+    assert_eq!(rig.fake.active("aaeth1").as_deref(), Some("free"));
+    assert!(shown.contains("The profiles are as they were."), "{shown}");
+    assert_eq!(diff, "No differences.\n", "{shown}");
+    assert!(!rig.fake.state().device("aaeth2").autoconnect);
+}
+
 #[tokio::test]
 async fn what_could_not_be_undone_ends_a_command() {
     // Something else configured the first adapter, which cannot be put back.
@@ -786,6 +1333,33 @@ async fn what_could_not_be_undone_ends_a_command() {
     assert_eq!(outcomes(&json), ["undone"], "{json}");
     assert_eq!(json["steps"][0]["complete"], false);
     assert_eq!(rig.fake.active("wlan0"), None);
+}
+
+#[tokio::test]
+async fn what_cannot_be_compared_is_said() {
+    let rig = Rig::new().await;
+    rig.fake.store(support::automatic("spare", "aaeth2"));
+    let note = "NetworkManager does not use the profile \"spare\" by itself until it is used on purpose, a cable is \
+                plugged in for it, or NetworkManager restarts";
+    let arguments = rig.guarded(&["use", "spare"]);
+    let shown = rig.bad(&arguments).await;
+    let wanted = format!(
+        "Everything that can be compared is as it was.\nThis can be different from before: {note}.\n"
+    );
+    assert!(shown.ends_with(&wanted), "{shown}");
+    let (_, json) = rig.json(&arguments).await;
+    let step = &json["steps"][0];
+    assert_eq!(step["complete"], true, "{json}");
+    assert_eq!(step["notes"], serde_json::json!([note]));
+    // There is nothing that a restore could take back.
+    assert_eq!(rig.stored(), [""; 0].map(PathBuf::from));
+    // It does not keep the next step from being made.
+    rig.fake.make_generated("spare");
+    rig.fake.state().device("aaeth1").active = None;
+    let (_, json) = rig.json(&rig.guarded(&["apply"])).await;
+    assert_eq!(outcomes(&json), ["undone", "undone"], "{json}");
+    let notes = json["steps"][0]["notes"].as_array().unwrap();
+    assert!(text(&notes[0]).contains("\"Wired connection 1\""), "{json}");
 }
 
 #[tokio::test]
@@ -1092,6 +1666,32 @@ async fn profiles_are_deleted_when_asked_to() {
     assert_eq!(shown, "\"home\" is deleted.\n");
     assert_eq!(rig.fake.calls(), ["delete home"]);
     assert_eq!(rig.stored().len(), 1);
+}
+
+#[tokio::test]
+async fn deleting_what_can_hide_a_profile_on_disk_warns_too() {
+    let hidden =
+        "It can hide another version on disk, which is deleted too. Netplan rewrites all files";
+    for (in_memory, generated, warned) in [(true, false, true), (true, true, false)] {
+        let rig = Rig::new().await;
+        {
+            let mut state = rig.fake.state();
+            let home = state.named("home");
+            (home.in_memory, home.generated) = (in_memory, generated);
+            if generated {
+                home.disk = None;
+            }
+        }
+        let error = rig.bad(&["profiles", "delete", "home"]).await;
+        assert_eq!(error.contains(hidden), warned, "{error}");
+        rig.good(&["profiles", "delete", "home", "--yes"]).await;
+        assert_eq!(rig.fake.state().netplan_rewrites > 0, warned);
+    }
+    // It is not hidden, and known to be there.
+    let rig = Rig::new().await;
+    let error = rig.bad(&["profiles", "delete", "home"]).await;
+    assert!(!error.contains("hide"), "{error}");
+    assert!(error.contains("Netplan rewrites all files"), "{error}");
 }
 
 #[tokio::test]

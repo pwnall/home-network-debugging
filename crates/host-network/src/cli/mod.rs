@@ -198,7 +198,7 @@ enum WifiCommand {
         #[arg(long)]
         network: Option<String>,
     },
-    /// Uses a network of the configuration file
+    /// Uses a network of the configuration file, also after a restart
     #[command(after_help = CHANGE_EXIT_CODES)]
     Use {
         /// The network, by name or role, such as `wifi` or `backup-wifi`
@@ -237,7 +237,7 @@ enum ProfilesCommand {
         /// The newer file. Otherwise the present profiles
         after: Option<PathBuf>,
     },
-    /// Goes back to the profiles in a file
+    /// Goes back to the profiles in a file. Passwords are not in it
     #[command(after_help = CHANGE_EXIT_CODES)]
     Restore {
         /// The file. Every command that changes something stores the profiles before it, and `--last` names the

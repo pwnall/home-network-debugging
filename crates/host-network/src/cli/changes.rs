@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use anyhow::{Result, bail};
 use host_network::effect::Expectation;
 use host_network::kernel::Kernel;
-use host_network::layout::{Plan, Port};
+use host_network::layout::{Plan, Port, WifiNetwork};
 use host_network::manager::{ActiveProfile, Device, DeviceState, Profile, Storage};
 use host_network::snapshot::SnapshotDiff;
 use host_network::{Change, Error, Manager, Settings, Snapshot};
@@ -73,7 +73,7 @@ pub async fn run(context: &Context, command: Command) -> Result<ExitCode> {
                     None if last => newest_file(&state_directory()?)?,
                     None => bail!("there is no file to restore"),
                 };
-                restore(session, &file).await
+                restore(session, &file, last).await
             })
             .await
         }
@@ -346,19 +346,33 @@ impl Step {
 async fn set(session: &mut Session<'_>, profile: Profile, assignments: &[String]) -> Result<()> {
     let mut settings = profile.settings.clone();
     assign(&mut settings, assignments)?;
-    if profile.settings.diff(&settings).is_empty() {
+    let same = profile.settings.diff(&settings).is_empty();
+    if same {
         session.note(format!("{:?} has these settings already.", profile.id));
-        return Ok(());
     }
-    let mut what = format!("change {:?}", profile.id);
-    if profile.storage() == Storage::Disk {
-        what = format!("{what}, and store it on disk, so that the change outlives a restart");
-    }
-    let change = Change::Update {
-        storage: profile.storage(),
-        profile: Box::new(profile),
-        settings,
-        activate_on: None,
+    let id = &profile.id;
+    let what = match (same, profile.storage()) {
+        (true, _) if !profile.is_not_stored() => return Ok(()),
+        (true, _) => format!("store {id:?} on disk, so that it outlives a restart"),
+        (false, Storage::Disk) => {
+            format!("change {id:?}, and store it on disk, so that the change outlives a restart")
+        }
+        (false, _) => format!("change {id:?}"),
+    };
+    let storage = profile.storage();
+    let profile = Box::new(profile);
+    let change = match same {
+        true => Change::Store {
+            profile,
+            settings,
+            storage,
+        },
+        false => Change::Update {
+            profile,
+            settings,
+            storage,
+            activate_on: None,
+        },
     };
     session.make(Wanted::new(what, change)).await?;
     Ok(())
@@ -471,26 +485,82 @@ async fn use_network(session: &mut Session<'_>, name: &str) -> Result<()> {
         })
         // There can be several, and only one of them may have the right password.
         .max_by_key(|profile| (is_up(profile), profile.preference()));
-    let change = match known {
-        Some(profile) if is_up(&profile) => {
-            session.note(format!("{} is in use already.", network.role));
-            return Ok(());
-        }
-        Some(profile) => Change::Activate {
-            profile: Box::new(profile),
-            interface: interface.clone(),
+    let in_use = known.as_ref().is_some_and(is_up);
+    if in_use {
+        session.note(format!("{} is in use already.", network.role));
+    }
+    let wanted = match known {
+        Some(profile) => known_network(&network.role, profile, interface, in_use)?,
+        None => Some(new_network(network, interface)?),
+    };
+    if let Some(wanted) = wanted {
+        session.make(wanted).await?;
+    }
+    Ok(())
+}
+
+/// Uses a WiFi network that there is a profile for, also after a restart. If it is in use, it is not interrupted.
+fn known_network(
+    role: &str,
+    profile: Profile,
+    interface: String,
+    in_use: bool,
+) -> Result<Option<Wanted>> {
+    let whose = match in_use {
+        true => format!("the profile of the network {role}"),
+        false => "its profile".to_owned(),
+    };
+    let mut steps = Vec::new();
+    if !in_use {
+        steps.push(format!("use the network {role} on {interface}"));
+    }
+    if profile.is_not_stored() {
+        steps.push(format!("store {whose} on disk"));
+    }
+    let mut settings = profile.settings.clone();
+    // A change that was undone can have left it so.
+    if !settings.autoconnect() && !profile.is_passing() {
+        settings.set("connection.autoconnect", "")?;
+        steps.push(format!("let NetworkManager use {whose} by itself"));
+    }
+    let as_it_is = settings == profile.settings && !profile.is_not_stored();
+    let storage = profile.storage();
+    let profile = Box::new(profile);
+    let change = match (in_use, as_it_is) {
+        (true, true) => return Ok(None),
+        (true, false) => Change::Store {
+            profile,
+            settings,
+            storage,
         },
-        None => Change::Add {
-            settings: Settings::wifi(&network.role, &network.ssid, &network.password)?,
-            storage: Storage::Disk,
-            activate_on: Some(interface.clone()),
+        (false, true) => Change::Activate { profile, interface },
+        (false, false) => Change::Update {
+            profile,
+            settings,
+            storage,
+            activate_on: Some(interface),
         },
     };
-    let what = format!("use the network {} on {interface}", network.role);
+    Ok(Some(Wanted::new(steps.join(", and "), change)))
+}
+
+/// Uses a WiFi network that there is no profile for.
+fn new_network(network: &WifiNetwork, interface: String) -> Result<Wanted> {
+    let WifiNetwork {
+        role,
+        ssid,
+        password,
+    } = network;
+    let what = format!("use the network {role} on {interface}");
+    let change = Change::Add {
+        settings: Settings::wifi(role, ssid, password)?,
+        storage: Storage::Disk,
+        activate_on: Some(interface),
+    };
     let mut wanted = Wanted::new(what, change);
+    // All of it is new.
     wanted.diffs.clear();
-    session.make(wanted).await?;
-    Ok(())
+    Ok(wanted)
 }
 
 async fn profiles(
@@ -537,19 +607,13 @@ async fn delete(session: &mut Session<'_>, name: &str, yes: bool) -> Result<()> 
     let manager = session.manager;
     let profile = find_named(session.context, manager, name).await?;
     ensure_not_another(session, &profile, name).await?;
-    let netplan = match profile.uses_netplan() {
-        true => {
-            ". Netplan rewrites all files in /etc/netplan then: comments get lost, and files go away whose contents \
-             other files have too"
-        }
-        false => "",
-    };
     if !yes {
+        let netplan = netplan_warning(&profile);
         bail!("this deletes {:?}{netplan}. Add --yes to do it", profile.id);
     }
     // A guard may be watching it.
     session.lock()?;
-    session.remember().await?;
+    session.remember(None).await?;
     let result = manager.delete(&profile).await;
     let done = result.is_ok();
     // It can be gone even if that was not answered.
@@ -559,6 +623,19 @@ async fn delete(session: &mut Session<'_>, name: &str, yes: bool) -> Result<()> 
         session.note(format!("{:?} is deleted.", profile.id));
     }
     Ok(())
+}
+
+/// What netplan can do when a profile is deleted.
+fn netplan_warning(profile: &Profile) -> String {
+    let hidden = match (profile.uses_netplan(), profile.can_hide_another()) {
+        (true, _) => "",
+        (_, true) => ". It can hide another version on disk, which is deleted too",
+        _ => return String::new(),
+    };
+    format!(
+        "{hidden}. Netplan rewrites all files in /etc/netplan then: comments get lost, and files go away whose \
+         contents other files have too"
+    )
 }
 
 /// Fails if a name is that of a profile and the role of an adapter that uses another one.
@@ -582,22 +659,18 @@ async fn ensure_not_another(session: &Session<'_>, profile: &Profile, name: &str
     }
 }
 
-async fn restore(session: &mut Session<'_>, file: &Path) -> Result<()> {
+/// Goes back to the profiles in a file. `last` is whether it is that of the last command.
+async fn restore(session: &mut Session<'_>, file: &Path, last: bool) -> Result<()> {
     let snapshot = read_snapshot(file)?;
     let taken = date_and_time(snapshot.taken);
     session.note(format!("{} has the profiles of {taken}.", file.display()));
+    // Commands after another one can have changed more.
+    let passwords = match last && snapshot.secrets_of.is_some() {
+        true => "",
+        false => " Passwords were not compared.",
+    };
     if session.args.dry_run {
-        let (changes, problems) = snapshot.plan(session.manager).await?;
-        if changes.is_empty() {
-            session.note("There is nothing to change.");
-        }
-        for change in changes {
-            session.make(Wanted::new(describe(&change), change)).await?;
-        }
-        for problem in problems {
-            session.problem(format!("Cannot be restored: {problem}."));
-        }
-        return Ok(());
+        return plan_restore(session, &snapshot, passwords).await;
     }
     // One change can make others unnecessary. Each of them is tried once, in case it does not stick.
     let mut tried = BTreeSet::new();
@@ -621,36 +694,63 @@ async fn restore(session: &mut Session<'_>, file: &Path) -> Result<()> {
     for change in &left {
         session.problem(format!("Still to do: {}.", describe(change)));
     }
-    if !left.is_empty() || !problems.is_empty() {
-        return Ok(());
-    }
-    let later = later_profiles(&snapshot, &Snapshot::take(session.manager).await?);
-    if later.is_empty() {
-        session.note("The profiles are as they were.");
-    } else {
-        session.note(format!(
-            "These profiles came later, and are still there: {}. Everything else is as it was.",
-            later.join(", ")
-        ));
+    if left.is_empty() && problems.is_empty() {
+        conclude(session, &snapshot, passwords).await?;
     }
     Ok(())
 }
 
-/// The names of the profiles that came later.
-fn later_profiles(before: &Snapshot, after: &Snapshot) -> Vec<String> {
-    let diffs = before.diff(after).into_iter();
-    diffs
-        .filter_map(|diff| match diff {
-            SnapshotDiff::Added { profile } => Some(format!("{profile:?}")),
-            _ => None,
-        })
-        .collect()
+/// Says what going back to a snapshot would change.
+async fn plan_restore(
+    session: &mut Session<'_>,
+    snapshot: &Snapshot,
+    passwords: &str,
+) -> Result<()> {
+    let (changes, problems) = snapshot.plan(session.manager).await?;
+    if changes.is_empty() && problems.is_empty() {
+        session.note(format!("There is nothing to change.{passwords}"));
+    }
+    for change in changes {
+        session.make(Wanted::new(describe(&change), change)).await?;
+    }
+    for problem in problems {
+        session.problem(format!("Cannot be restored: {problem}."));
+    }
+    Ok(())
+}
+
+/// Says that all is as it was, if that is so.
+async fn conclude(session: &mut Session<'_>, snapshot: &Snapshot, passwords: &str) -> Result<()> {
+    let now = Snapshot::take(session.manager).await?;
+    let (mut later, mut others) = (Vec::new(), Vec::new());
+    for diff in snapshot.diff(&now) {
+        match diff {
+            SnapshotDiff::Added { profile } => later.push(format!("{profile:?}")),
+            diff => others.push(print::snapshot_diff(&diff).join(" ")),
+        }
+    }
+    for other in &others {
+        session.problem(format!("Not restored: {other}."));
+    }
+    if !others.is_empty() {
+        return Ok(());
+    }
+    session.note(match later.is_empty() {
+        true => format!("The profiles are as they were.{passwords}"),
+        false => format!(
+            "These profiles came later, and are still there: {}. Everything else is as it was.{passwords}",
+            later.join(", ")
+        ),
+    });
+    Ok(())
 }
 
 /// What tells a change from others. Several profiles can have the same name.
 fn identity(change: &Change) -> String {
     let uuid = match change {
-        Change::Update { profile, .. } | Change::Activate { profile, .. } => Some(&*profile.uuid),
+        Change::Update { profile, .. }
+        | Change::Store { profile, .. }
+        | Change::Activate { profile, .. } => Some(&*profile.uuid),
         Change::Add { settings, .. } => settings.uuid(),
         Change::Reapply { .. } | Change::Disconnect { .. } => None,
     };
@@ -662,23 +762,26 @@ fn describe(change: &Change) -> String {
         Some(interface) => format!(" and use it on {interface}"),
         None => String::new(),
     };
+    let store = |profile: &Profile, settings: &Settings, storage: &Storage| {
+        let same = profile.settings.diff(settings).is_empty();
+        match storage {
+            Storage::Disk if same => format!("store {:?} on disk", profile.id),
+            Storage::Memory if same => format!("keep {:?} only in memory", profile.id),
+            _ => format!("change {:?}", profile.id),
+        }
+    };
     match change {
         Change::Update {
             profile,
             settings,
             storage,
             activate_on,
-        } => {
-            let same = profile.settings.diff(settings).is_empty();
-            let what = match storage {
-                Storage::Disk if same => format!("store {:?} on disk", profile.id),
-                Storage::Memory if same => {
-                    format!("keep {:?} only in memory", profile.id)
-                }
-                _ => format!("change {:?}", profile.id),
-            };
-            format!("{what}{}", on(activate_on))
-        }
+        } => format!("{}{}", store(profile, settings, storage), on(activate_on)),
+        Change::Store {
+            profile,
+            settings,
+            storage,
+        } => store(profile, settings, storage),
         Change::Add {
             settings,
             activate_on,
@@ -695,7 +798,7 @@ fn describe(change: &Change) -> String {
         } => {
             let then = match autoconnect {
                 true => ", and let NetworkManager use it by itself",
-                false => "",
+                false => ", and keep NetworkManager from using it by itself",
             };
             format!("take {interface} down{then}")
         }
