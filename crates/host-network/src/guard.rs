@@ -201,13 +201,15 @@ impl Change {
         }
     }
 
-    /// Whether a profile that only is in memory is moved to disk. If NetworkManager did not make it by itself,
-    /// there can be another version of it on disk, which cannot be put back. So that is done at last.
-    fn moves_to_disk(&self) -> bool {
+    /// Whether a profile gets to disk that was not there. That is done at last, as it cannot be undone well: there
+    /// can be another version of the profile on disk, and netplan rewrites all of its files if one profile is
+    /// deleted there.
+    const fn moves_to_disk(&self) -> bool {
         match self {
             Self::Update {
                 profile, storage, ..
-            } => *storage == Storage::Disk && profile.in_memory && !profile.generated,
+            } => matches!(storage, Storage::Disk) && profile.in_memory,
+            Self::Add { storage, .. } => matches!(storage, Storage::Disk | Storage::Keep),
             _ => false,
         }
     }
@@ -339,7 +341,11 @@ impl Manager {
                 activate_on,
             } => {
                 let for_later = activate_on.is_none();
-                let added = self.request_addition(settings, *storage, for_later).await;
+                let storage = match change.moves_to_disk() {
+                    true => Storage::Memory,
+                    false => *storage,
+                };
+                let added = self.request_addition(settings, storage, for_later).await;
                 let added = record.noting_stored(added)?;
                 let added = self.added(added, settings).await?;
                 verify_stored(settings, &added, &Settings::new())?;

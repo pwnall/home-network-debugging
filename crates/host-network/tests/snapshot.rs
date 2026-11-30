@@ -166,7 +166,6 @@ async fn what_others_made_is_left_alone() {
             uuid,
             id: name.to_owned(),
             in_memory: true,
-            generated: false,
             settings,
         });
     }
@@ -228,11 +227,10 @@ async fn changed_profiles_are_used_again_in_one_step() {
 }
 
 #[tokio::test]
-async fn generated_profiles_do_not_stay_on_disk() {
+async fn the_settings_of_generated_profiles_are_restored() {
     let fake = Fake::new();
     let manager = fake.manager().await;
     fake.make_generated("Wired connection 1");
-    let before = fingerprint(&fake);
     let snapshot = Snapshot::take(&manager).await.unwrap();
     let profile = manager.profile("Wired connection 1").await.unwrap();
     let mut settings = profile.settings.clone();
@@ -245,8 +243,15 @@ async fn generated_profiles_do_not_stay_on_disk() {
     };
     manager.change(&change).await.unwrap();
     assert!(fake.state().named("Wired connection 1").disk.is_some());
-    assert_eq!(restore(&manager, &snapshot).await, [""; 0]);
-    assert_eq!(fingerprint(&fake), before);
+    let problems = restore(&manager, &snapshot).await;
+    let problem = "\"Wired connection 1\" was only in memory, and is on disk now";
+    assert_eq!(problems, [problem]);
+    // The file stays, as netplan would rewrite all of its files. It has the old settings.
+    let saved = &snapshot.profiles.iter();
+    let saved = saved.clone().find(|one| one.id == "Wired connection 1");
+    let disk = fake.state().named("Wired connection 1").disk.clone();
+    assert_eq!(disk.as_ref(), saved.map(|saved| &saved.settings));
+    assert_eq!(fake.state().netplan_rewrites, 0);
 
     // A profile that was on disk goes back there.
     let snapshot = {
@@ -323,21 +328,18 @@ async fn where_profiles_were_is_restored_without_other_changes() {
     };
     // NetworkManager made it, and it was stored on disk.
     fake.make_generated(id);
-    let before = fingerprint(&fake);
     let generated = Snapshot::take(&manager).await.unwrap();
     store(Storage::Disk).await;
+    let problem = format!("{id:?} was only in memory, and is on disk now");
     assert_eq!(
         plan(&manager, &generated).await,
-        (vec![format!("update {id} None MemoryOnly")], vec![])
+        (vec![], vec![problem.clone()])
     );
-    assert_eq!(restore(&manager, &generated).await, [""; 0]);
-    assert_eq!(fingerprint(&fake), before);
 
     // It was on disk, and is only in memory now.
-    store(Storage::Disk).await;
     let before = fingerprint(&fake);
     let on_disk = Snapshot::take(&manager).await.unwrap();
-    store(Storage::MemoryOnly).await;
+    store(Storage::Memory).await;
     assert_eq!(
         plan(&manager, &on_disk).await.0,
         [format!("update {id} None Disk")]
@@ -353,8 +355,10 @@ async fn where_profiles_were_is_restored_without_other_changes() {
         }
         let in_memory = Snapshot::take(&manager).await.unwrap();
         store(Storage::Disk).await;
-        let problem = format!("{id:?} was only in memory, and is on disk now");
-        assert_eq!(plan(&manager, &in_memory).await, (vec![], vec![problem]));
+        assert_eq!(
+            plan(&manager, &in_memory).await,
+            (vec![], vec![problem.clone()])
+        );
         let now = Snapshot::take(&manager).await.unwrap();
         assert_eq!(in_memory.diff(&now).len(), 1);
     }

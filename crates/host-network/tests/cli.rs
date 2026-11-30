@@ -140,6 +140,10 @@ async fn mistakes_change_nothing() {
         (&["wifi", "use", "nothing"], "no WiFi network"),
         (&["wifi", "off"], "--yes"),
         (&["profiles", "delete", "home"], "--yes"),
+        (
+            &["profiles", "delete", "home"],
+            "Netplan rewrites all files",
+        ),
         (&["profiles", "restore", "--last"], "no change was made yet"),
     ] {
         let error = rig.bad(arguments).await;
@@ -453,7 +457,13 @@ async fn networks_are_joined_with_the_adapter_that_is_in_use() {
     rig.fake.store(other);
     rig.fake.activate("other", "wlan1");
     rig.good(&["wifi", "use", "wifi", "--no-guard"]).await;
-    assert_eq!(rig.fake.calls(), ["add wifi", "activate wifi on wlan1"]);
+    // The password gets to disk too.
+    let calls = rig.fake.calls();
+    assert_eq!(calls, ["add wifi", "activate wifi on wlan1", "update wifi"]);
+    let mut state = rig.fake.state();
+    let profile = state.named("wifi");
+    assert!(!profile.in_memory && profile.settings.has_secrets());
+    assert_eq!(profile.disk.as_ref(), Some(&profile.settings));
 }
 
 #[tokio::test]
@@ -465,8 +475,13 @@ async fn networks_with_spaces_are_joined_once() {
         rig.good(&["wifi", "use", "backup-wifi", "--no-guard"])
             .await;
     }
-    let calls = rig.fake.calls();
-    assert_eq!(calls, ["add backup-wifi", "activate backup-wifi on wlan0"]);
+    let name = "backup-wifi";
+    let calls = [
+        format!("add {name}"),
+        format!("activate {name} on wlan0"),
+        format!("update {name}"),
+    ];
+    assert_eq!(rig.fake.calls(), calls);
 }
 
 #[tokio::test]
@@ -715,23 +730,15 @@ async fn where_profiles_are_stored_is_shown_and_put_back() {
             "Wired connection 1: is on disk, and was only in memory\n"
         );
         let restore = ["profiles", "restore", "--last", "--no-guard"];
-        if generated {
-            let shown = rig.good(&restore).await;
-            assert!(
-                shown.contains("keep \"Wired connection 1\" only in memory"),
-                "{shown}"
-            );
-            assert!(shown.contains("The profiles are as they were."), "{shown}");
-        } else {
-            let shown = rig.bad(&restore).await;
-            assert!(
-                shown.contains("was only in memory, and is on disk now"),
-                "{shown}"
-            );
-            assert!(!shown.contains("as they were"), "{shown}");
-        }
+        let shown = rig.bad(&restore).await;
+        assert!(
+            shown.contains("was only in memory, and is on disk now"),
+            "{shown}"
+        );
+        assert!(!shown.contains("as they were"), "{shown}");
         let mut state = rig.fake.state();
-        assert_eq!(state.named(id).disk.is_none(), generated);
+        assert!(state.named(id).disk.is_some());
+        assert_eq!(state.netplan_rewrites, 0);
     }
 }
 

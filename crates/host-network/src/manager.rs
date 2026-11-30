@@ -43,7 +43,6 @@ const POLL: Duration = Duration::from_millis(100);
 
 const TO_DISK: u32 = 0x1;
 const IN_MEMORY: u32 = 0x2;
-const IN_MEMORY_ONLY: u32 = 0x8;
 const BLOCK_AUTOCONNECT: u32 = 0x20;
 
 const UNSAVED: u32 = 0x1;
@@ -197,8 +196,6 @@ pub enum Storage {
     /// Only in memory, until the computer restarts or the profile is deleted. What is on disk stays there, and
     /// is used again after a restart.
     Memory,
-    /// Only in memory. What is on disk is deleted.
-    MemoryOnly,
 }
 
 /// How a changed profile reached its adapter.
@@ -612,7 +609,7 @@ impl Manager {
         let what = || format!("store the profile {:?}", settings.id().unwrap_or_default());
         let flags = match storage {
             Storage::Keep | Storage::Disk => TO_DISK,
-            Storage::Memory | Storage::MemoryOnly => IN_MEMORY,
+            Storage::Memory => IN_MEMORY,
         } | match for_later {
             // NetworkManager uses it by itself if its settings say so.
             true => 0,
@@ -680,6 +677,8 @@ impl Manager {
     }
 
     /// Deletes a profile. Adapters that use it go down.
+    ///
+    /// On Ubuntu, netplan rewrites all of its files then, if the profile was on disk ([`Profile::uses_netplan`]).
     pub async fn delete(&self, profile: &Profile) -> Result<()> {
         let what = format!("delete the profile {:?}", profile.id);
         self.call(&profile.path, PROFILE_INTERFACE, "Delete", what, &())
@@ -949,12 +948,21 @@ impl Storage {
             Self::Keep => 0,
             Self::Disk => TO_DISK,
             Self::Memory => IN_MEMORY,
-            Self::MemoryOnly => IN_MEMORY_ONLY,
         }
     }
 }
 
 impl Profile {
+    /// Whether the profile is stored in a file of netplan. If it is deleted there, netplan reads all of its files
+    /// and writes them again: without comments, without files that define nothing that others do not define
+    /// too, and with their contents in these others.
+    #[must_use]
+    pub fn uses_netplan(&self) -> bool {
+        let file = self.file.as_deref().unwrap_or_default();
+        let name = file.rsplit('/').next().unwrap_or_default();
+        !self.in_memory && name.starts_with("netplan-")
+    }
+
     /// Where the profile should be stored when it is changed on purpose: on disk, as the change would be lost at
     /// a restart otherwise.
     #[must_use]

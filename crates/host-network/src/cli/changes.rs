@@ -537,8 +537,15 @@ async fn delete(session: &mut Session<'_>, name: &str, yes: bool) -> Result<()> 
     let manager = session.manager;
     let profile = find_named(session.context, manager, name).await?;
     ensure_not_another(session, &profile, name).await?;
+    let netplan = match profile.uses_netplan() {
+        true => {
+            ". Netplan rewrites all files in /etc/netplan then: comments get lost, and files go away whose contents \
+             other files have too"
+        }
+        false => "",
+    };
     if !yes {
-        bail!("this deletes {:?}. Add --yes to do it", profile.id);
+        bail!("this deletes {:?}{netplan}. Add --yes to do it", profile.id);
     }
     // A guard may be watching it.
     session.lock()?;
@@ -665,7 +672,7 @@ fn describe(change: &Change) -> String {
             let same = profile.settings.diff(settings).is_empty();
             let what = match storage {
                 Storage::Disk if same => format!("store {:?} on disk", profile.id),
-                Storage::Memory | Storage::MemoryOnly if same => {
+                Storage::Memory if same => {
                     format!("keep {:?} only in memory", profile.id)
                 }
                 _ => format!("change {:?}", profile.id),

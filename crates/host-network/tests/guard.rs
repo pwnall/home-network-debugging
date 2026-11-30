@@ -111,7 +111,8 @@ fn fingerprint(fake: &Fake) -> String {
         .iter()
         .map(|profile| (&profile.settings, profile.in_memory, &profile.disk))
         .collect();
-    format!("{profiles:?} {}", adapters(&state))
+    let rewrites = state.netplan_rewrites;
+    format!("{profiles:?} {} {rewrites}", adapters(&state))
 }
 
 /// What adapters use.
@@ -1223,6 +1224,46 @@ async fn undone_settings_do_not_stay_on_disk() {
         profile.disk.as_ref().unwrap().addresses(),
         [cidr("192.0.2.2/24")]
     );
+}
+
+#[tokio::test]
+async fn what_is_added_only_gets_to_disk_at_last() {
+    // Netplan rewrites all of its files if a profile is deleted there.
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    let settings = Settings::wifi("new", "another network", "the new password").unwrap();
+    let change = Change::Add {
+        settings,
+        storage: Storage::Disk,
+        activate_on: Some("wlan0".to_owned()),
+    };
+    bad_for(&manager, &change, Duration::from_secs(60), || {
+        assert_eq!(fake.state().named("new").disk, None);
+    })
+    .await
+    .1
+    .unwrap();
+    assert_eq!(fake.state().netplan_rewrites, 0);
+
+    kept(good(&manager, &change).await);
+    let mut state = fake.state();
+    let profile = state.named("new");
+    assert!(!profile.in_memory && profile.settings.has_secrets());
+    assert_eq!(profile.disk.as_ref(), Some(&profile.settings));
+}
+
+#[tokio::test]
+async fn what_is_added_to_memory_stays_there() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    let mut change = addition();
+    let Change::Add { storage, .. } = &mut change else {
+        panic!("{change:?}");
+    };
+    *storage = Storage::Memory;
+    kept(good(&manager, &change).await);
+    assert!(fake.state().named("new").in_memory);
+    assert_eq!(fake.state().named("new").disk, None);
 }
 
 #[tokio::test]

@@ -46,7 +46,9 @@ fix what cannot be reached any more. `crates/att-bgw320-config/README.md` and
 2. **Never run a command that can change a device just to see whether its arguments parse.** Use a unit test,
    or a fake device on the loopback interface.
 3. **Save all settings first**, and compare them afterwards from a new session. Do not trust a device's
-   "saved" message, nor the session that made the change.
+   "saved" message, nor the session that made the change. Compare more than what the test is about, also after
+   tests that should be harmless: one that only touched its own profile made other software rewrite files of the
+   system (`crates/host-network/README.md`).
 4. **Put the old value back before judging the result** of a test.
 5. **Guard risky changes** with something that runs locally and undoes them when the connection fails, and
    that does not need the Internet. Run it in the background. Test that it survives what it is for: no

@@ -165,9 +165,6 @@ async fn profiles_stay_where_they_are_unless_told() {
         (Storage::Memory, true, true),
         (Storage::Keep, true, true),
         (Storage::Disk, false, true),
-        (Storage::MemoryOnly, true, false),
-        (Storage::Keep, true, false),
-        (Storage::Disk, false, true),
     ] {
         let profile = manager.profile("home").await.unwrap();
         let updated = manager.update(&profile, &profile.settings, storage).await;

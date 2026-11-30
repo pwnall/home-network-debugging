@@ -39,9 +39,6 @@ pub struct SavedProfile {
     pub id: String,
     /// Whether it was only in memory.
     pub in_memory: bool,
-    /// Whether NetworkManager made it by itself. Older files do not say that.
-    #[serde(default)]
-    pub generated: bool,
     /// Its settings.
     pub settings: Settings,
 }
@@ -107,7 +104,6 @@ impl Snapshot {
                 uuid: profile.uuid,
                 id: profile.id,
                 in_memory: profile.in_memory,
-                generated: profile.generated,
                 settings,
             });
         }
@@ -270,16 +266,15 @@ impl SavedProfile {
     /// Where the profile should be stored.
     const fn storage(&self, now: &Profile) -> Storage {
         match (self.in_memory, now.in_memory) {
-            // NetworkManager makes it anew after a restart.
-            (true, false) if self.generated => Storage::MemoryOnly,
             (false, true) => Storage::Disk,
             _ => Storage::Keep,
         }
     }
 
-    /// Whether the profile cannot go back to where it was. It may have hidden another version on disk.
+    /// Whether the profile cannot go back to where it was. It may have hidden another version on disk, and
+    /// netplan would rewrite all of its files.
     const fn stays_on_disk(&self, now: &Profile) -> bool {
-        self.in_memory && !now.in_memory && !self.generated
+        self.in_memory && !now.in_memory
     }
 
     /// What has to be changed in the profile. `None` if nothing has to.
@@ -443,7 +438,6 @@ mod tests {
             uuid: uuid.to_owned(),
             id: format!("profile {uuid}"),
             in_memory: false,
-            generated: false,
             settings,
         }
     }
@@ -558,7 +552,7 @@ mod tests {
             "active": {}
         }"#;
         let snapshot: Snapshot = serde_json::from_str(text).unwrap();
-        assert!(snapshot.down.is_empty() && !snapshot.profiles[0].generated);
+        assert!(snapshot.down.is_empty() && snapshot.profiles.len() == 1);
         assert_eq!(snapshot.usable, None);
     }
 

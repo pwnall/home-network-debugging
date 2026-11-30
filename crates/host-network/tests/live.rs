@@ -2,8 +2,8 @@
 //!
 //! * `just host-test-read` only reads.
 //! * `just host-test-write` makes changes to an adapter that only exists for the test. NetworkManager makes
-//!   it, and keeps its profile in memory. The profile is on disk for moments, with the same name, and without
-//!   being used by itself. The next run removes what one that was killed left behind.
+//!   it, and keeps its profile in memory. The next run removes what one that was killed left behind. Nothing
+//!   must get to disk: deleting it there makes netplan rewrite all of its files.
 //!
 //! The README has the strategy. These tests never touch a real adapter.
 
@@ -25,12 +25,17 @@ use tokio::sync::oneshot;
 const PROFILE: &str = "zz-test";
 const ADAPTER: &str = "zztest0";
 
-/// The names of the files that profiles are stored in on Ubuntu.
+/// The files that profiles are stored in on Ubuntu, with their sizes and when they were written.
 fn files() -> BTreeSet<String> {
     let entries = std::fs::read_dir("/etc/netplan").into_iter().flatten();
     entries
         .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let metadata = entry.metadata().unwrap();
+            let (length, modified) = (metadata.len(), metadata.modified().unwrap());
+            format!("{name} {length} {modified:?}")
+        })
         .collect()
 }
 
@@ -223,7 +228,7 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
     )?;
 
     for stop in [false, true] {
-        // The second one is only moved to disk if it is kept.
+        // The second one would only be moved to disk if it was kept.
         for storage in [Storage::Keep, Storage::Disk] {
             let current = manager.profile(PROFILE).await.map_err(text)?;
             let change = update(&current, storage, "192.0.2.2/24")?;
@@ -232,7 +237,6 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
         let change = temporary("192.0.2.2/24", manager).await?;
         undone(manager, &change, stop).await?;
     }
-    moved_to_disk_and_back(manager).await?;
 
     // An adapter that cannot come up.
     manager.disconnect(ADAPTER).await.map_err(text)?;
@@ -320,29 +324,4 @@ async fn undone(manager: &Manager, change: &Change, stop: bool) -> Result<(), St
     )?;
     let now = everything(manager).await;
     check(now == before, "something else is not as it was")
-}
-
-/// A profile that is moved to disk, and back to memory. The file must not stay.
-async fn moved_to_disk_and_back(manager: &Manager) -> Result<(), String> {
-    let before = files();
-    let current = manager.profile(PROFILE).await.map_err(text)?;
-    let change = update(&current, Storage::Disk, "192.0.2.3/25")?;
-    manager.change(&change).await.map_err(text)?;
-    let on_disk = manager.profile(PROFILE).await.map_err(text)?;
-    check(!on_disk.in_memory, "it was not moved to disk")?;
-    let back = manager
-        .update(&on_disk, &current.settings, Storage::MemoryOnly)
-        .await
-        .map_err(text)?;
-    check(back.in_memory, "it was not moved to memory")?;
-    check(
-        back.settings.diff(&current.settings).is_empty(),
-        "the settings were not put back",
-    )?;
-    check(files() == before, "there is another file")?;
-    manager.apply(&back).await.map_err(text)?;
-    check(
-        eventually(|| kernel_has("192.0.2.3")).await,
-        "there is no address any more",
-    )
 }

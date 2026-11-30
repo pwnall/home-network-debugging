@@ -515,8 +515,8 @@ impl<'a> Undo<'a> {
             secrets = false;
         }
         let storage = match (old.in_memory, now.in_memory) {
-            (true, false) if old.generated => Storage::MemoryOnly,
             (false, true) => Storage::Disk,
+            // Netplan would rewrite all of its files.
             (true, false) => {
                 self.lose(format!("the profile {:?} is on disk now", old.id));
                 Storage::Keep

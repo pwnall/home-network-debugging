@@ -158,8 +158,8 @@ was to be undone.
     are gone then, and cannot be put back either. It makes a new profile for an adapter that something else
     configured, and leaves adapters alone whose profile this user may not read.
 *   `profiles restore` takes adapters down that were down, and lets NetworkManager use them by itself if it could.
-    It also puts profiles back on disk, or in memory if NetworkManager had made them. Others that only were in
-    memory stay on disk, which it says. Older files do not have all of this.
+    It also puts profiles back on disk. Those that only were in memory stay on disk, which it says. Older files do
+    not have all of this.
 
 ## Things to Know
 
@@ -180,11 +180,17 @@ was to be undone.
 *   **On Ubuntu, profiles end up in `/etc/netplan`,** also those that are made here. A profile called
     `Wired connection N` with the priority -999 was made by NetworkManager for a cable without a profile, and is
     only in memory. It becomes a stored one with the first change that is kept, by `apply` or by `set`. If a change
-    is undone, it goes back to memory, but NetworkManager does not mark it as its own any more. Other profiles that
-    only are in memory are moved to disk by `apply` and `set`, but not before the change was kept, as they can hide
-    another version on disk.
-*   **A profile that was stored in memory can hide one on disk**, which comes back after a restart.
-    NetworkManager only deletes that one if it is told to (`Storage::MemoryOnly`).
+    is undone, it stays in memory, but NetworkManager does not mark it as its own any more.
+*   **Deleting a profile on disk makes netplan rewrite all files in `/etc/netplan`.** It reads them, and writes
+    them back without comments. A file goes away if it only had adapters that other files define too, and its
+    settings move to these others. That happened to the installer's file of the computer that this was made on, in
+    a test that deleted its own profile. Nothing that has an effect was lost: files with the same sizes could be
+    made with netplan elsewhere, and they led to the same profiles. But a file that somebody wrote can be gone. So
+    new profiles, and those that only are in memory, get to disk last, after the change was kept, and undoing
+    does not delete anything there. `profiles delete` warns. `nmcli connection delete` does the same without a
+    warning.
+*   **A profile that was stored in memory can hide one on disk**, which comes back after a restart. That is another
+    reason to move it to disk last.
 *   **A profile is used by one adapter only.** Using it on another one takes it away from the first.
 *   **An adapter that was taken down is not used any more** until it is told to, not even when a cable is
     plugged in. Nor is the profile that it used, by itself. Undoing makes use of that: if the old profile does not
@@ -233,9 +239,11 @@ was to be undone.
     Pings are skipped where users must not send them.
 *   **The judgement** has one table for each kind of rule in `tests/health.rs`. Each starts from facts that are all
     good, and lists everything that is not good after a change. What could not be read is another table.
-*   **Tier 3 is harmless:** NetworkManager makes a `dummy` adapter, its profile is in memory, and on disk only for
-    moments, its address is from a documentation range, and everything else is compared before and after, as is
-    the list of files in `/etc/netplan`.
+*   **Tier 3 should be harmless:** NetworkManager makes a `dummy` adapter, its profile is only in memory, its
+    address is from a documentation range, and everything else is compared before and after, as are the names,
+    sizes and times of the files in `/etc/netplan`. It once moved its profile to disk and back, and the list of the
+    files showed what netplan does then. Do not add that again. That a kept change gets to disk is tested with the
+    fake, and by hand in tier 4.
 *   **Compare with other tools** when something looks wrong: `ip`, `iw`, `ethtool`, `nmcli` and `resolvectl` read
     the same sources.
 *   Tests use made-up names, documentation addresses and locally administered MAC addresses.

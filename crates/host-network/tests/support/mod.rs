@@ -134,6 +134,8 @@ pub struct State {
     next: u32,
     /// The methods that were called and change something.
     pub calls: Vec<String>,
+    /// How often netplan rewrote all of its files, as it does when a profile on disk is deleted.
+    pub netplan_rewrites: u32,
     /// Methods that fail, and how often they still do.
     pub failing: BTreeMap<&'static str, u32>,
     /// Methods that this user may not call.
@@ -654,6 +656,7 @@ impl State {
             0x1 => false,
             _ => true,
         };
+        assert_eq!(flags & 0xc, 0, "this deletes what is on disk");
         let settings = self.normalize(&sent, Some(&old.settings), !in_memory)?;
         self.calls
             .push(format!("update {}", old.settings.id().unwrap_or_default()));
@@ -661,11 +664,9 @@ impl State {
         profile.version += 1;
         profile.in_memory = in_memory;
         (profile.generated, profile.external) = (false, false);
-        match flags & 0xf {
-            0x8 => profile.disk = None,
-            _ if !in_memory => profile.disk = Some(settings.clone()),
-            // It shadows what is on disk.
-            _ => {}
+        // Otherwise, it shadows what is on disk.
+        if !in_memory {
+            profile.disk = Some(settings.clone());
         }
         profile.settings = settings;
         profile.eligible |= flags & 0x20 == 0;
@@ -678,6 +679,7 @@ impl State {
         let profile = self.profile(path)?.clone();
         let id = profile.settings.id().unwrap_or_default();
         self.calls.push(format!("delete {id}"));
+        self.netplan_rewrites += u32::from(profile.disk.is_some());
         self.profiles.retain(|p| p.number != profile.number);
         for device in &mut self.devices {
             if device.active.as_deref() == profile.settings.uuid() {
@@ -889,8 +891,11 @@ impl State {
             let flags = u32::from(profile.in_memory)
                 + 2 * u32::from(profile.generated)
                 + 12 * u32::from(profile.external);
+            let directory = "/run/NetworkManager/system-connections";
+            let kind = if profile.in_memory { "" } else { "netplan-NM-" };
+            let file = format!("{directory}/{kind}{}.nmconnection", profile.number);
             return Ok(vec![
-                ("Filename", text("/run/a file")),
+                ("Filename", text(&file)),
                 ("Flags", Variant::U32(flags)),
                 ("Unsaved", Variant::Bool(profile.in_memory)),
                 ("VersionId", Variant::U64(profile.version)),
