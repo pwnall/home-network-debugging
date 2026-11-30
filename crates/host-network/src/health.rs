@@ -12,7 +12,7 @@ use std::net::IpAddr;
 
 use serde::Serialize;
 
-use crate::effect::Expectation;
+use crate::effect::{Expectation, Radio};
 use crate::error::Result;
 use crate::ethernet::{Duplex, EthernetLink};
 use crate::facts::{Facts, INTERNET, WifiFacts};
@@ -462,7 +462,7 @@ fn plan(facts: &Facts, port: &Port) -> Option<Result<Plan>> {
     }
     let plan = Expectation::port(port).and_then(|expectation| {
         let missing = match facts.adapter(&port.interface) {
-            Some(adapter) => expectation.missing(Some(adapter), routes, None),
+            Some(adapter) => expectation.missing(Some(adapter), routes, &Radio::default()),
             None => Vec::new(),
         };
         port.plan(device, profiles, applied, &missing)

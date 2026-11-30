@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
-use host_network::effect::Expectation;
+use host_network::effect::{Expectation, Radio};
 use host_network::kernel::Kernel;
 use host_network::layout::{Plan, Port, WifiNetwork};
 use host_network::manager::{ActiveProfile, Device, DeviceState, Profile, Storage};
@@ -268,7 +268,7 @@ async fn wrong(port: &Port) -> Result<Vec<String>> {
         adapter => adapter?,
     };
     let routes = kernel.routes().await?;
-    Ok(Expectation::port(port)?.missing(Some(&adapter), &routes, None))
+    Ok(Expectation::port(port)?.missing(Some(&adapter), &routes, &Radio::default()))
 }
 
 /// What to do for a port.

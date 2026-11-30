@@ -107,8 +107,8 @@ This computer's connection is also the one over which somebody works on it. So a
     kept,
 3.  is **read back** from NetworkManager,
 4.  has to have its **effect** in the kernel: the address is there, there is no default route where there must
-    not be one, WiFi joined the right network (`--settle`). A profile that no adapter uses has no effect to wait
-    for,
+    not be one, WiFi joined the right network, and saves power or does not if the change is about that or brings WiFi
+    up (`--settle`). A profile that no adapter uses has no effect to wait for,
 5.  has to **leave the connection alone**: the devices at all adapters, the router, IPv4, IPv6 and DNS are
     watched, if they worked before (`--hold`, `--grace`),
 6.  is **undone** if one of these fails, or after Ctrl-C, Ctrl-\\, SIGTERM, SIGHUP or the end of the terminal. A

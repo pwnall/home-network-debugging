@@ -7,8 +7,9 @@ use std::future::{pending, ready};
 use std::time::Duration;
 
 use connection_check::ConnectionCheck;
-use host_network::effect::Expectation;
+use host_network::effect::{Expectation, Radio};
 use host_network::guard::{Done, UndoReason};
+use host_network::kernel::Kernel;
 use host_network::manager::{Applied, Storage};
 use host_network::{Change, Guard, Guarded, Manager, Settings};
 use support::{Fake, cidr};
@@ -3175,7 +3176,7 @@ async fn effects_are_expected_where_a_profile_is_used() {
     // The adapter, as what the expectation says if it is not there.
     let adapter = |change: &Change| {
         let expectation = Expectation::of(change, &devices)?;
-        let missing = expectation.missing(None, &[], None).join(", ");
+        let missing = expectation.missing(None, &[], &Radio::default()).join(", ");
         Some(missing.replace("there is no adapter ", ""))
     };
     let method = ("ipv6.method", "disabled");
@@ -3207,6 +3208,60 @@ async fn effects_are_expected_where_a_profile_is_used() {
     assert_eq!(adapter(&change).as_deref(), Some("eth2"));
     // An adapter that should be down can be missing.
     assert_eq!(adapter(&disconnection("eth1")).as_deref(), Some(""));
+}
+
+#[tokio::test]
+async fn power_saving_only_matters_where_it_was_changed_or_wifi_comes_up() {
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    let adapter = Kernel::open().unwrap().adapter("lo").await.unwrap();
+    let powersave = |value| ("wifi.powersave", value);
+    for (first, assignment, used, wanted) in [
+        (
+            "default",
+            powersave("disable"),
+            false,
+            "wlan0 still saves power",
+        ),
+        ("default", powersave("enable"), false, ""),
+        ("disable", powersave("default"), false, ""),
+        // Somebody else can have turned it on.
+        ("disable", ("wifi.mtu", "1400"), false, ""),
+        (
+            "disable",
+            ("wifi.mtu", "1400"),
+            true,
+            "wlan0 still saves power",
+        ),
+        ("default", ("wifi.mtu", "1400"), true, ""),
+        ("ignore", ("wifi.mtu", "1400"), true, ""),
+    ] {
+        let devices = manager.devices().await.unwrap();
+        let mut home = fake.settings("home").unwrap();
+        home.set("wifi.powersave", first).unwrap();
+        fake.state().named("home").settings = home;
+        let mut change = update(&manager, "home", &[assignment]).await;
+        let Change::Update { activate_on, .. } = &mut change else {
+            panic!("{change:?}");
+        };
+        *activate_on = used.then(|| "wlan0".to_owned());
+        let radio = Radio {
+            ssid: Some("a network".to_owned()),
+            power_save: Some(true),
+        };
+        let expectation = Expectation::of(&change, &devices).unwrap();
+        let missing = expectation.missing(Some(&adapter), &[], &radio);
+        let about_it = missing.iter().filter(|text| text.contains("power"));
+        let about_it: Vec<_> = about_it.map(String::as_str).collect();
+        assert_eq!(about_it.join(", "), wanted, "{first} {assignment:?} {used}");
+        let change = activation(&manager, "home", "wlan0").await;
+        let expectation = Expectation::of(&change, &devices).unwrap();
+        let missing = expectation.missing(Some(&adapter), &[], &radio);
+        let still = missing
+            .iter()
+            .any(|text| text.contains("still saves power"));
+        assert_eq!(still, first == "disable");
+    }
 }
 
 // What NetworkManager makes of settings

@@ -22,6 +22,17 @@ pub struct Expectation {
     state: State,
     /// Whether an IPv4 address has to be had from the network, if the settings say that it comes from there.
     offered: bool,
+    /// Whether it should sleep between packets, if it matters.
+    power_save: Option<bool>,
+}
+
+/// What the WiFi driver says about an adapter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Radio {
+    /// The name of the network that it is connected to.
+    pub ssid: Option<String>,
+    /// Whether it sleeps between packets. `None` if its driver cannot.
+    pub power_save: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +95,7 @@ impl Expectation {
             interface,
             state,
             offered: true,
+            power_save: power_save(change),
         })
     }
 
@@ -134,6 +146,7 @@ impl Expectation {
             interface: port.interface.clone(),
             state: State::Only(settings),
             offered: true,
+            power_save: None,
         })
     }
 
@@ -144,26 +157,33 @@ impl Expectation {
     /// When the kernel cannot be asked.
     pub async fn read_missing(&self) -> Result<Vec<String>> {
         self.read_missing_with(async |index| {
-            let link = Wifi::open()?.link(index).await?;
-            Ok(link.and_then(|link| link.ssid))
+            let wifi = Wifi::open()?;
+            let link = wifi.link(index).await?;
+            Ok(Radio {
+                ssid: link.and_then(|link| link.ssid),
+                power_save: match self.power_save {
+                    Some(_) => wifi.power_save(index).await?,
+                    None => None,
+                },
+            })
         })
         .await
     }
 
-    /// The same, with a way to find out which WiFi network an adapter is connected to.
+    /// The same, with a way to ask the WiFi driver.
     async fn read_missing_with(
         &self,
-        joined: impl AsyncFnOnce(u32) -> Result<Option<String>>,
+        radio: impl AsyncFnOnce(u32) -> Result<Radio>,
     ) -> Result<Vec<String>> {
         let Some((adapter, routes)) = self.read().await? else {
-            return Ok(self.missing(None, &[], None));
+            return Ok(self.missing(None, &[], &Radio::default()));
         };
         let wifi = self.settings().and_then(Settings::ssid).is_some();
-        let joined = match wifi {
-            true => joined(adapter.index).await?,
-            false => None,
+        let radio = match wifi {
+            true => radio(adapter.index).await?,
+            false => Radio::default(),
         };
-        Ok(self.missing(Some(&adapter), &routes, joined.as_deref()))
+        Ok(self.missing(Some(&adapter), &routes, &radio))
     }
 
     /// Reads what the kernel has, and says what others than NetworkManager added, if the settings are all that
@@ -195,13 +215,13 @@ impl Expectation {
 
     /// What is missing or wrong. Empty if all is as it should be.
     ///
-    /// `joined` is the name of the WiFi network that the adapter is connected to.
+    /// `radio` only matters for WiFi.
     #[must_use]
     pub fn missing(
         &self,
         adapter: Option<&Adapter>,
         routes: &[Route],
-        joined: Option<&str>,
+        radio: &Radio,
     ) -> Vec<String> {
         let interface = &self.interface;
         let Some(adapter) = adapter else {
@@ -218,10 +238,11 @@ impl Expectation {
                 missing.extend(self.offered_address(settings, adapter));
                 missing.extend(default_routes(interface, settings, adapter, routes));
                 if let Some(ssid) = settings.ssid()
-                    && joined.map(str::as_bytes) != Some(&ssid)
+                    && radio.ssid.as_deref().map(str::as_bytes) != Some(&ssid)
                 {
                     missing.push(format!("{interface} has not joined the network"));
                 }
+                missing.extend(self.other_power_save(radio));
             }
             State::Only(settings) => {
                 missing.extend(addresses(interface, settings, adapter));
@@ -232,9 +253,45 @@ impl Expectation {
         missing
     }
 
+    /// A driver that cannot save power does not have to do so.
+    fn other_power_save(&self, radio: &Radio) -> Option<String> {
+        let interface = &self.interface;
+        match (self.power_save?, radio.power_save?) {
+            (false, true) => Some(format!("{interface} still saves power")),
+            (true, false) => Some(format!("{interface} does not save power")),
+            _ => None,
+        }
+    }
+
     fn offered_address(&self, settings: &Settings, adapter: &Adapter) -> Option<String> {
         let wanted = self.offered && text(settings, "ipv4.method").as_deref() == Some("auto");
         (wanted && !has_ipv4(adapter)).then(|| format!("{} has no IPv4 address", self.interface))
+    }
+}
+
+/// Whether WiFi should save power after a change. Only if the change is about that, or brings an adapter up. Other
+/// programs can turn it on or off too, which is no reason to undo something else.
+fn power_save(change: &Change) -> Option<bool> {
+    const NAME: &str = "wifi.powersave";
+    let settings = match change {
+        Change::Update {
+            profile,
+            settings,
+            activate_on,
+            ..
+        } => {
+            let changed = text(&profile.settings, NAME) != text(settings, NAME);
+            (changed || activate_on.is_some()).then_some(settings)?
+        }
+        Change::Add { settings, .. } => settings,
+        Change::Activate { profile, .. } => &profile.settings,
+        Change::Reapply { .. } | Change::Disconnect { .. } | Change::Store { .. } => return None,
+    };
+    match text(settings, NAME)?.as_str() {
+        "disable" => Some(false),
+        "enable" => Some(true),
+        // It is up to NetworkManager's own configuration, or to others.
+        _ => None,
     }
 }
 
@@ -437,6 +494,14 @@ mod tests {
             interface: "eth9".to_owned(),
             state,
             offered: true,
+            power_save: None,
+        }
+    }
+
+    fn in_network(ssid: Option<&str>) -> Radio {
+        Radio {
+            ssid: ssid.map(str::to_owned),
+            power_save: None,
         }
     }
 
@@ -497,7 +562,7 @@ mod tests {
             ),
         ] {
             let expectation = expect(State::Settings(settings(assignments)));
-            let missing = expectation.missing(Some(&adapter(there)), &[], None);
+            let missing = expectation.missing(Some(&adapter(there)), &[], &Radio::default());
             let wanted: Vec<_> = wanted.into_iter().collect();
             assert_eq!(missing, wanted, "{assignments:?}");
         }
@@ -510,11 +575,16 @@ mod tests {
             STATIC,
         ])));
         let nothing = adapter(vec![]);
-        assert_eq!(expectation.missing(Some(&nothing), &[], None).len(), 2);
+        assert_eq!(
+            expectation
+                .missing(Some(&nothing), &[], &Radio::default())
+                .len(),
+            2
+        );
         assert_eq!(
             expectation
                 .without_offered_address()
-                .missing(Some(&nothing), &[], None),
+                .missing(Some(&nothing), &[], &Radio::default()),
             ["eth9 does not have the address 192.0.2.2/24"]
         );
     }
@@ -573,7 +643,7 @@ mod tests {
             (&[("ipv6.method", "auto")], vec![v4(), v6()], None),
         ] {
             let expectation = expect(State::Settings(settings(assignments)));
-            let missing = expectation.missing(Some(&adapter(vec![])), &routes, None);
+            let missing = expectation.missing(Some(&adapter(vec![])), &routes, &Radio::default());
             let wanted: Vec<_> = wanted.into_iter().collect();
             assert_eq!(missing, wanted, "{assignments:?} {routes:?}");
         }
@@ -584,8 +654,11 @@ mod tests {
         let mut wifi = Settings::new();
         wifi.set("wifi.ssid", "network").unwrap();
         for (joined, count) in [(Some("network"), 0), (Some("other"), 1), (None, 1)] {
-            let missing =
-                expect(State::Settings(wifi.clone())).missing(Some(&adapter(vec![])), &[], joined);
+            let missing = expect(State::Settings(wifi.clone())).missing(
+                Some(&adapter(vec![])),
+                &[],
+                &in_network(joined),
+            );
             assert_eq!(missing.len(), count, "{missing:?}");
         }
         assert_eq!(
@@ -606,6 +679,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn power_saving_has_to_be_as_wanted() {
+        let mut wifi = Settings::new();
+        wifi.set("wifi.ssid", "network").unwrap();
+        for (wanted, now, text) in [
+            (Some(false), Some(true), "eth9 still saves power"),
+            (Some(true), Some(false), "eth9 does not save power"),
+            (Some(false), Some(false), ""),
+            (Some(true), Some(true), ""),
+            // It is not about that, or the driver cannot save power.
+            (None, Some(true), ""),
+            (None, Some(false), ""),
+            (Some(false), None, ""),
+            (Some(true), None, ""),
+        ] {
+            let mut expectation = expect(State::Settings(wifi.clone()));
+            expectation.power_save = wanted;
+            let mut radio = in_network(Some("network"));
+            radio.power_save = now;
+            let missing = expectation.missing(Some(&adapter(vec![])), &[], &radio);
+            assert_eq!(missing.join(", "), text, "{wanted:?} {now:?}");
+        }
+    }
+
     #[tokio::test]
     async fn the_kernel_is_asked_which_network_it_is() {
         // Every computer has this adapter, and it has no WiFi.
@@ -613,11 +710,12 @@ mod tests {
             interface: "lo".to_owned(),
             state: State::Settings(settings(assignments)),
             offered: true,
+            power_save: None,
         };
         let wifi = expectation(&[("wifi.ssid", "network")]);
         let missing = async |ssid: Option<&str>| {
-            let joined = async |_| Ok(ssid.map(str::to_owned));
-            wifi.read_missing_with(joined).await.unwrap()
+            let radio = async |_| Ok(in_network(ssid));
+            wifi.read_missing_with(radio).await.unwrap()
         };
         assert_eq!(missing(Some("network")).await, [""; 0]);
         let wanted = ["lo has not joined the network"];
@@ -661,10 +759,11 @@ mod tests {
             (Some(adapter(vec![address("fe80::1/64")])), 0),
             (None, 0),
         ] {
-            let missing = expect(State::Down).missing(there.as_ref(), &[], None);
+            let missing = expect(State::Down).missing(there.as_ref(), &[], &Radio::default());
             assert_eq!(missing.len(), count, "{missing:?}");
         }
-        let missing = expect(State::Settings(Settings::new())).missing(None, &[], None);
+        let missing =
+            expect(State::Settings(Settings::new())).missing(None, &[], &Radio::default());
         assert_eq!(missing, ["there is no adapter eth9"]);
     }
 
@@ -725,7 +824,8 @@ mod tests {
                 Some("eth9 has a route to 192.0.0.0/16"),
             ),
         ] {
-            let missing = expectation.missing(Some(&adapter(addresses)), &routes, None);
+            let missing =
+                expectation.missing(Some(&adapter(addresses)), &routes, &Radio::default());
             let wanted: Vec<_> = wanted.into_iter().collect();
             assert_eq!(missing, wanted);
         }
