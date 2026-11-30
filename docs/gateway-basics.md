@@ -29,15 +29,22 @@ Netgear CM3000 cable modem described in [`modem-basics.md`](modem-basics.md).
 *   **IPv6** is native. The gateway delegates a `/64` prefix to the Nest router.
 *   **WiFi** is disabled on both bands. All WiFi comes from the Nest units.
 *   The Nest router uses the gateway (`192.168.1.254`) as its DNS server.
-*   The Nest router's WAN port is plugged into LAN port 1, and links at 1 Gbps.
+*   The Nest router's WAN port is plugged into LAN port 1, and links at 1 Gbps. The primary host is plugged into
+    LAN port 2, also at 1 Gbps. The other ports are free.
 
 ## Reaching the Admin Console
 
 The gateway is upstream of the Nest router. Hosts on the home network reach `192.168.1.254` by
-routing through the Nest router.
+routing through the Nest router. The primary host reaches it through its own cable, with a static address
+below the gateway's DHCP pool. When that cable is unplugged, NetworkManager removes the address, and the
+host uses the path through the Nest router again.
 
-**Pitfall:** a host that has any `192.168.1.0/24` address on another interface sends this traffic
-to that interface instead. The primary host had this problem. Remove that address.
+**Pitfalls:**
+
+*   A host that has any `192.168.1.0/24` address on another interface sends this traffic to that interface.
+*   That the primary host reaches the gateway says nothing about the Nest router or WiFi any more.
+*   The gateway's IPv6 address on its home side (`fe80::...`) does not answer on ports 80 and 443. If its IPv4
+    side is set up wrongly, there is no other way in.
 
 Use [`att-bgw320-config`](../crates/att-bgw320-config/README.md) rather than `curl`. Every request without a
 session cookie takes one of the gateway's few sessions.

@@ -152,8 +152,8 @@ access. Uploading software is not possible on purpose.
     `gw --retry-code access-code check`.
 *   **"All web sessions are in use":** wait for 10 to 15 minutes. Other tools that do not keep the session
     cookie cause this, such as `curl` in a loop.
-*   **Gateway not reachable:** plug a computer into one of the gateway's other Ethernet ports, and open
-    `http://192.168.1.254`.
+*   **Gateway not reachable through the Nest router:** use a computer that is plugged into one of the
+    gateway's Ethernet ports. The primary host is (`eth-gateway` in `data/network.json`).
 *   **Factory reset** (holding the reset button): the code is the printed one, Wi-Fi is on, and IP
     Passthrough is off. The Nest router then still has Internet access, but behind a second NAT.
     `settings restore` brings back everything but lists and secrets.
