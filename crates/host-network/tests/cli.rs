@@ -1778,3 +1778,21 @@ async fn properties_are_listed_without_anything_else() {
     }
     assert_eq!(rig.fake.calls(), [""; 0]);
 }
+
+#[tokio::test]
+async fn storing_an_idle_profile_does_not_claim_that_its_adapter_was_left_alone() {
+    for guarded in [false, true] {
+        let rig = Rig::new().await;
+        rig.fake.store(support::automatic("spare", "aaeth2"));
+        rig.fake.make_generated("spare");
+        assert_eq!(rig.fake.active("aaeth2"), None);
+        let set = ["set", "spare", "ipv6.method=auto"];
+        let shown = match guarded {
+            true => rig.good(&rig.guarded(&set)).await,
+            false => rig.good(&[&set[..], &["--no-guard"]].concat()).await,
+        };
+        assert_eq!(rig.fake.active("aaeth2").as_deref(), Some("spare"));
+        assert!(!shown.contains("left alone"), "{shown}");
+        assert!(shown.contains("by itself"), "{shown}");
+    }
+}

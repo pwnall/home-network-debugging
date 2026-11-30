@@ -708,6 +708,10 @@ impl<'a> Undo<'a> {
             }
             verified => {
                 self.count(what);
+                if verified.is_err() {
+                    // The next look has to find it.
+                    self.keys.extend(wanted.changed_keys(&stored.settings));
+                }
                 verified
             }
         }
@@ -779,41 +783,46 @@ impl<'a> Undo<'a> {
         if deleted || !self.uses_the_change(&device).await? {
             return Ok(());
         }
-        self.leave(&device, look).await
+        self.leave(&device, look).await.map(|_| ())
     }
 
     /// Takes an adapter down that uses a profile because of the change, and did not before. NetworkManager does
-    /// not use the profile by itself then, but only using it can change that.
-    async fn leave(&mut self, device: &Device, look: &mut Look) -> Result<()> {
+    /// not use the profile by itself then, but only using it can change that. Returns whether that can be all. If not,
+    /// something else is in use by now.
+    async fn leave(&mut self, device: &Device, look: &mut Look) -> Result<bool> {
         let interface = &device.interface;
         if self.is_futile(interface) {
             let id = device.active.as_ref().map(|active| active.id.as_str());
             let id = id.unwrap_or_default();
             self.lose(format!("{interface} keeps using {id:?}"));
-            return Ok(());
+            return Ok(true);
         }
         look.found = true;
-        let down = self.disconnect(device).await;
+        let down = self.stop_using(device).await;
         if down.as_ref().is_err_and(Error::is_unanswered) {
-            // It can take the adapter down later, when it went back.
+            // It can be carried out later.
             self.unanswered = true;
             self.requested_twice.insert(interface.clone());
         }
-        down?;
-        if self.uses_revived(device) {
+        let down = down?;
+        if down && self.uses_revived(device) {
             self.kept_away = true;
-            // This is what the request was about.
-            self.unseen &= !self.before.targets.contains(interface);
+            // This is what the request was about, unless NetworkManager used the profile by itself before.
+            self.unseen &= self.stored || !self.before.targets.contains(interface);
         }
         self.count(interface);
-        Ok(())
+        Ok(down)
     }
 
-    /// Takes an adapter down, and with that keeps NetworkManager from using the profile by itself.
-    async fn disconnect(&mut self, device: &Device) -> Result<()> {
-        let down = self.manager.disconnect(&device.interface).await;
-        let refused = down.as_ref().is_err_and(|error| !error.is_unanswered());
-        if let Some(active) = device.active.as_ref().filter(|_| !refused) {
+    /// Takes an adapter down, and with that keeps NetworkManager from using the profile by itself. Not if it uses
+    /// something else by now, which can be what it used before.
+    async fn stop_using(&mut self, device: &Device) -> Result<bool> {
+        let down = self.manager.stop_using(device).await;
+        let can_be_down = match &down {
+            Ok(down) => *down,
+            Err(error) => error.is_unanswered(),
+        };
+        if let Some(active) = device.active.as_ref().filter(|_| can_be_down) {
             self.blocked.insert(active.uuid.clone(), active.id.clone());
         }
         down
@@ -838,6 +847,7 @@ impl<'a> Undo<'a> {
             // Adapters can go back without the right to change profiles.
             Err(error @ Error::Denied { .. }) => {
                 let id = &profile.id;
+                self.blocked.remove(&profile.uuid);
                 self.lose(format!(
                     "the profile {id:?} can be used by itself later: {error}"
                 ));
@@ -889,10 +899,17 @@ impl<'a> Undo<'a> {
     }
 
     async fn leave_at_last(&mut self, interface: &str) -> Result<()> {
-        match self.device(interface).await? {
-            Some(device) if self.uses_the_change(&device).await? => self.disconnect(&device).await,
-            _ => Ok(()),
+        for _ in 0..TRIES {
+            match self.device(interface).await? {
+                Some(device) if self.uses_the_change(&device).await? => {
+                    if self.stop_using(&device).await? {
+                        break;
+                    }
+                }
+                _ => break,
+            }
         }
+        Ok(())
     }
 
     /// Lets NetworkManager use an adapter by itself if it could before, and only then. Returns whether that was
@@ -979,8 +996,14 @@ impl<'a> Undo<'a> {
             look.found = true;
             return Ok(());
         }
-        if let Some(device) = now {
-            self.leave_for(adapter, active, &device, look).await?;
+        if let Some(device) = now
+            && !self.leave_for(adapter, active, &device, look).await?
+        {
+            let now = self.device(interface).await?;
+            let mut used = now.iter().filter_map(used);
+            if used.any(|now| now.uuid == active.uuid) {
+                return Ok(());
+            }
         }
         if active.up {
             look.found = true;
@@ -1001,16 +1024,17 @@ impl<'a> Undo<'a> {
         Ok(())
     }
 
-    /// Takes an adapter down before it goes back, if it uses a profile that NetworkManager could go back to.
+    /// Takes an adapter down before it goes back, if it uses a profile that NetworkManager could go back to. Returns
+    /// `false` if something else is in use by now.
     async fn leave_for(
         &mut self,
         adapter: &AdapterBefore,
         active: &ActiveProfile,
         now: &Device,
         look: &mut Look,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self.uses_the_change(now).await? {
-            return Ok(());
+            return Ok(true);
         }
         // If the old profile does not come up, NetworkManager must not go back to the one that is to be undone.
         if !active.up || self.failed.contains(&adapter.interface) {
@@ -1018,10 +1042,13 @@ impl<'a> Undo<'a> {
         }
         // Nor must it do so later, when nobody looks any more. But an added profile is deleted.
         if self.before.added.is_none() && self.uses_revived(now) {
-            let left = self.leave(now, look).await;
-            look.note(left);
+            match self.leave(now, look).await {
+                Ok(left) => return Ok(left),
+                // It can go back nevertheless.
+                Err(error) => look.problems.push(error.chain()),
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Gives an adapter the settings that it had, which can differ from those of its profile.

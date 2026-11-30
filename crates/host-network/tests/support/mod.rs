@@ -445,6 +445,7 @@ impl State {
             "Delete" => self.delete(path),
             "ActivateConnection" => self.activate_connection(call),
             "Disconnect" => self.disconnect(path),
+            "DeactivateConnection" => self.deactivate_connection(call),
             "GetAppliedConnection" => {
                 let device = self.device_at(path)?;
                 if device.active.is_none() {
@@ -840,6 +841,40 @@ impl State {
         Ok(vec![])
     }
 
+    /// Other than `Disconnect`, it names what it ends, and lets NetworkManager use the adapter by itself if it could.
+    fn deactivate_connection(&mut self, call: &Message) -> Reply {
+        let (path,): (zbus::OwnedObjectPath,) = call.body().deserialize().unwrap();
+        let lingering = self.lingering;
+        let mut devices = self.devices.iter_mut();
+        let device =
+            devices.find(|d| d.active.is_some() && active_path(d.activation) == path.as_str());
+        let Some(device) = device else {
+            let name = "org.freedesktop.NetworkManager.ConnectionNotActive";
+            return Err((name, "The connection was not active.".to_owned()));
+        };
+        let uuid = device.active.clone();
+        device.going_down = lingering;
+        if lingering == 0 {
+            device.release(39);
+        }
+        let interface = device.interface.clone();
+        let mut id = String::new();
+        for profile in &mut self.profiles {
+            if profile.settings.uuid() == uuid.as_deref() {
+                profile.blocked = true;
+                profile
+                    .settings
+                    .id()
+                    .unwrap_or_default()
+                    .clone_into(&mut id);
+            }
+        }
+        self.calls.push(format!("stop using {id} on {interface}"));
+        self.drop_external(uuid);
+        self.use_by_itself();
+        Ok(vec![])
+    }
+
     fn set_property(&mut self, path: &str, call: &Message) -> Reply {
         let (_, name, value): (String, String, OwnedVariant) = call.body().deserialize().unwrap();
         let on = bool::try_from(&*value).unwrap();
@@ -944,7 +979,13 @@ impl State {
             let Some(profile) = profile else {
                 return Err(unknown());
             };
-            let state = if device.polls_left == 0 { 2 } else { 1 };
+            let state = match device {
+                FakeDevice {
+                    going_down: 1.., ..
+                } => 3,
+                FakeDevice { polls_left: 0, .. } => 2,
+                _ => 1,
+            };
             device.polls_left = device.polls_left.saturating_sub(1);
             return Ok(vec![
                 ("Id", text(profile.settings.id().unwrap_or_default())),

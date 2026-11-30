@@ -1801,7 +1801,7 @@ async fn an_undone_profile_is_not_used_again_by_itself() {
         assert_eq!(state.device("eth1").active, None);
         let calls = &state.calls;
         let count = |text: &str| calls.iter().filter(|call| *call == text).count();
-        assert!(count("disconnect eth1") > 0, "{calls:?}");
+        assert!(count("stop using spare on eth1") > 0, "{calls:?}");
         // Nor after another attempt that failed.
         assert!(count("(use spare on eth1)") <= 1, "{calls:?}");
     }
@@ -1889,7 +1889,8 @@ async fn an_undone_profile_does_not_come_back_on_another_adapter() {
         fake.calls(),
         [
             "activate free on eth1",
-            "disconnect eth1",
+            "autoconnect eth1 false",
+            "stop using free on eth1",
             "activate Wired connection 1 on eth1"
         ]
     );
@@ -2133,13 +2134,12 @@ async fn an_adapter_that_goes_down_late_comes_back() {
         let before = fingerprint(&fake);
         let change = activation(&manager, "spare", "eth1").await;
         let (_, outcome) = bad_for(&manager, &change, Duration::from_secs(60), || {
-            fake.state().silent.insert("Disconnect", looks);
+            fake.state().silent.insert("DeactivateConnection", looks);
         })
         .await;
         assert_eq!(outcome, Ok(()));
         let calls = fake.calls();
         assert_eq!(fingerprint(&fake), before, "{looks}, {up}: {calls:?}");
-        assert!(calls.contains(&"disconnect eth1".to_owned()), "{calls:?}");
         assert!(!fake.state().named("spare").is_considered(), "{calls:?}");
     }
 }
@@ -2166,8 +2166,8 @@ async fn an_undone_profile_that_was_taken_down_does_not_come_back() {
         let calls = fake.calls();
         let update = "update spare".to_owned();
         assert!(!calls.contains(&update), "{calls:?}");
-        let disconnect = format!("disconnect {interface}");
-        let count = calls.iter().filter(|call| **call == disconnect).count();
+        let stop = format!("stop using spare on {interface}");
+        let count = calls.iter().filter(|call| **call == stop).count();
         assert_eq!(count, 1, "{calls:?}");
     }
 }
@@ -2269,7 +2269,7 @@ async fn an_adapter_goes_back_even_if_it_cannot_be_taken_down_first() {
     let before = fingerprint(&fake);
     let change = activation(&manager, "spare", "eth1").await;
     let (_, outcome) = bad_for(&manager, &change, Duration::from_secs(60), || {
-        fake.state().denied.push("Disconnect");
+        fake.state().denied.push("DeactivateConnection");
     })
     .await;
     assert_eq!(outcome, Ok(()));
@@ -2413,10 +2413,13 @@ async fn only_what_could_be_used_by_itself_is_missed() {
             }
             _ => addition_for("eth2"),
         };
-        let disconnect = "disconnect eth2".to_owned();
-        let again = disconnect.clone();
+        let stop = format!(
+            "stop using {} on eth2",
+            if case == "deleted" { "new" } else { "spare" }
+        );
+        let again = stop.clone();
         fake.state().meanwhile = Some(Box::new(move |method, state| {
-            if case == "unplugged" && method == "Disconnect" {
+            if case == "unplugged" && method == "DeactivateConnection" {
                 let device = state.device("eth2");
                 device.carrier = false;
                 (device.active, device.applied) = (None, Settings::new());
@@ -2436,7 +2439,7 @@ async fn only_what_could_be_used_by_itself_is_missed() {
         .await;
         assert_eq!(notes(&result), [""; 0], "{case}");
         assert_undone(result);
-        let down = fake.calls().contains(&disconnect);
+        let down = fake.calls().contains(&stop);
         assert_eq!(down, case != "unplugged", "{case}");
         if case == "in use" {
             assert_eq!(fake.active("eth3").as_deref(), Some("spare"));
@@ -2475,7 +2478,7 @@ async fn an_undone_profile_is_left_at_last() {
     let result = cut(&manager, &change, Duration::ZERO, || {
         let mut state = fake.state();
         state.failing.insert("ActivateConnection", 1);
-        state.failing.insert("Disconnect", 1);
+        state.failing.insert("DeactivateConnection", 1);
         // Going down can take a while.
         state.lingering = 9;
     })
@@ -2673,7 +2676,8 @@ async fn an_idle_adapter_stays_available() {
         fake.calls(),
         [
             "activate spare on eth2",
-            "disconnect eth2",
+            "autoconnect eth2 false",
+            "stop using spare on eth2",
             "autoconnect eth2 true"
         ]
     );
@@ -2970,7 +2974,7 @@ async fn what_networkmanager_started_because_of_the_change_is_left_at_last() {
             let mut state = fake.state();
             match in_use {
                 true => state.unusable.push("spare".to_owned()),
-                false => state.denied.push("Disconnect"),
+                false => state.denied.push("DeactivateConnection"),
             }
         })
         .await;
@@ -2979,7 +2983,10 @@ async fn what_networkmanager_started_because_of_the_change_is_left_at_last() {
         let problem = undone(result).1.unwrap_err();
         let (wanted, used) = match in_use {
             true => ("\"spare\" did not come up", None),
-            false => ("disconnect eth2", Some("by itself")),
+            false => (
+                "stop using the profile \"by itself\" on eth2",
+                Some("by itself"),
+            ),
         };
         assert!(problem.contains(wanted), "{problem}");
         assert_eq!(fake.active("eth2").as_deref(), used, "{:?}", fake.calls());
@@ -3270,4 +3277,180 @@ async fn netplan_is_known_to_change_protection() {
     let change = update(&manager, "home", &[psk]).await;
     kept(good(&manager, &change).await);
     assert_eq!(fingerprint(&fake), before);
+}
+
+#[tokio::test]
+async fn an_adapter_that_went_back_is_not_taken_down() {
+    // Between looking and taking it down. What is kept away then is the undone profile, and not the old one.
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    let mut free = support::automatic("free", "eth1");
+    free.set("connection.interface-name", "").unwrap();
+    fake.store(free);
+    fake.state().device("eth2").autoconnect = false;
+    let before = fingerprint(&fake);
+    let change = activation(&manager, "free", "eth1").await;
+    let mut back = false;
+    let result = cut(&manager, &change, Duration::from_secs(60), || {
+        fake.state().meanwhile = Some(Box::new(move |method, state| {
+            if !back && method == "DeactivateConnection" {
+                back = true;
+                let old = state.named("Wired connection 1").settings.clone();
+                let device = state.device("eth1");
+                device.active = old.uuid().map(str::to_owned);
+                device.applied = old;
+                (device.activation, device.polls_left) = (3000, 0);
+            }
+        }));
+    })
+    .await;
+    assert_eq!(notes(&result), [is_blocked("free")]);
+    assert_undone(result);
+    assert_eq!(fingerprint(&fake), before);
+    let mut state = fake.state();
+    let calls = &state.calls;
+    let used_again = calls.iter().any(|call| call.contains("Wired connection 1"));
+    assert!(!used_again, "{calls:?}");
+    assert_eq!(state.device("eth1").activation, 3000);
+    state.meanwhile = None;
+    state.device("eth2").autoconnect = true;
+    state.use_by_itself();
+    assert_eq!(state.device("eth2").active, None);
+}
+
+#[tokio::test]
+async fn an_adapter_that_lost_its_profile_goes_back() {
+    // Between looking and taking it down, and then it uses nothing.
+    let fake = Fake::new();
+    let manager = fake.manager().await;
+    fake.store(support::automatic("spare", "eth1"));
+    let before = fingerprint(&fake);
+    let change = activation(&manager, "spare", "eth1").await;
+    let mut lost = false;
+    let result = cut(&manager, &change, Duration::from_secs(60), || {
+        fake.state().meanwhile = Some(Box::new(move |method, state| {
+            if !lost && method == "DeactivateConnection" {
+                lost = true;
+                let device = state.device("eth1");
+                (device.active, device.applied) = (None, Settings::new());
+            }
+        }));
+    })
+    .await;
+    assert_undone(result);
+    assert_eq!(fingerprint(&fake), before, "{:?}", fake.calls());
+    assert!(!fake.state().named("spare").is_considered());
+}
+
+#[tokio::test]
+async fn what_is_said_does_not_contradict_itself() {
+    let fake = Fake::new();
+    let manager = fake.impatient_manager(Duration::from_millis(500)).await;
+    fake.store(support::automatic("spare", "eth1"));
+    let change = activation(&manager, "spare", "eth1").await;
+    let result = cut(&manager, &change, Duration::from_secs(60), || {
+        let mut state = fake.state();
+        state.silent.insert("DeactivateConnection", u32::MAX);
+        state.denied.push("Update2");
+    })
+    .await;
+    let said = notes(&result).to_vec();
+    let problem = undone(result).1.unwrap_err();
+    let wanted = "\"spare\" can be used by itself later";
+    assert!(problem.contains(wanted), "{problem}");
+    assert!(fake.state().named("spare").is_considered());
+    assert_eq!(said, [""; 0], "{problem}");
+}
+
+#[tokio::test]
+async fn a_late_use_of_what_was_used_by_itself_does_not_come_back() {
+    for looks in 0..9 {
+        let fake = Fake::new();
+        let manager = fake.impatient_manager(Duration::from_millis(300)).await;
+        fake.store(support::automatic("spare", "eth2"));
+        let uuid = fake
+            .state()
+            .named("spare")
+            .settings
+            .uuid()
+            .map(str::to_owned);
+        let mut change = update(&manager, "spare", &[("ethernet.mtu", "1400")]).await;
+        let Change::Update { activate_on, .. } = &mut change else {
+            panic!("{change:?}");
+        };
+        *activate_on = Some("eth2".to_owned());
+        {
+            let mut state = fake.state();
+            state.silent.insert("ActivateConnection", looks);
+            let mut lost = false;
+            state.meanwhile = Some(Box::new(move |method, state| {
+                let used = "activate spare on eth2".to_owned();
+                let late = state.calls.contains(&used);
+                let device = state.device("eth2");
+                if late && !lost && method == "GetDevices" && device.active == uuid {
+                    lost = true;
+                    device.carrier = false;
+                    (device.active, device.applied) = (None, Settings::new());
+                }
+            }));
+        }
+        let (_listener, guard) = guard().await;
+        let result = manager.change_guarded(&change, &guard, nothing_missing, pending(), |_| {});
+        assert_undone(result.await.unwrap());
+        let mut state = fake.state();
+        state.meanwhile = None;
+        state.device("eth2").carrier = true;
+        state.use_by_itself();
+        let calls = state.calls.clone();
+        assert_eq!(state.device("eth2").active, None, "{looks}: {calls:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_going_back_to_disk_loses_is_reported() {
+    for store in [true, false] {
+        let fake = Fake::new();
+        let manager = fake.manager().await;
+        store_by_hand(&fake, "other");
+        let before = fingerprint(&fake);
+        let assignments = [("wifi.mtu", "1400")];
+        let mut change = match store {
+            true => storing(&manager, "other", &assignments).await,
+            false => update(&manager, "other", &assignments).await,
+        };
+        let (Change::Update { storage, .. } | Change::Store { storage, .. }) = &mut change else {
+            panic!("{change:?}");
+        };
+        *storage = Storage::Memory;
+        let (_, outcome) = bad_for(&manager, &change, Duration::from_secs(60), || {}).await;
+        let same = fingerprint(&fake) == before;
+        assert!(!same, "netplan keeps it");
+        let problem = outcome.unwrap_err();
+        assert!(problem.contains("pmf"), "{problem}");
+    }
+}
+
+#[tokio::test]
+async fn an_adapter_that_went_back_is_not_taken_down_very_late() {
+    // Nobody looks any more when the requests are carried out.
+    for method in ["DeactivateConnection", "Set"] {
+        let fake = Fake::new();
+        let manager = fake.impatient_manager(Duration::from_millis(300)).await;
+        fake.store(support::automatic("spare", "eth1"));
+        let before = fingerprint(&fake);
+        let change = activation(&manager, "spare", "eth1").await;
+        let (_, outcome) = bad_for(&manager, &change, Duration::from_secs(60), || {
+            fake.state().silent.insert(method, 60);
+        })
+        .await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(fingerprint(&fake), before);
+        for _ in 0..70 {
+            manager.devices().await.unwrap();
+        }
+        let used = fake.active("eth1");
+        assert_eq!(used.as_deref(), Some("Wired connection 1"), "{method}");
+        let same = fingerprint(&fake) == before;
+        assert!(same || method == "Set", "{method}: {:?}", fake.calls());
+    }
 }

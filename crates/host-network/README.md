@@ -233,8 +233,16 @@ next change is made.
     taken down before it goes back, which changes nothing on disk. If no adapter uses the profile any more, it is
     stored once more as it is, with the flag `block-autoconnect` (0x20), and read back, as netplan can lose settings
     with that. NetworkManager does not use the profile by itself then, until it is used on purpose. A change without
-    the flag does not end that. Tier 3 tests both. If that is refused, the guard says that the profile can be used by
-    itself later.
+    the flag does not end that. Tier 3 tests all of this. If that is refused, the guard says that the profile can be
+    used by itself later. New profiles of `Manager::add` have the flag too.
+*   **`Disconnect` takes down whatever the adapter uses by the time it is carried out**, which can be the old profile
+    again. So undoing uses `DeactivateConnection`, which names one use of a profile. If that is over or was replaced,
+    NetworkManager refuses it with `ConnectionNotActive`. Otherwise it keeps the profile from being used by itself, as
+    `Disconnect` does. But other profiles can use the adapter at once, unless its `Autoconnect` is turned off first.
+    All of that was tried on a real one, with `dummy` adapters.
+*   **An adapter that only exists in software goes away when it is taken down.** A request to use a profile on it at
+    that moment is denied, as if this user did not have the right to do so. NetworkManager's log has `Authorization
+    request cancelled`. The guard tries again.
 *   **Profiles of the loopback adapter, bridges and tunnels** describe what other programs set up. NetworkManager
     makes them anew when it starts, and deletes them when the adapter uses another profile. They are not part of
     what is stored.
@@ -289,8 +297,8 @@ next change is made.
     connection to the switch, one was kept and taken back with `profiles restore --last`, one was `--temporary` and
     taken back by `apply`, and five commands were refused while another one was being watched. Every time,
     the profiles, the addresses, the routes, and the names and sizes of netplan's files were the same in the end.
-    Not tested: tier 5, `use` and `disconnect` on an adapter with a cable, changes of passwords, undoing the use of
-    a profile on a real adapter, and new profiles, as deleting them again makes netplan rewrite its files.
+    Not tested: tier 5, `use` and `disconnect` on an adapter with a cable, also undone, changes of passwords, and new
+    profiles on disk, as deleting them again makes netplan rewrite its files.
 *   **Tests of signals:** start the tool with `setsid -w` and its output in files. A shell that runs a command which
     ends by SIGINT ends too, and `setsid` without `-w` may not wait.
 *   **Compare with other tools** when something looks wrong: `ip`, `iw`, `ethtool`, `nmcli` and `resolvectl` read

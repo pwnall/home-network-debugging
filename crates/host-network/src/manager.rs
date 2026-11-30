@@ -57,6 +57,8 @@ const NOT_WHILE_UP: [&str; 2] = [
 ];
 /// How NetworkManager says that it has no secrets.
 const NO_SECRETS: &str = "org.freedesktop.NetworkManager.AgentManager.NoSecrets";
+/// How NetworkManager says that a use of a profile is over.
+const NOT_IN_USE: &str = "org.freedesktop.NetworkManager.ConnectionNotActive";
 
 /// A connection to NetworkManager.
 #[derive(Debug, Clone)]
@@ -158,6 +160,9 @@ pub struct ActiveProfile {
     pub default4: bool,
     /// Whether it has the preferred IPv6 default route.
     pub default6: bool,
+    /// This use of the profile. If it is used again, that is another one.
+    #[serde(skip)]
+    path: OwnedObjectPath,
 }
 
 /// A stored profile.
@@ -452,7 +457,7 @@ impl Manager {
         }))
     }
 
-    async fn read_active(&self, path: &str) -> Result<Option<ActiveProfile>> {
+    async fn read_active(&self, path: &OwnedObjectPath) -> Result<Option<ActiveProfile>> {
         let properties = self.current_properties(path, ACTIVE_INTERFACE).await?;
         Ok(properties.map(|properties| ActiveProfile {
             id: properties.text("Id"),
@@ -460,6 +465,7 @@ impl Manager {
             up: properties.number("State") == 2,
             default4: properties.flag("Default"),
             default6: properties.flag("Default6"),
+            path: path.clone(),
         }))
     }
 
@@ -802,12 +808,38 @@ impl Manager {
     }
 
     /// Takes an adapter down. NetworkManager does not bring it up by itself then.
+    ///
+    /// That is for whatever the adapter uses by the time that NetworkManager does so.
     pub async fn disconnect(&self, interface: &str) -> Result<()> {
         let device = self.device(interface).await?;
         let what = format!("disconnect {interface}");
         self.call(&device.path, DEVICE_INTERFACE, "Disconnect", what, &())
             .await?;
         Ok(())
+    }
+
+    /// Takes an adapter down, unless it does not use its profile any more, or uses it anew, since it was read. Returns
+    /// whether it does. NetworkManager does not bring it up by itself then, and does not use the profile by itself.
+    /// Whether it may use the adapter by itself has to be put back later, also after errors.
+    pub(crate) async fn stop_using(&self, device: &Device) -> Result<bool> {
+        let Device {
+            interface, active, ..
+        } = device;
+        let Some(active) = active else {
+            return Ok(false);
+        };
+        // It would use another profile at once.
+        if device.autoconnect {
+            self.set_autoconnect(interface, false).await?;
+        }
+        let what = format!("stop using the profile {:?} on {interface}", active.id);
+        let stopped = self
+            .call(ROOT, NAME, "DeactivateConnection", what, &active.path)
+            .await;
+        match stopped {
+            Err(error) if error.has_dbus_name(&[NOT_IN_USE]) => Ok(false),
+            stopped => stopped.map(|_| true),
+        }
     }
 
     /// Says whether NetworkManager may use profiles on an adapter by itself.

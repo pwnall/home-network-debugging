@@ -225,6 +225,53 @@ async fn block(manager: &Manager) -> Result<(), String> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "makes an adapter, and removes it again"]
+async fn write_undone_use_of_a_profile() {
+    let manager = Manager::connect().await.unwrap();
+    remove_leftovers(&manager).await;
+    let before = everything(&manager).await;
+    let result = use_for_a_while(&manager).await;
+    remove_leftovers(&manager).await;
+    result.unwrap();
+    assert!(eventually(|| !kernel_has("192.0.2.2") && !kernel_has("192.0.2.3")).await);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(everything(&manager).await, before);
+}
+
+/// The adapter goes back. The undone profile does not come back, other than in [`block`], where nothing was undone.
+async fn use_for_a_while(manager: &Manager) -> Result<(), String> {
+    for stop in [false, true] {
+        let usual = settings("192.0.2.3/24");
+        let usual = manager.add(&usual, Storage::Memory).await.map_err(text)?;
+        let mut other = settings("192.0.2.2/24");
+        other.set("connection.autoconnect", "yes").map_err(text)?;
+        let other = manager.add(&other, Storage::Memory).await.map_err(text)?;
+        check(usual.in_memory && other.in_memory, "a profile is on disk")?;
+        manager.activate(&usual, None).await.map_err(text)?;
+        let change = Change::Activate {
+            profile: Box::new(other.clone()),
+            interface: ADAPTER.to_owned(),
+        };
+        let notes = undone(manager, &change, stop).await?;
+        check(
+            matches!(&notes[..], [note] if note.contains("by itself until")),
+            &format!("{notes:?}"),
+        )?;
+        manager.delete(&usual).await.map_err(text)?;
+        check(
+            !eventually(|| kernel_has("192.0.2.2")).await,
+            "the undone profile came back",
+        )?;
+        remove_leftovers(manager).await;
+        check(
+            eventually(|| !kernel_has("192.0.2.2")).await,
+            "its adapter stays",
+        )?;
+    }
+    Ok(())
+}
+
 /// Stores the profile as it is, with `flags` that the library only has for undoing. Without a flag for where it is
 /// stored, it stays in memory.
 async fn update2(profile: &Profile, flags: u32) -> zbus::Result<()> {
@@ -321,7 +368,8 @@ async fn exercise(manager: &Manager) -> Result<(), String> {
             undone(manager, &change, stop).await?;
         }
         let change = temporary("192.0.2.2/24", manager).await?;
-        undone(manager, &change, stop).await?;
+        let notes = undone(manager, &change, stop).await?;
+        check(notes.is_empty(), &format!("{notes:?}"))?;
     }
 
     // An adapter that cannot come up.
@@ -343,8 +391,9 @@ async fn temporary(address: &str, manager: &Manager) -> Result<Change, String> {
     })
 }
 
-/// Makes a change that breaks something, or that is stopped. It must leave nothing behind.
-async fn undone(manager: &Manager, change: &Change, stop: bool) -> Result<(), String> {
+/// Makes a change that breaks something, or that is stopped. It must leave nothing behind. Returns what cannot be
+/// compared.
+async fn undone(manager: &Manager, change: &Change, stop: bool) -> Result<Vec<String>, String> {
     let before = everything(manager).await;
     let (applied, _) = manager.applied(ADAPTER).await.map_err(text)?;
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -387,7 +436,10 @@ async fn undone(manager: &Manager, change: &Change, stop: bool) -> Result<(), St
         .await
         .map_err(text)?;
     let Guarded::Undone {
-        reason, outcome, ..
+        reason,
+        outcome,
+        notes,
+        ..
     } = result
     else {
         return Err(format!("the change was kept: {result:?}"));
@@ -409,5 +461,6 @@ async fn undone(manager: &Manager, change: &Change, stop: bool) -> Result<(), St
         "the adapter's settings were not put back",
     )?;
     let now = everything(manager).await;
-    check(now == before, "something else is not as it was")
+    check(now == before, "something else is not as it was")?;
+    Ok(notes)
 }

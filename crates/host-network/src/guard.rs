@@ -288,6 +288,8 @@ impl Change {
 struct Stored {
     profile: Option<Profile>,
     diffs: Vec<PropertyDiff>,
+    /// Whether an adapter used the profile before.
+    was_used: bool,
 }
 
 /// What was done, as far as undoing it has to know.
@@ -401,6 +403,8 @@ impl Manager {
                 if sent.has_secrets() {
                     sent.add_hidden(secrets);
                 }
+                // NetworkManager can use it by itself because it is stored.
+                let was_used = self.is_used(profile).await;
                 let updated = self.request_update(profile, &sent, storage, true).await;
                 record.noting_stored(updated)?;
                 // The object can be another one now.
@@ -410,6 +414,7 @@ impl Manager {
                 Ok(Stored {
                     diffs: profile.settings.diff(&updated.settings),
                     profile: Some(updated),
+                    was_used,
                 })
             }
             Change::Add {
@@ -425,11 +430,12 @@ impl Manager {
                 Ok(Stored {
                     diffs: Settings::new().diff(&added.settings),
                     profile: Some(added),
+                    was_used: false,
                 })
             }
             Change::Activate { profile, .. } => Ok(Stored {
                 profile: Some(profile.as_ref().clone()),
-                diffs: Vec::new(),
+                ..Stored::default()
             }),
             Change::Reapply { .. } | Change::Disconnect { .. } => Ok(Stored::default()),
         }
@@ -511,8 +517,9 @@ impl Manager {
                 }
                 Ok((Applied::Disconnected, None))
             }
+            (Change::Store { .. }, _) if stored.was_used => Ok((Applied::LeftAlone, None)),
             (Change::Store { .. }, Some(profile)) if self.is_used(profile).await => {
-                Ok((Applied::LeftAlone, None))
+                Ok((Applied::ByItself, None))
             }
             _ => Ok((Applied::NotActive, None)),
         }
