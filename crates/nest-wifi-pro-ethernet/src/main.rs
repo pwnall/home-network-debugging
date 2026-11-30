@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
-use nest_wifi_pro_ethernet::{format_mac, NestScanner, PacketType};
+use nest_wifi_pro_ethernet::{NestScanner, PacketType, format_mac};
 use std::path::PathBuf;
 
 /// The command-line interface configuration for the Nest WiFi Pro packet analyzer.
@@ -67,12 +67,14 @@ fn main() -> Result<()> {
                     }
                     scanner.process_packet(packet.data, cli.log_details);
                 }
+                // No packet is waiting, as the capture does not block.
                 Err(pcap::Error::TimeoutExpired) => {
-                    // Should only happen in blocking mode, but harmless
-                }
-                Err(_) => {
-                    // In non-blocking mode, this is typically TimeoutExpired or WouldBlock.
                     std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                // Such as an adapter that was unplugged. What was captured so far is still useful.
+                Err(error) => {
+                    eprintln!("The capture ended early: {error}");
+                    break;
                 }
             }
         }

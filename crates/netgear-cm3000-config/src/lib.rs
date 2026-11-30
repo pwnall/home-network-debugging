@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use url::Url;
 
+#[derive(Debug)]
 pub struct ModemClient {
     client: reqwest::Client,
     base_url: Url,

@@ -35,6 +35,17 @@ build: _libpcap-shim
 test: _libpcap-shim
     cargo test --locked
 
+# What every commit has to pass: formatting, lints, tests, unused dependencies. Offline.
+check: _libpcap-shim
+    cargo fmt --all --check
+    cargo clippy --locked --workspace --all-targets -- -D warnings
+    cargo test --locked --workspace
+    if command -v cargo-machete >/dev/null; then cargo machete; else echo "cargo-machete is not installed"; fi
+
+# Report known vulnerabilities in dependencies. Needs the Internet and cargo-deny.
+audit:
+    cargo deny check advisories
+
 # Install the capability runner (asks for a sudo password; repeat only when crates/dev-runner changes).
 bless-dev-runner:
     #!/usr/bin/env bash

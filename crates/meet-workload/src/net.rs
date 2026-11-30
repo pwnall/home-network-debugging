@@ -81,7 +81,7 @@ pub fn is_local(ip: IpAddr) -> bool {
 }
 
 /// What a sender could not send on time. These packets look lost to the other end.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct SendCounters {
     skipped: AtomicU32,
     errors: AtomicU32,
@@ -137,6 +137,7 @@ impl Sender {
     }
 }
 
+#[derive(Debug)]
 struct Session {
     nonce: u64,
     /// Wall-clock milliseconds at the start of the client's first second.
@@ -185,6 +186,7 @@ impl Drop for Session {
     }
 }
 
+#[derive(Debug)]
 pub struct Server {
     socket: Arc<UdpSocket>,
     allow_public: bool,
@@ -477,6 +479,7 @@ impl Server {
 }
 
 /// The client's view of a call in progress.
+#[derive(Debug)]
 pub struct Progress {
     /// Server to client, measured here.
     pub down: Vec<Bucket>,
@@ -491,6 +494,7 @@ pub struct Progress {
     pub elapsed: Duration,
 }
 
+#[derive(Debug)]
 struct ClientState {
     receiver: Receiver,
     up: Vec<Bucket>,
@@ -499,6 +503,7 @@ struct ClientState {
     server: (u32, u32),
 }
 
+#[derive(Debug)]
 pub struct Client {
     session: u64,
     start: Instant,

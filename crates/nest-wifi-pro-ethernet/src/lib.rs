@@ -113,6 +113,7 @@ pub struct NestDevice {
 }
 
 /// A scanner that processes raw network packets and builds a profile of detected Nest devices.
+#[derive(Debug)]
 pub struct NestScanner {
     /// A mapping of MAC addresses to detected Nest devices.
     pub devices: HashMap<[u8; 6], NestDevice>,
@@ -363,28 +364,28 @@ impl NestScanner {
     /// Identifies specific mDNS services advertised by the device.
     fn check_mdns(value: &LaxSlicedPacket) -> HashSet<String> {
         let mut services = HashSet::new();
-        if let Some(etherparse::TransportSlice::Udp(ref udp)) = value.transport {
-            if udp.destination_port() == 5353 {
-                let payload = udp.payload();
-                let known_services = [
-                    ("_googlecast", "Google Cast"),
-                    ("_matter", "Matter"),
-                    ("_ipp", "IPP"),
-                    ("_googlezone", "Google Zone"),
-                    ("_sleep-proxy", "Sleep Proxy"),
-                ];
-                for (pattern, label) in &known_services {
-                    if payload
-                        .windows(pattern.len())
-                        .any(|window| window == pattern.as_bytes())
-                    {
-                        services.insert(label.to_string());
-                    }
+        if let Some(etherparse::TransportSlice::Udp(ref udp)) = value.transport
+            && udp.destination_port() == 5353
+        {
+            let payload = udp.payload();
+            let known_services = [
+                ("_googlecast", "Google Cast"),
+                ("_matter", "Matter"),
+                ("_ipp", "IPP"),
+                ("_googlezone", "Google Zone"),
+                ("_sleep-proxy", "Sleep Proxy"),
+            ];
+            for (pattern, label) in &known_services {
+                if payload
+                    .windows(pattern.len())
+                    .any(|window| window == pattern.as_bytes())
+                {
+                    services.insert(label.to_string());
                 }
-                // If we didn't match a known service but it's 5353, still return something
-                if services.is_empty() {
-                    services.insert("Other mDNS".to_string());
-                }
+            }
+            // If we didn't match a known service but it's 5353, still return something
+            if services.is_empty() {
+                services.insert("Other mDNS".to_string());
             }
         }
         services
@@ -392,15 +393,14 @@ impl NestScanner {
 
     /// Checks if an ICMPv6 packet is a Router Advertisement and extracts the source address.
     fn check_ipv6_ra(value: &LaxSlicedPacket) -> Option<IPv6Info> {
-        if let Some(etherparse::TransportSlice::Icmpv6(ref icmp)) = value.transport {
-            if icmp.type_u8() == 134 {
-                if let Some(LaxNetSlice::Ipv6(ref ip6)) = value.net {
-                    let source = std::net::Ipv6Addr::from(ip6.header().source());
-                    return Some(IPv6Info {
-                        source: source.to_string(),
-                    });
-                }
-            }
+        if let Some(etherparse::TransportSlice::Icmpv6(ref icmp)) = value.transport
+            && icmp.type_u8() == 134
+            && let Some(LaxNetSlice::Ipv6(ref ip6)) = value.net
+        {
+            let source = std::net::Ipv6Addr::from(ip6.header().source());
+            return Some(IPv6Info {
+                source: source.to_string(),
+            });
         }
         None
     }

@@ -23,3 +23,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "meet-workload"
 path = "src/main.rs"
+
+[lints]
+workspace = true

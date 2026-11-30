@@ -102,6 +102,7 @@ pub fn create_private(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// What the server measured in one call.
+#[derive(Debug)]
 pub struct ServerRecord {
     pub session: u64,
     /// Wall-clock milliseconds at the start of the client's first second.
@@ -120,6 +121,7 @@ pub struct ServerRecord {
     pub contact_s: f64,
 }
 
+#[derive(Debug)]
 struct Waiting {
     name: String,
     /// When a client that is still calling could be done.
@@ -142,6 +144,7 @@ impl Waiting {
     }
 }
 
+#[derive(Debug)]
 pub struct Collector {
     dir: PathBuf,
     listener: TcpListener,

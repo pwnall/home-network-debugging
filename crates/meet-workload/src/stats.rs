@@ -72,6 +72,7 @@ pub fn quantile<T: Copy>(sorted: &[T], q: f64) -> Option<T> {
     Some(sorted[(last as f64 * q).round() as usize])
 }
 
+#[derive(Debug)]
 struct Stream {
     media: Media,
     plan: Vec<Packet>,
@@ -113,6 +114,7 @@ impl Stream {
 }
 
 /// Measures one direction of a call. Times are microseconds from the local start of the call.
+#[derive(Debug)]
 pub struct Receiver {
     streams: Vec<Stream>,
     buckets: Vec<Bucket>,
