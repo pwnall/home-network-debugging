@@ -32,6 +32,8 @@ const OPEN: &[&str] = &[
     "ipdiag",
     "dnsdiag",
     "home",
+    "voice",
+    "voicestat",
 ];
 const PROTECTED: &[&str] = &[
     "syslog",
@@ -55,6 +57,9 @@ const PROTECTED: &[&str] = &[
     "packetfilter",
     "apphosting",
     "pshosts",
+    "remoteaccess",
+    "voiceconfig",
+    "update",
 ];
 
 pub type Settings = BTreeMap<String, String>;
@@ -88,6 +93,23 @@ pub struct State {
     pub failing: u32,
     /// Asks a question instead of saving.
     pub asks: bool,
+    /// Stores changes, and then sends the browser to this page instead.
+    pub sends_to: Option<&'static str>,
+    /// Answers this many requests with an error after storing a change.
+    pub failing_after_save: u32,
+    /// Ends all sessions after storing a change, and has no room for another.
+    pub locks_out_after_save: bool,
+    /// Refuses this many changes.
+    pub refusing: u32,
+    /// Answers requests for the login page with this status.
+    pub login_page_status: Option<u16>,
+    /// Answers a wrong code with this status.
+    pub wrong_code_status: Option<u16>,
+    /// Asks a question when a reset is pressed.
+    pub reset_asks: bool,
+    /// Restarts when asked to.
+    pub restarts: bool,
+    pub uptime: &'static str,
 
     // Records.
     pub requests: Vec<String>,
@@ -179,6 +201,15 @@ impl FakeGateway {
                 lies: false,
                 failing: 0,
                 asks: false,
+                sends_to: None,
+                failing_after_save: 0,
+                locks_out_after_save: false,
+                refusing: 0,
+                login_page_status: None,
+                wrong_code_status: None,
+                reset_asks: false,
+                restarts: true,
+                uptime: "2:00:00:00",
                 requests: Vec::new(),
                 login_attempts: 0,
                 saves: 0,
@@ -242,6 +273,9 @@ impl Respond for Fake {
 
 impl State {
     fn get_page(&mut self, page: &str, cookie: Option<String>, forgot: bool) -> ResponseTemplate {
+        if let Some(status) = self.login_page_status.filter(|_| page == "login") {
+            return ResponseTemplate::new(status);
+        }
         let open = OPEN.contains(&page);
         if !open && !PROTECTED.contains(&page) && page != "login" {
             return ResponseTemplate::new(400);
@@ -365,7 +399,14 @@ impl State {
                 self.flash(&id, flash);
                 redirect("routerpasswd")
             }
-            "reset" => redirect("reset"),
+            "reset" if self.reset_asks => redirect("restart"),
+            "reset" => {
+                if form.contains_key("Restart") && self.restarts {
+                    self.uptime = "0:00:00:05";
+                    self.failing = 2;
+                }
+                redirect("reset")
+            }
             _ => self.post_settings(page, &id, form),
         }
     }
@@ -409,12 +450,24 @@ impl State {
                 .insert("syslog".to_owned(), on);
             return redirect(page);
         }
-        session.flash = Some((false, "Changes saved".to_owned()));
+        if self.refusing > 0 {
+            self.refusing -= 1;
+            session.flash = Some((true, "Please try again later.".to_owned()));
+            return redirect(page);
+        }
+        if self.sends_to.is_none() {
+            session.flash = Some((false, "Changes saved".to_owned()));
+        }
         session.view.extend(submitted.clone());
         if !self.lies {
             self.settings.get_mut(page).unwrap().extend(submitted);
         }
-        redirect(page)
+        self.failing = self.failing_after_save;
+        if self.locks_out_after_save {
+            self.sessions.clear();
+            self.max_sessions = 0;
+        }
+        redirect(self.sends_to.unwrap_or(page))
     }
 
     fn log_in(&mut self, id: &str, nonce: &str, form: &Settings) -> ResponseTemplate {
@@ -441,7 +494,10 @@ impl State {
             return redirect(&session.wanted.clone());
         }
         session.flash = Some((true, "The access code is not valid.".to_owned()));
-        redirect("login")
+        match self.wrong_code_status {
+            Some(status) => ResponseTemplate::new(status),
+            None => redirect("login"),
+        }
     }
 
     fn flash(&mut self, id: &str, (error, text): (bool, &str)) {
@@ -496,9 +552,14 @@ impl State {
             }
             "ippass" => form(&format!(
                 r#"<select name="allocmode" onchange="this.form.submit()">{}</select>
-                <select name="passmode" onchange="this.form.submit()">{}</select>
+                <select name="passmode" onchange="this.form.submit()" {}>{}</select>
                 <input type="text" name="passmac" value="{}" maxlength="17" {}>{save}"#,
                 options(&["normal", "passthrough"], &view["allocmode"]),
+                if view["allocmode"] == "passthrough" {
+                    ""
+                } else {
+                    "disabled"
+                },
                 options(&["dhcps-fcfs", "dhcps-fixed"], &view["passmode"]),
                 view["passmac"],
                 if view["passmode"] == "dhcps-fixed" {
@@ -514,7 +575,10 @@ impl State {
             )),
             "wconfig" => form(&format!(
                 r#"<select name="wl80211on">{}</select><table><tr><th>Password Default: {WIFI_KEY}</th>
-                <td><input type="text" name="key11" value="{}"></td></tr></table>{save}"#,
+                <td><input type="text" name="key11" value="{}"></td></tr><tr><th>Guest password</th>
+                <td><input type="text" name="unlisted" value="{WIFI_KEY}" disabled></td></tr></table>
+                <div class="status-line"><div class="status-label">Password</div>
+                <div class="status-value">{WIFI_KEY}</div></div>{save}"#,
                 options(&["off", "on"], &view["wl80211on"]),
                 view["key11"],
             )),
@@ -536,8 +600,14 @@ impl State {
                 r#"<input type="text" name="oldpassword" maxlength="32"><input type="text"
                 name="newpassword" maxlength="32"><input type="submit" name="UseNew" value="Use">"#,
             ),
-            "reset" => form(r#"<input type="submit" name="ResetConn" value="Reset Connection">"#),
-            "restart" => form(r#"<input type="submit" name="Restart" value="Restart">"#),
+            "reset" => form(
+                r#"<input type="submit" name="ResetConn" value="Reset Connection">
+                <input type="submit" name="Restart" value="Restart">"#,
+            ),
+            "restart" => form(
+                r#"<input type="submit" name="Continue" value="Continue">
+                <input type="submit" name="Cancel" value="Cancel">"#,
+            ),
             "diag" => {
                 let refresh = if self.diag_polls_left > 0 {
                     self.diag_polls_left -= 1;
@@ -562,7 +632,7 @@ impl State {
             "sysinfo" => rows(&[
                 ("Model Number", "BGW320-500"),
                 ("Software Version", "6.40.4"),
-                ("Time Since Last Reboot", "2:00:00:00"),
+                ("Time Since Last Reboot", self.uptime),
             ]),
             "broadbandstatistics" => format!(
                 "<h2>Primary Broadband</h2>{}<h2>IPv4 Statistics</h2>{}",

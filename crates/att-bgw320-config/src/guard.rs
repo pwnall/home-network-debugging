@@ -6,6 +6,7 @@
 //! watches the connection for a while, and puts the old settings back if the connection fails or if it
 //! is told to stop.
 
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::pin;
@@ -22,9 +23,10 @@ use crate::settings::{Applied, Change, PageSettings};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
-/// How long to keep trying to put old settings back, and how often.
+/// How long to keep trying to put old settings back.
 const ROLLBACK_LIMIT: Duration = Duration::from_secs(15 * 60);
-const ROLLBACK_RETRY: Duration = Duration::from_secs(10);
+/// How often the gateway can refuse to have them back.
+const ROLLBACK_REFUSALS: u32 = 5;
 
 /// How long a change is watched, and how.
 #[derive(Debug, Clone)]
@@ -33,6 +35,8 @@ pub struct Guard {
     pub hold: Duration,
     /// How long the connection can fail before the change is undone.
     pub grace: Duration,
+    /// The pause between attempts to undo a change.
+    pub retry: Duration,
     /// What has to work.
     pub checks: Vec<ConnectionCheck>,
 }
@@ -51,8 +55,9 @@ pub struct ConnectionCheck {
 pub enum Probe {
     /// Opens a TCP connection to an address.
     Tcp(SocketAddr),
-    /// Looks up a name.
-    Lookup(String),
+    /// Looks up a new name in a domain that has addresses for every name. Other names would be answered
+    /// from a cache, without using the network.
+    LookupIn(String),
 }
 
 impl Probe {
@@ -61,13 +66,20 @@ impl Probe {
         let attempt = async {
             match self {
                 Self::Tcp(address) => TcpStream::connect(address).await.is_ok(),
-                Self::Lookup(name) => lookup_host((name.as_str(), 443))
+                // The dot at the end keeps the local network's domain out.
+                Self::LookupIn(domain) => lookup_host(format!("{}.{domain}.:443", fresh_label()))
                     .await
                     .is_ok_and(|mut addresses| addresses.next().is_some()),
             }
         };
         timeout(PROBE_TIMEOUT, attempt).await.unwrap_or(false)
     }
+}
+
+/// A name that nobody looked up before.
+fn fresh_label() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    format!("guard-{:016x}", RandomState::new().hash_one(0))
 }
 
 impl ConnectionCheck {
@@ -114,9 +126,8 @@ impl ConnectionCheck {
         });
         checks.push(Self {
             name: "DNS".to_owned(),
-            // Names are cached, so several are used.
-            probes: ["www.cloudflare.com", "www.google.com", "www.wikipedia.org"]
-                .map(|name| Probe::Lookup(name.to_owned()))
+            probes: ["github.io", "blogspot.com", "wordpress.com"]
+                .map(|domain| Probe::LookupIn(domain.to_owned()))
                 .to_vec(),
         });
         checks
@@ -137,6 +148,7 @@ impl Guard {
         Self {
             hold: Duration::from_secs(hold),
             grace: Duration::from_secs(45),
+            retry: Duration::from_secs(10),
             checks: ConnectionCheck::defaults(host),
         }
     }
@@ -153,16 +165,38 @@ pub struct GuardReport {
     pub failed_rounds: u32,
 }
 
+/// Why a guarded change was undone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UndoReason {
+    /// The guard was told to stop.
+    Stopped,
+    /// Something that worked before the change did not work any more.
+    ConnectionFailed(String),
+    /// The change itself failed halfway.
+    RequestFailed(String),
+}
+
+impl fmt::Display for UndoReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("told to stop"),
+            Self::ConnectionFailed(why) | Self::RequestFailed(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The result of a guarded change.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Guarded {
     /// The change was made, and the connection survived it.
     Kept(Applied, GuardReport),
-    /// The change was undone.
+    /// The change had to be undone. `outcome` says whether that worked.
     Undone {
         /// Why.
-        reason: String,
+        reason: UndoReason,
         /// What the settings are now.
         outcome: Aftermath,
         /// What was seen before.
@@ -173,12 +207,16 @@ pub enum Guarded {
 impl Gateway {
     /// Changes settings like [`Gateway::apply`], and puts the old ones back if the connection fails.
     ///
-    /// `stop` ends the watch early, and undoes the change. `progress` is told what is going on.
+    /// `stop` ends the watch early, and undoes the change. Before the change, it only ends the call. While
+    /// old settings are put back, it has no effect.
+    ///
+    /// `progress` is told what is going on. It must not panic, as nothing would be undone then. Mind that
+    /// `eprintln!` panics once the terminal is gone.
     ///
     /// # Errors
     ///
-    /// When the change cannot be made, in the same ways as [`Gateway::apply`]. The connection failing
-    /// is not an error, but [`Guarded::Undone`].
+    /// When the change cannot be made and the settings are as they were. The connection failing, and a
+    /// change that failed halfway, are not errors, but [`Guarded::Undone`].
     pub async fn apply_guarded(
         &mut self,
         page: Page,
@@ -194,42 +232,56 @@ impl Gateway {
             });
         }
         let mut stop = pin!(stop);
-        let mut checks = Vec::new();
-        for check in &guard.checks {
-            if check.works().await {
-                checks.push(check.clone());
-            } else {
-                progress(&format!(
-                    "{} does not work, so it is not watched",
-                    check.name
-                ));
+        let mut report = GuardReport {
+            watched: Vec::new(),
+            rounds: 0,
+            failed_rounds: 0,
+        };
+        let prepare = async {
+            let mut checks = Vec::new();
+            for check in &guard.checks {
+                if check.works().await {
+                    checks.push(check.clone());
+                } else {
+                    progress(&format!(
+                        "{} does not work, so it is not watched",
+                        check.name
+                    ));
+                }
             }
-        }
+            (checks, self.settings(page).await)
+        };
+        let (checks, before) = tokio::select! {
+            biased;
+            () = &mut stop => {
+                return Ok(Guarded::Undone {
+                    reason: UndoReason::Stopped,
+                    outcome: Aftermath::Unchanged,
+                    report,
+                });
+            }
+            prepared = prepare => prepared,
+        };
+        let before = before?;
         if checks.is_empty() {
             return Err(Error::Unavailable {
                 page,
                 what: "nothing works, so there is no connection to guard".to_owned(),
             });
         }
-        let mut report = GuardReport {
-            watched: checks.iter().map(|check| check.name.clone()).collect(),
-            rounds: 0,
-            failed_rounds: 0,
-        };
-        let before = self.settings(page).await?;
+        report.watched = checks.iter().map(|check| check.name.clone()).collect();
         progress(&format!("changing {page}"));
         let applied = match self.apply_from(&before, changes).await {
             Ok(applied) if applied.diffs.is_empty() => return Ok(Guarded::Kept(applied, report)),
             Ok(applied) => applied,
-            // The change may have been made, and may have cut the connection.
-            Err(error @ (Error::Http { .. } | Error::Status { .. })) => {
+            Err(error) if error.aftermath().is_none_or(Aftermath::is_good) => return Err(error),
+            Err(error) => {
                 return Ok(Guarded::Undone {
-                    reason: error.to_string(),
-                    outcome: self.undo(&before, &mut progress).await,
+                    outcome: self.undo(&before, guard.retry, &mut progress).await,
+                    reason: UndoReason::RequestFailed(error.chain()),
                     report,
                 });
             }
-            Err(error) => return Err(error),
         };
         progress(&format!(
             "changed; watching {} for {} s",
@@ -238,8 +290,9 @@ impl Gateway {
         ));
         let watch = watch(&checks, guard, &mut report, &mut progress);
         let failure = tokio::select! {
-            failure = watch => failure,
-            () = &mut stop => Some("told to stop".to_owned()),
+            biased;
+            () = &mut stop => Some(UndoReason::Stopped),
+            failure = watch => failure.map(UndoReason::ConnectionFailed),
         };
         let Some(reason) = failure else {
             return Ok(Guarded::Kept(applied, report));
@@ -247,22 +300,33 @@ impl Gateway {
         progress(&format!("undoing the change: {reason}"));
         Ok(Guarded::Undone {
             reason,
-            outcome: self.undo(&before, &mut progress).await,
+            outcome: self.undo(&before, guard.retry, &mut progress).await,
             report,
         })
     }
 
     /// Puts old settings back, for as long as it takes.
-    async fn undo(&mut self, before: &PageSettings, progress: &mut impl FnMut(&str)) -> Aftermath {
+    async fn undo(
+        &mut self,
+        before: &PageSettings,
+        retry: Duration,
+        progress: &mut impl FnMut(&str),
+    ) -> Aftermath {
         let deadline = Instant::now() + ROLLBACK_LIMIT;
+        let mut refusals = 0;
         loop {
             let outcome = self.recover(before).await;
-            let unknown = matches!(outcome, Aftermath::Unknown(_));
-            if !unknown || Instant::now() > deadline {
+            match outcome {
+                Aftermath::Unchanged | Aftermath::RolledBack(_) => return outcome,
+                // Some changes cannot be undone, but the gateway may also just be busy.
+                Aftermath::LeftChanged(_) => refusals += 1,
+                Aftermath::Unknown(_) => {}
+            }
+            if refusals >= ROLLBACK_REFUSALS || Instant::now() > deadline {
                 return outcome;
             }
             progress(&format!("cannot undo it yet: {outcome}"));
-            sleep(ROLLBACK_RETRY).await;
+            sleep(retry).await;
         }
     }
 }
@@ -343,6 +407,7 @@ mod tests {
         let guard = Guard {
             hold: Duration::from_millis(50),
             grace: Duration::ZERO,
+            retry: Duration::ZERO,
             checks: Vec::new(),
         };
         let checks = [check(listener.local_addr().unwrap())];
@@ -357,6 +422,7 @@ mod tests {
         let guard = Guard {
             hold: Duration::from_millis(50),
             grace: Duration::from_millis(100),
+            retry: Duration::ZERO,
             checks: Vec::new(),
         };
         let checks = [check("127.0.0.1:1".parse().unwrap())];
@@ -364,6 +430,11 @@ mod tests {
         let reason = watch(&checks, &guard, &mut report, &mut |_| ()).await;
         assert!(reason.unwrap().starts_with("test did not work"));
         assert!(report.failed_rounds >= 2);
+    }
+
+    #[test]
+    fn looked_up_names_are_new() {
+        assert_ne!(fresh_label(), fresh_label());
     }
 
     #[test]

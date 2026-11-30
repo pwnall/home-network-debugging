@@ -34,7 +34,8 @@ pub enum Error {
     /// The gateway turned the access code down. Do not try again with the same code.
     #[error(
         "the gateway rejected the access code{}. Check `gateway.access-code`. Do not keep trying: it \
-         is not known whether the gateway locks out repeated failures",
+         is not known whether the gateway locks out repeated failures. A code is not tried again \
+         until `--retry-code` (`Gateway::forget_rejection`) asks for it",
         detail(.message)
     )]
     AccessCodeRejected {
@@ -133,16 +134,43 @@ pub enum Error {
         outcome: Aftermath,
     },
 
+    /// A change was sent to the gateway, but it is not known what the gateway made of it.
+    #[error("the change to {page} was interrupted. {outcome}")]
+    Interrupted {
+        /// The page.
+        page: Page,
+        /// What went wrong.
+        #[source]
+        source: Box<Error>,
+        /// What the settings are now.
+        outcome: Aftermath,
+    },
+
     /// The gateway wants another button pressed before it applies a change.
     #[error(
         "{page} asks for a confirmation that this library does not know. Buttons: {}. Nothing was \
-         confirmed", .buttons.join(", ")
+         confirmed. {outcome}", .buttons.join(", ")
     )]
     ConfirmationNeeded {
         /// The page.
         page: Page,
         /// The buttons on offer.
         buttons: Vec<String>,
+        /// What the settings are now.
+        outcome: Aftermath,
+    },
+
+    /// The access code was changed, or may have been, but the new one could not be tried.
+    #[error(
+        "the access code {}, but the new one could not be checked. Keep both codes until one is \
+         known to work", if *.certain { "was changed" } else { "may have been changed" }
+    )]
+    CodeNotChecked {
+        /// Whether the gateway confirmed the change.
+        certain: bool,
+        /// Why the new code could not be checked.
+        #[source]
+        source: Box<Error>,
     },
 
     /// An action that is not available in the page's current state.
@@ -174,8 +202,35 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// What a failed change left behind, if this is a failed change.
+    #[must_use]
+    pub fn aftermath(&self) -> Option<&Aftermath> {
+        match self {
+            Self::Rejected { outcome, .. }
+            | Self::NotApplied { outcome, .. }
+            | Self::Interrupted { outcome, .. }
+            | Self::ConfirmationNeeded { outcome, .. } => Some(outcome),
+            _ => None,
+        }
+    }
+
+    /// The error and its causes, in one line.
+    #[must_use]
+    pub fn chain(&self) -> String {
+        let mut text = self.to_string();
+        let mut next = std::error::Error::source(self);
+        while let Some(source) = next {
+            text += &format!(": {source}");
+            next = source.source();
+        }
+        text
+    }
+}
+
 /// What a failed change left behind.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Aftermath {
     /// The settings are what they were.
@@ -188,15 +243,21 @@ pub enum Aftermath {
     Unknown(String),
 }
 
+impl Aftermath {
+    /// Whether the settings are known to be what they were.
+    #[must_use]
+    pub fn is_good(&self) -> bool {
+        matches!(self, Self::Unchanged | Self::RolledBack(_))
+    }
+}
+
 impl fmt::Display for Aftermath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unchanged => write!(f, "The settings are unchanged"),
-            Self::RolledBack(diffs) => write!(
-                f,
-                "The gateway kept part of the change ({}), and it was rolled back",
-                list(diffs)
-            ),
+            Self::RolledBack(diffs) => {
+                write!(f, "What had changed was rolled back ({})", list(diffs))
+            }
             Self::LeftChanged(diffs) => {
                 write!(f, "THE GATEWAY KEPT PART OF THE CHANGE: {}", list(diffs))
             }

@@ -5,13 +5,14 @@ mod support;
 use std::future::pending;
 use std::time::Duration;
 
-use att_bgw320_config::actions::{NetworkTest, PingSummary, Prefer, Reset, Step};
+use att_bgw320_config::actions::{NetworkTest, PingSummary, Prefer, Pressed, Reset, Step};
 use att_bgw320_config::error::Aftermath;
-use att_bgw320_config::guard::{ConnectionCheck, Probe};
+use att_bgw320_config::guard::{ConnectionCheck, Probe, UndoReason};
 use att_bgw320_config::{
     AccessCode, Change, Error, Gateway, Guard, Guarded, Page, SessionStore, Snapshot,
 };
 use support::{CODE, DEFAULT_CODE, FakeGateway, WIFI_KEY};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 fn syslog_on() -> Vec<Change> {
@@ -234,10 +235,14 @@ async fn unknown_questions_are_not_answered() {
         .apply(Page::FirewallAdvanced, &[Change::new("algsip", "on")])
         .await
         .unwrap_err();
-    let Error::ConfirmationNeeded { buttons, .. } = &error else {
+    let Error::ConfirmationNeeded {
+        buttons, outcome, ..
+    } = &error
+    else {
         panic!("{error}");
     };
-    assert_eq!(buttons, &["Restart"]);
+    assert_eq!(buttons, &["Continue", "Cancel"]);
+    assert_eq!(*outcome, Aftermath::Unchanged);
     assert!(
         !fake
             .state()
@@ -248,27 +253,140 @@ async fn unknown_questions_are_not_answered() {
 }
 
 #[tokio::test]
-async fn reading_back_waits_for_a_busy_gateway() {
+async fn changes_whose_answer_is_lost_are_recognized() {
+    let change = [Change::new("algsip", "on")];
+    let page = Page::FirewallAdvanced;
+    // The gateway is busy with the change, or does something unknown after it.
+    for (failing, sends_to) in [(1, None), (0, Some("crestart"))] {
+        let fake = FakeGateway::start().await;
+        fake.state().failing_after_save = failing;
+        fake.state().sends_to = sends_to;
+        let applied = fake.client().apply(page, &change).await.unwrap();
+        assert_eq!(applied.diffs.len(), 1);
+        assert_eq!(fake.state().get("dosprotect", "algsip"), "on");
+    }
+    // The gateway did not store it.
+    let fake = FakeGateway::start().await;
+    fake.state().sends_to = Some("crestart");
+    fake.state().lies = true;
+    let error = fake.client().apply(page, &change).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Interrupted {
+                outcome: Aftermath::Unchanged,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn changes_behind_a_question_are_rolled_back() {
+    let fake = FakeGateway::start().await;
+    fake.state().sends_to = Some("restart");
+    let error = fake
+        .client()
+        .apply(Page::FirewallAdvanced, &[Change::new("algsip", "on")])
+        .await
+        .unwrap_err();
+    let Error::ConfirmationNeeded { outcome, .. } = &error else {
+        panic!("{error}");
+    };
+    assert!(matches!(outcome, Aftermath::RolledBack(_)), "{outcome}");
+    assert_eq!(fake.state().get("dosprotect", "algsip"), "off");
+}
+
+#[tokio::test]
+async fn pulldowns_can_unlock_pulldowns() {
+    let fake = FakeGateway::start().await;
+    fake.state()
+        .settings
+        .get_mut("ippass")
+        .unwrap()
+        .insert("allocmode".into(), "normal".into());
+    let changes = [
+        Change::new("passmac", "02:00:00:00:00:01"),
+        Change::new("passmode", "dhcps-fixed"),
+        Change::new("allocmode", "passthrough"),
+    ];
+    let mut gateway = fake.client();
+    let before = gateway.settings(Page::IpPassthrough).await.unwrap();
+    let applied = gateway.apply(Page::IpPassthrough, &changes).await.unwrap();
+    assert_eq!(applied.diffs.len(), 3);
+    assert_eq!(fake.state().get("ippass", "passmac"), "02:00:00:00:00:01");
+    assert_eq!(before.fields["allocmode"].value, "normal");
+}
+
+#[tokio::test]
+async fn rejections_are_remembered_whatever_happens_next() {
+    for (page_status, code_status) in [(Some(503), None), (Some(302), None), (None, Some(403))] {
+        let fake = FakeGateway::start().await;
+        fake.state().code = "another".to_owned();
+        fake.state().login_page_status = page_status;
+        fake.state().wrong_code_status = code_status;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["192.0.2.1.cli", "192.0.2.1.monitor", "192.0.2.1.cli"] {
+            let store = SessionStore::open(&dir.path().join(name), || ()).unwrap();
+            let mut gateway = fake.client().with_session(store);
+            let error = gateway.read(Page::Syslog).await.unwrap_err();
+            assert!(matches!(error, Error::AccessCodeRejected { .. }), "{error}");
+        }
+        assert_eq!(fake.state().login_attempts, 1);
+    }
+}
+
+#[tokio::test]
+async fn failures_that_say_nothing_about_the_code_are_not_rejections() {
+    let fake = FakeGateway::start().await;
+    fake.state().code = "another".to_owned();
+    fake.state().wrong_code_status = Some(503);
+    let mut gateway = fake.client();
+    let error = gateway.read(Page::Syslog).await.unwrap_err();
+    assert!(
+        matches!(error, Error::Status { status: 503, .. }),
+        "{error}"
+    );
+    fake.state().code = CODE.to_owned();
+    gateway.read(Page::Syslog).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_code_that_was_rejected_can_become_right() {
+    let fake = FakeGateway::start().await;
+    let default = AccessCode::new(DEFAULT_CODE);
+    let mut gateway = Gateway::new(&fake.host(), Some(default.clone())).unwrap();
+    gateway.read(Page::Syslog).await.unwrap_err();
+    gateway.reset_access_code(&default).await.unwrap();
+    gateway.read(Page::Syslog).await.unwrap();
+}
+
+#[tokio::test]
+async fn code_changes_are_told_apart_from_failures_to_check_them() {
     let fake = FakeGateway::start().await;
     let mut gateway = fake.client();
-    gateway.read(Page::FirewallAdvanced).await.unwrap();
-    let server = &fake;
-    let busy = async {
-        while server.state().saves == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        // The request after the one that is answered with the saved page.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    };
-    let changes = [Change::new("algsip", "on")];
-    let (result, ()) = tokio::join!(gateway.apply(Page::FirewallAdvanced, &changes), busy);
-    result.unwrap();
-    fake.state().failing = 1;
-    // A page that cannot be read at once is an error for plain reads.
-    assert!(matches!(
-        gateway.read(Page::SysInfo).await,
-        Err(Error::Status { status: 503, .. })
-    ));
+    gateway.read(Page::Syslog).await.unwrap();
+    let sessions = fake.state().session_count();
+    fake.state().max_sessions = sessions;
+    let error = gateway
+        .set_access_code(&AccessCode::new(CODE), &AccessCode::new("made-up-code-2"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::CodeNotChecked { certain: true, .. }),
+        "{error}"
+    );
+    assert_eq!(fake.state().code, "made-up-code-2");
+    // The session that changed the code still works.
+    gateway.read(Page::Syslog).await.unwrap();
+
+    // A reset only needs one session.
+    fake.state().max_sessions = sessions + 1;
+    gateway
+        .reset_access_code(&AccessCode::new(DEFAULT_CODE))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -298,6 +416,7 @@ fn quick_guard(probe: Probe) -> Guard {
     Guard {
         hold: Duration::from_millis(100),
         grace: Duration::from_millis(100),
+        retry: Duration::from_millis(10),
         checks: vec![ConnectionCheck {
             name: "test".to_owned(),
             probes: vec![probe],
@@ -361,7 +480,10 @@ async fn guarded_changes_are_undone_when_the_connection_breaks() {
     else {
         panic!("{result:?}");
     };
-    assert!(reason.contains("test did not work"), "{reason}");
+    assert!(
+        matches!(reason, UndoReason::ConnectionFailed(_)),
+        "{reason}"
+    );
     assert!(matches!(outcome, Aftermath::RolledBack(_)), "{outcome}");
     assert!(report.failed_rounds > 0);
     let now = fake.state().settings.clone();
@@ -385,10 +507,115 @@ async fn guarded_changes_are_undone_when_told_to_stop() {
         .await
         .unwrap();
     assert!(
-        matches!(&result, Guarded::Undone { reason, .. } if reason == "told to stop"),
+        matches!(&result, Guarded::Undone { reason, .. } if *reason == UndoReason::Stopped),
         "{result:?}"
     );
     assert_eq!(fake.state().get("dosprotect", "reflexive"), "off");
+}
+
+#[tokio::test]
+async fn guards_that_are_stopped_early_change_nothing() {
+    let fake = FakeGateway::start().await;
+    let guard = quick_guard(Probe::Tcp(*fake.server.address()));
+    let result = fake
+        .client()
+        .apply_guarded(
+            Page::FirewallAdvanced,
+            &[Change::new("reflexive", "on")],
+            &guard,
+            std::future::ready(()),
+            |_| (),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &result,
+            Guarded::Undone {
+                reason: UndoReason::Stopped,
+                outcome: Aftermath::Unchanged,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    assert_eq!(fake.state().saves, 0);
+}
+
+#[tokio::test]
+async fn guards_try_again_when_the_gateway_refuses_to_undo() {
+    let fake = FakeGateway::start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guard = quick_guard(Probe::Tcp(listener.local_addr().unwrap()));
+    let mut listener = Some(listener);
+    let result = fake
+        .client()
+        .apply_guarded(
+            Page::FirewallAdvanced,
+            &[Change::new("reflexive", "on")],
+            &guard,
+            pending(),
+            |text| {
+                if text.starts_with("changed") {
+                    listener.take();
+                    fake.state().refusing = 1;
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &result,
+            Guarded::Undone {
+                outcome: Aftermath::RolledBack(_),
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    assert_eq!(fake.state().get("dosprotect", "reflexive"), "off");
+}
+
+#[tokio::test]
+async fn guards_undo_changes_that_fail_halfway() {
+    let fake = FakeGateway::start().await;
+    let before = fake.state().settings.clone();
+    let guard = quick_guard(Probe::Tcp(*fake.server.address()));
+    // Stored, but the settings can neither be read back nor changed for a while.
+    fake.state().locks_out_after_save = true;
+    let mut failures = 0;
+    let result = fake
+        .client()
+        .apply_guarded(
+            Page::FirewallAdvanced,
+            &[Change::new("algsip", "on")],
+            &guard,
+            pending(),
+            |text| {
+                if text.starts_with("cannot undo") {
+                    failures += 1;
+                    if failures == 3 {
+                        let mut state = fake.state();
+                        assert_eq!(state.get("dosprotect", "algsip"), "on");
+                        state.max_sessions = 16;
+                        state.locks_out_after_save = false;
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+    let Guarded::Undone {
+        reason, outcome, ..
+    } = result
+    else {
+        panic!("{result:?}");
+    };
+    assert!(matches!(reason, UndoReason::RequestFailed(_)), "{reason}");
+    assert!(matches!(outcome, Aftermath::RolledBack(_)), "{outcome}");
+    assert_eq!(failures, 3);
+    assert_eq!(fake.state().settings, before);
 }
 
 #[tokio::test]
@@ -497,7 +724,8 @@ async fn access_codes_can_be_changed_and_reset() {
 #[tokio::test]
 async fn resets_press_the_right_button_once() {
     let fake = FakeGateway::start().await;
-    fake.client().reset(Reset::Connection).await.unwrap();
+    let pressed = fake.client().reset(Reset::Connection).await.unwrap();
+    assert_eq!(pressed, Pressed::Done);
     let posts: Vec<_> = fake
         .state()
         .requests
@@ -509,6 +737,90 @@ async fn resets_press_the_right_button_once() {
     // The fake gateway has no other button.
     let error = fake.client().reset(Reset::Factory).await.unwrap_err();
     assert!(matches!(error, Error::NoSuchButton { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn restarts_are_waited_for() {
+    let fake = FakeGateway::start().await;
+    let mut gateway = fake.client();
+    let uptime = gateway.system_info().await.unwrap().uptime;
+    // The gateway goes away before it shows the next page.
+    assert_eq!(gateway.reset(Reset::Restart).await.unwrap(), Pressed::Done);
+    let (limit, poll) = (Duration::from_secs(5), Duration::from_millis(20));
+    gateway.wait_for_restart(uptime, limit, poll).await.unwrap();
+}
+
+#[tokio::test]
+async fn restarts_that_do_not_happen_are_noticed() {
+    let fake = FakeGateway::start().await;
+    fake.state().restarts = false;
+    let mut gateway = fake.client();
+    let uptime = gateway.system_info().await.unwrap().uptime;
+    gateway.reset(Reset::Restart).await.unwrap();
+    let (limit, poll) = (Duration::from_millis(200), Duration::from_millis(20));
+    let error = gateway
+        .wait_for_restart(uptime, limit, poll)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::TimedOut { .. }), "{error}");
+
+    fake.state().reset_asks = true;
+    let pressed = gateway.reset(Reset::Restart).await.unwrap();
+    assert!(matches!(pressed, Pressed::Question(_)), "{pressed:?}");
+}
+
+/// A gateway that shows the page with the resets once. It then goes away, after it read the next request
+/// if `reads`.
+async fn vanishing_gateway(reads: bool) -> Gateway {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut request = [0; 4096];
+        let (mut first, _) = listener.accept().await.unwrap();
+        let _ = first.read(&mut request).await.unwrap();
+        let page = r#"<h1>Resets</h1><form action="/cgi-bin/reset.ha"><input type="submit"
+            name="ResetConn" value="Reset Connection"></form>"#;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        );
+        if reads {
+            first.write_all(answer.as_bytes()).await.unwrap();
+            drop(first);
+            let (mut second, _) = listener.accept().await.unwrap();
+            let _ = second.read(&mut request).await.unwrap();
+        } else {
+            // Nobody can connect any more when the answer arrives.
+            drop(listener);
+            first.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    Gateway::new(&host, None).unwrap()
+}
+
+#[tokio::test]
+async fn buttons_count_as_pressed_once_the_gateway_got_the_request() {
+    let mut gateway = vanishing_gateway(true).await;
+    assert_eq!(
+        gateway.reset(Reset::Connection).await.unwrap(),
+        Pressed::Done
+    );
+    let mut gateway = vanishing_gateway(false).await;
+    let error = gateway.reset(Reset::Connection).await.unwrap_err();
+    assert!(matches!(error, Error::Http { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn forms_that_are_not_submitted_are_errors() {
+    let fake = FakeGateway::start().await;
+    let steps = [Step::Set(Change::new("Service", "game"))];
+    let error = fake
+        .client()
+        .run_steps(Page::CustomServices, &steps)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("button"), "{error}");
+    assert_eq!(fake.state().posts(), 0);
 }
 
 #[tokio::test]

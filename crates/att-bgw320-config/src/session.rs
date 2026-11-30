@@ -29,8 +29,6 @@ pub struct SessionStore {
 pub(crate) struct Saved {
     /// The value of the session cookie.
     pub cookie: Option<String>,
-    /// A fingerprint of an access code that the gateway rejected.
-    pub rejected: Option<String>,
 }
 
 impl SessionStore {
@@ -76,11 +74,7 @@ impl SessionStore {
         if let Some(dir) = path.parent() {
             create_private_dir(dir).map_err(failed)?;
         }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(path).map_err(failed)?;
+        let file = open_private(path).map_err(failed)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -92,6 +86,33 @@ impl SessionStore {
         Ok(Self {
             path: path.to_owned(),
             file,
+        })
+    }
+
+    /// The fingerprint of an access code that the gateway rejected. All sessions with a gateway share it,
+    /// whose files only differ in their extension.
+    pub(crate) fn rejected(&self) -> Option<String> {
+        fs::read_to_string(self.path.with_extension("rejected"))
+            .ok()
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Stores or removes the fingerprint of a rejected access code.
+    pub(crate) fn set_rejected(&self, fingerprint: Option<&str>) -> Result<()> {
+        let path = self.path.with_extension("rejected");
+        let result = match fingerprint {
+            Some(fingerprint) => open_private(&path).and_then(|mut file| {
+                file.set_len(0)?;
+                file.write_all(fingerprint.as_bytes())
+            }),
+            None => match fs::remove_file(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+        };
+        result.map_err(|source| Error::SessionFile {
+            path: path.display().to_string(),
+            source,
         })
     }
 
@@ -123,6 +144,14 @@ impl SessionStore {
     }
 }
 
+fn open_private(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -141,7 +170,6 @@ mod tests {
         let path = dir.path().join("sub").join("gateway.cli");
         let long = Saved {
             cookie: Some("x".repeat(100)),
-            rejected: None,
         };
         let mut store = SessionStore::open(&path, || panic!("not locked")).unwrap();
         assert_eq!(store.load(), Saved::default());
@@ -173,6 +201,23 @@ mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
+    }
+
+    #[test]
+    fn rejections_are_shared_by_all_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name| SessionStore::open(&dir.path().join(name), || ()).unwrap();
+        let (cli, monitor) = (open("192.0.2.1.cli"), open("192.0.2.1.monitor"));
+        let other = open("192.0.2.2.cli");
+        assert_eq!(monitor.rejected(), None);
+        cli.set_rejected(Some("abc")).unwrap();
+        assert_eq!(monitor.rejected().as_deref(), Some("abc"));
+        assert_eq!(other.rejected(), None);
+        monitor.set_rejected(Some("d")).unwrap();
+        assert_eq!(cli.rejected().as_deref(), Some("d"));
+        monitor.set_rejected(None).unwrap();
+        monitor.set_rejected(None).unwrap();
+        assert_eq!(cli.rejected(), None);
     }
 
     #[test]

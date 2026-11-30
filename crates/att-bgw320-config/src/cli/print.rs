@@ -6,11 +6,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use att_bgw320_config::actions::Check;
+use att_bgw320_config::error::Aftermath;
+use att_bgw320_config::form::is_secret;
 use att_bgw320_config::form::{Field, Form};
+use att_bgw320_config::guard::UndoReason;
 use att_bgw320_config::health::{Facts, Finding, Severity};
 use att_bgw320_config::monitor::{Interval, Sample};
 use att_bgw320_config::page::Access;
-use att_bgw320_config::settings::{Applied, SnapshotDiff};
+use att_bgw320_config::settings::{Applied, HIDDEN, SnapshotDiff};
 use att_bgw320_config::status::{
     Broadband, Device, Fiber, Lan, LogEntry, NatTable, Reading, SpeedResult, SystemInfo,
 };
@@ -18,8 +21,26 @@ use att_bgw320_config::{Change, Document, Page};
 use serde::Serialize;
 use serde_json::json;
 
+/// Like `println!`, but does not panic when nobody reads the output any more. A guard has to go on then.
+macro_rules! out {
+    ($($text:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($text)*);
+    }};
+}
+
+/// Like `out!`, for what is not the result of a command.
+macro_rules! note {
+    ($($text:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($text)*);
+    }};
+}
+
+pub(super) use {note, out};
+
 pub fn json(value: &impl Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    out!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 
@@ -73,7 +94,7 @@ fn table(header: &[&str], rows: &[Vec<String>]) {
             .zip(&widths)
             .map(|(cell, &width)| format!("{cell:<width$}"))
             .collect();
-        println!("{}", cells.join("  ").trim_end());
+        out!("{}", cells.join("  ").trim_end());
     };
     line(&mut header.iter().copied());
     for row in rows {
@@ -88,7 +109,7 @@ fn pairs(rows: &[(&str, String)]) {
         .max()
         .unwrap_or_default();
     for (name, value) in rows {
-        println!("{name:<width$}  {value}");
+        out!("{name:<width$}  {value}");
     }
 }
 
@@ -158,11 +179,11 @@ pub fn findings(findings: &[Finding], all: bool, as_json: bool) -> Result<()> {
             Severity::Notice => "NOTICE",
             Severity::Problem => "PROBLEM",
         };
-        println!("{severity:<7}  {:<11}  {}", finding.area, finding.text);
+        out!("{severity:<7}  {:<11}  {}", finding.area, finding.text);
     }
     let good = findings.len() - shown.len();
     if good > 0 {
-        println!("{good} checks are good. --all lists them.");
+        out!("{good} checks are good. --all lists them.");
     }
     Ok(())
 }
@@ -271,7 +292,7 @@ pub fn lan(lan: &Lan, as_json: bool) -> Result<()> {
         ("IPv6 delegated", or_unknown(lan.ipv6_delegated.as_ref())),
         ("IPv6 discards", or_unknown(lan.ipv6_tx_discards)),
     ]);
-    println!();
+    out!();
     let rows: Vec<_> = lan
         .interfaces
         .iter()
@@ -285,7 +306,7 @@ pub fn lan(lan: &Lan, as_json: bool) -> Result<()> {
         })
         .collect();
     table(&["interface", "state", "active", "inactive"], &rows);
-    println!();
+    out!();
     let rows: Vec<_> = lan
         .ports
         .iter()
@@ -347,7 +368,7 @@ pub fn nat(nat: &NatTable, all: bool, as_json: bool) -> Result<()> {
     if as_json {
         return json(nat);
     }
-    println!(
+    out!(
         "{} of {} sessions are in use. {} are listed.",
         nat.in_use,
         nat.available,
@@ -390,7 +411,7 @@ pub fn nat(nat: &NatTable, all: bool, as_json: bool) -> Result<()> {
         ]
     }));
     table(&["sessions", "family", "proto", "state"], &kinds);
-    println!();
+    out!();
     let ports = count(nat.sessions.iter().map(|session| {
         let port = session
             .destination_port
@@ -424,14 +445,14 @@ pub fn logs(logs: &[LogEntry], last: Option<usize>, as_json: bool) -> Result<()>
         return json(&shown);
     }
     if let (Some(first), Some(end)) = (logs.first(), logs.last()) {
-        println!(
+        out!(
             "{} entries from {} to {}.",
             logs.len(),
             first.time,
             end.time
         );
     } else {
-        println!("The log is empty.");
+        out!("The log is empty.");
         return Ok(());
     }
     if last.is_some() {
@@ -455,7 +476,7 @@ pub fn logs(logs: &[LogEntry], last: Option<usize>, as_json: bool) -> Result<()>
             .map(|entry| vec![entry.protocol.clone(), entry.reason.clone()]),
     );
     table(&["entries", "proto", "reason"], &reasons);
-    println!();
+    out!();
     let destinations = count(
         logs.iter()
             .map(|entry| vec![entry.protocol.clone(), entry.destination.clone()]),
@@ -483,7 +504,7 @@ pub fn speed(results: &[SpeedResult], as_json: bool) -> Result<()> {
         return json(&results);
     }
     for result in results {
-        println!("{}", speed_text(result));
+        out!("{}", speed_text(result));
     }
     Ok(())
 }
@@ -493,7 +514,7 @@ pub fn checks(checks: &[Check], as_json: bool) -> Result<()> {
         return json(&checks);
     }
     for check in checks {
-        println!("{:<8}  {}", check.result, check.name);
+        out!("{:<8}  {}", check.result, check.name);
     }
     Ok(())
 }
@@ -533,7 +554,7 @@ pub fn document(doc: &Document, as_json: bool) -> Result<()> {
         return json(doc);
     }
     if let Some(notice) = &doc.notice {
-        println!(
+        out!(
             "{}{}",
             if notice.error { "ERROR: " } else { "" },
             notice.text
@@ -541,16 +562,16 @@ pub fn document(doc: &Document, as_json: bool) -> Result<()> {
     }
     for section in &doc.sections {
         if !section.heading.is_empty() {
-            println!("## {}", section.heading);
+            out!("## {}", section.heading);
         }
         for table in &section.tables {
             for row in &table.rows {
-                println!("{}", row.join(" | "));
+                out!("{}", row.join(" | "));
             }
         }
     }
     if let Some(output) = doc.output.as_deref().filter(|output| !output.is_empty()) {
-        println!("{output}");
+        out!("{output}");
     }
     forms(&doc.forms);
     Ok(())
@@ -561,13 +582,13 @@ fn forms(forms: &[Form]) {
         if form.settings().next().is_none() && form.buttons.is_empty() {
             continue;
         }
-        println!("Form {}", form.action);
+        out!("Form {}", form.action);
         for field in form.settings() {
-            println!("  {}", field_text(field));
+            out!("  {}", field_text(field));
         }
         for button in &form.buttons {
             let state = if button.disabled { " (disabled)" } else { "" };
-            println!("  @{} {:?}{state}", button.name, button.label);
+            out!("  @{} {:?}{state}", button.name, button.label);
         }
     }
 }
@@ -590,6 +611,27 @@ fn field_text(field: &Field) -> String {
         text += &format!(" -- {label}");
     }
     text
+}
+
+/// What became of the changes to a page.
+#[derive(Debug, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum ChangeResult {
+    Kept(Applied),
+    Undone {
+        page: Page,
+        reason: UndoReason,
+        outcome: Aftermath,
+    },
+    Failed {
+        page: Page,
+        error: String,
+    },
+    Skipped {
+        page: String,
+        name: String,
+        why: String,
+    },
 }
 
 pub fn settings(page: Page, doc: &Document, as_json: bool) -> Result<()> {
@@ -624,7 +666,7 @@ pub fn snapshot_diffs(diffs: &[SnapshotDiff], as_json: bool) -> Result<()> {
             .map_or_else(|| "(absent)".to_owned(), |value| format!("{value:?}"))
     };
     for diff in diffs {
-        println!(
+        out!(
             "{}.{}: {} -> {}",
             diff.page,
             diff.name,
@@ -633,31 +675,55 @@ pub fn snapshot_diffs(diffs: &[SnapshotDiff], as_json: bool) -> Result<()> {
         );
     }
     if diffs.is_empty() {
-        println!("No differences.");
+        out!("No differences.");
     }
     Ok(())
 }
 
 pub fn planned(page: Page, changes: &[Change]) {
     for change in changes {
-        println!("{page}.{} -> {:?}", change.name, change.value);
+        let value = if is_secret(&change.name) {
+            HIDDEN
+        } else {
+            &change.value
+        };
+        out!("{page}.{} -> {value:?}", change.name);
     }
 }
 
-pub fn applied(applied: &Applied, as_json: bool) -> Result<()> {
-    if as_json {
-        return json(applied);
+pub fn changed(result: &ChangeResult) {
+    match result {
+        ChangeResult::Kept(applied) if applied.diffs.is_empty() => {
+            out!(
+                "The settings of {} already have these values.",
+                applied.page
+            );
+        }
+        ChangeResult::Kept(applied) => {
+            for diff in &applied.diffs {
+                out!("{diff}");
+            }
+        }
+        ChangeResult::Undone {
+            page,
+            reason,
+            outcome,
+        } if outcome.is_good() => {
+            note!("The change to {page} was undone: {reason}. {outcome}.");
+        }
+        ChangeResult::Undone {
+            page,
+            reason,
+            outcome,
+        } => {
+            note!(
+                "THE CHANGE TO {page} WAS NOT UNDONE: {reason}. {outcome}. Try `settings restore` with a \
+                 saved file."
+            );
+        }
+        ChangeResult::Failed { page, error } => note!("{page} was not changed: {error}."),
+        ChangeResult::Skipped { page, name, why } => note!("Skipping {page}.{name}: {why}."),
     }
-    if applied.diffs.is_empty() {
-        println!(
-            "The settings of {} already have these values.",
-            applied.page
-        );
-    }
-    for diff in &applied.diffs {
-        println!("{diff}");
-    }
-    Ok(())
 }
 
 /// Seconds since midnight UTC are enough to tell readings apart.
@@ -685,9 +751,9 @@ pub fn failure_json(message: &str) -> serde_json::Value {
 
 pub fn monitor_failure(message: &str, as_json: bool) -> Result<()> {
     if as_json {
-        println!("{}", failure_json(message));
+        out!("{}", failure_json(message));
     } else {
-        println!("{}  FAILED  {message}", clock());
+        out!("{}  FAILED  {message}", clock());
     }
     Ok(())
 }
@@ -699,7 +765,7 @@ pub fn sample(
     as_json: bool,
 ) -> Result<()> {
     if as_json {
-        println!("{}", json!({ "sample": sample, "interval": interval }));
+        out!("{}", json!({ "sample": sample, "interval": interval }));
         return Ok(());
     }
     let empty = Interval::default();
@@ -731,7 +797,7 @@ pub fn sample(
     for (port, lost) in &interval.port_lost {
         line += &format!("  port {port} lost {lost}");
     }
-    println!("{line}");
+    out!("{line}");
     let mark = if stdout().is_terminal() {
         "\x1b[1m"
     } else {
@@ -739,7 +805,7 @@ pub fn sample(
     };
     let end = if mark.is_empty() { "" } else { "\x1b[0m" };
     for event in &interval.events {
-        println!("{}  {mark}{event}{end}", clock());
+        out!("{}  {mark}{event}{end}", clock());
     }
     Ok(())
 }

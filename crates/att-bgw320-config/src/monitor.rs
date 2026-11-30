@@ -7,6 +7,10 @@ use crate::error::Result;
 use crate::page::Page;
 use crate::status::{Broadband, Fiber, Lan, Port, SystemInfo, WanCounters};
 
+/// How far, in seconds, this computer's clock and the gateway's uptime can drift apart between samples
+/// without meaning a restart. A sample takes some seconds, and more while the gateway is busy.
+const CLOCK_TOLERANCE: f64 = 60.0;
+
 /// What changes over time, read at one moment.
 ///
 /// The pages are read one after the other, which takes about 6 seconds.
@@ -93,19 +97,21 @@ impl Interval {
     pub fn between(old: &Sample, new: &Sample) -> Self {
         let seconds = new.unix_time - old.unix_time;
         let mut events = Vec::new();
-        let restarted = matches!((old.uptime, new.uptime), (Some(old), Some(new)) if new < old);
-        // This counter is too large to wrap around.
-        let cleared =
-            matches!((old.wan.rx_bytes, new.wan.rx_bytes), (Some(old), Some(new)) if new < old);
+        // Uptime goes on with the time, unless the gateway restarted.
+        let restarted = matches!((old.uptime, new.uptime), (Some(old), Some(new))
+            if new < old || new as f64 + CLOCK_TOLERANCE < old as f64 + seconds);
         if restarted {
             events.push(format!(
                 "the gateway restarted, {} s ago",
                 new.uptime.unwrap_or_default()
             ));
-        } else if cleared {
-            events.push("the counters were cleared".to_owned());
         }
-        let reset = restarted || cleared;
+        // Each group of counters is cleared on its own.
+        let wan_cleared = new.wan.values().zip(old.wan.values()).any(shrank);
+        if wan_cleared && !restarted {
+            events.push("the counters of the Internet connection were cleared".to_owned());
+        }
+        let wan_reset = restarted || wan_cleared;
 
         let mut changed = |what: &str, old: Option<String>, new: Option<String>| {
             if old != new {
@@ -138,25 +144,33 @@ impl Interval {
                     port.mbps.unwrap_or_default()
                 ));
             }
-            let lost = [
-                (before.tx.dropped, port.tx.dropped),
-                (before.tx.errors, port.tx.errors),
-                (before.rx.dropped, port.rx.dropped),
-                (before.rx.errors, port.rx.errors),
-            ]
-            .into_iter()
-            .filter_map(|(old, new)| growth(old?, new?, reset).into())
-            .sum::<u64>();
+            let losses = |port: &Port| {
+                [
+                    port.tx.dropped,
+                    port.tx.errors,
+                    port.rx.dropped,
+                    port.rx.errors,
+                ]
+            };
+            let cleared = losses(port).into_iter().zip(losses(before)).any(shrank);
+            if cleared && !restarted {
+                events.push(format!("port {}: the counters were cleared", port.number));
+            }
+            let lost: u64 = losses(port)
+                .into_iter()
+                .zip(losses(before))
+                .filter_map(|(new, old)| growth(old?, new?, restarted || cleared).into())
+                .sum();
             if lost > 0 {
                 port_lost.push((port.number, lost));
             }
         }
 
-        let grew = |old: Option<u64>, new: Option<u64>| Some(growth(old?, new?, reset));
+        let grew = |old: Option<u64>, new: Option<u64>| Some(growth(old?, new?, wan_reset));
         // Rates since a restart would be for another time than the interval's.
         let mbps = |old, new| {
             grew(old, new)
-                .filter(|_| seconds > 0.0 && !reset)
+                .filter(|_| seconds > 0.0 && !wan_reset)
                 .map(|bytes| bytes as f64 * 8.0 / 1e6 / seconds)
         };
         let lost = [
@@ -179,17 +193,15 @@ impl Interval {
     }
 }
 
-/// How much a counter grew. Counters start over when they are `reset`, and some have 32 bits.
+/// How much a counter grew. Counters start over when they are `reset`. Losses are too rare for their
+/// counters to wrap around.
 fn growth(old: u64, new: u64, reset: bool) -> u64 {
-    if reset {
-        new
-    } else if new >= old {
-        new - old
-    } else if old <= u64::from(u32::MAX) {
-        new + (1 << 32) - old
-    } else {
-        0
-    }
+    if reset { new } else { new.saturating_sub(old) }
+}
+
+/// Whether a counter, given as its new and old value, was set back.
+fn shrank((new, old): (Option<u64>, Option<u64>)) -> bool {
+    matches!((new, old), (Some(new), Some(old)) if new < old)
 }
 
 impl Gateway {
@@ -295,29 +307,69 @@ mod tests {
     }
 
     #[test]
-    fn restarts_and_cleared_counters_do_not_look_like_traffic() {
+    fn restarts_do_not_look_like_traffic() {
         let old = sample();
         let mut new = sample();
         new.unix_time += 10.0;
         new.uptime = Some(5);
         new.wan.rx_bytes = Some(1000);
         new.wan.rx_drops = Some(2);
+        new.ports[0].tx.dropped = Some(3);
         let interval = Interval::between(&old, &new);
         assert_eq!(interval.down_mbps, None);
         assert_eq!(interval.wan_lost, Some(2));
+        assert_eq!(interval.port_lost, [(1, 3)]);
+        assert_eq!(interval.events.len(), 1);
         assert!(interval.events[0].contains("restarted"));
-
-        new.uptime = Some(510);
-        let interval = Interval::between(&old, &new);
-        assert_eq!(interval.events, ["the counters were cleared"]);
-        assert_eq!(interval.down_mbps, None);
     }
 
     #[test]
-    fn small_counters_wrap_around() {
-        assert_eq!(growth(5, 9, false), 4);
-        assert_eq!(growth(u64::from(u32::MAX) - 1, 3, false), 5);
-        assert_eq!(growth(1 << 40, 3, false), 0);
-        assert_eq!(growth(100, 3, true), 3);
+    fn restarts_are_seen_when_the_uptime_has_caught_up() {
+        for (old_uptime, new_uptime, seconds, restarted) in [
+            (1200, 3000, 3600.0, true),
+            (70, 90, 200.0, true),
+            (1200, 4790, 3600.0, false),
+            (1200, 4810, 3600.0, false),
+        ] {
+            let mut old = sample();
+            let mut new = sample();
+            old.uptime = Some(old_uptime);
+            new.uptime = Some(new_uptime);
+            new.unix_time += seconds;
+            let interval = Interval::between(&old, &new);
+            assert_eq!(!interval.events.is_empty(), restarted, "{interval:?}");
+        }
+    }
+
+    #[test]
+    fn each_group_of_counters_is_cleared_on_its_own() {
+        let after = |change: &dyn Fn(&mut Sample)| {
+            let mut new = sample();
+            new.unix_time += 10.0;
+            new.uptime = Some(510);
+            change(&mut new);
+            Interval::between(&sample(), &new)
+        };
+        let lan = after(&|new| new.ports[0].tx.dropped = Some(0));
+        assert_eq!(lan.events, ["port 1: the counters were cleared"]);
+        assert!(lan.port_lost.is_empty());
+        assert_eq!(lan.down_mbps, Some(0.0));
+
+        let wan = after(&|new| new.wan.rx_bytes = Some(1000));
+        assert_eq!(
+            wan.events,
+            ["the counters of the Internet connection were cleared"]
+        );
+        assert_eq!(wan.down_mbps, None);
+        assert!(wan.port_lost.is_empty());
+
+        // More traffic than before, but fewer drops.
+        let busy = after(&|new| {
+            new.wan.rx_bytes = Some(20_000_000_000);
+            new.wan.rx_drops = Some(0);
+        });
+        assert_eq!(busy.events.len(), 1);
+        assert_eq!(busy.wan_lost, Some(0));
+        assert_eq!(busy.down_mbps, None);
     }
 }

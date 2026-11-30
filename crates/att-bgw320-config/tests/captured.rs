@@ -195,33 +195,54 @@ fn status_pages_have_all_values() {
     }
 }
 
-#[test]
-fn secrets_stay_out_of_all_output() {
-    for (page, (html, doc)) in pages() {
-        let output = serde_json::to_string(&doc).unwrap()
-            + &serde_json::to_string(&SnapshotPage::from(&PageSettings::from_document(
-                page, &doc,
-            )))
-            .unwrap();
-        let mut secrets: Vec<String> = doc
-            .forms
-            .iter()
-            .flat_map(|form| &form.fields)
-            .filter(|field| is_secret(&field.name))
-            .filter_map(|field| field.value.clone())
-            .collect();
-        // The printed Wi-Fi password is in the label of the password field.
+/// Everything in the captured pages and the configuration that must not be shown.
+fn secrets(pages: &BTreeMap<Page, (String, Document)>) -> Vec<String> {
+    let mut secrets: Vec<String> = pages
+        .values()
+        .flat_map(|(_, doc)| &doc.forms)
+        .flat_map(|form| &form.fields)
+        .filter(|field| field.is_secret() || is_secret(&field.name))
+        .filter_map(|field| field.value.clone())
+        .collect();
+    // The printed Wi-Fi password is in the label of the password field.
+    for (html, _) in pages.values() {
         for part in html.split("Password").skip(1) {
             let near: String = part.chars().take(300).collect();
             if let Some((_, default)) = near.split_once("Default:") {
                 let text = Document::parse(&format!("<h1>{default}</h1>")).sections;
                 let word = text
                     .first()
-                    .and_then(|s| s.heading.split_whitespace().next());
+                    .and_then(|section| section.heading.split_whitespace().next());
                 secrets.extend(word.map(str::to_owned));
             }
         }
-        for secret in secrets.iter().filter(|secret| secret.len() >= 8) {
+    }
+    let config = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/network.json");
+    let config: serde_json::Value = std::fs::read_to_string(config)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    for name in ["access-code", "default-access-code"] {
+        secrets.extend(config["gateway"][name].as_str().map(str::to_owned));
+    }
+    secrets.retain(|secret| secret.len() >= 8);
+    secrets.sort();
+    secrets.dedup();
+    secrets
+}
+
+#[test]
+fn secrets_stay_out_of_all_output() {
+    let pages = pages();
+    let secrets = secrets(&pages);
+    // The network's password, and the printed one.
+    assert!(pages.is_empty() || secrets.len() >= 2);
+    for (page, (_, doc)) in &pages {
+        let settings = PageSettings::from_document(*page, doc);
+        let output = serde_json::to_string(doc).unwrap()
+            + &serde_json::to_string(&SnapshotPage::from(&settings)).unwrap()
+            + &format!("{:?}", settings.diff(&settings));
+        for secret in &secrets {
             assert!(!output.contains(secret.as_str()), "{page} shows a secret");
         }
     }

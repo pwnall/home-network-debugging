@@ -17,7 +17,8 @@ const DIAGNOSTICS_POLL: Duration = Duration::from_secs(2);
 const DIAGNOSTICS_LIMIT: Duration = Duration::from_secs(120);
 const SPEED_TEST_POLL: Duration = Duration::from_secs(5);
 const SPEED_TEST_LIMIT: Duration = Duration::from_secs(180);
-const RESTART_POLL: Duration = Duration::from_secs(5);
+/// How much the gateway's clock and this computer's can differ while waiting.
+const RESTART_TOLERANCE: Duration = Duration::from_secs(60);
 
 /// A step of filling in forms.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +134,15 @@ pub enum Reset {
     Factory,
 }
 
+/// What the gateway did after a button for a [`Reset`] was pressed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pressed {
+    /// It took the request.
+    Done,
+    /// It asks something first. Nothing happened yet. [`Gateway::run_steps`] can answer.
+    Question(Box<Document>),
+}
+
 impl Reset {
     fn button(self) -> &'static str {
         match self {
@@ -162,6 +172,14 @@ impl Gateway {
     ///
     /// When a step is not possible, or the gateway shows an error after it.
     pub async fn run_steps(&mut self, page: Page, steps: &[Step]) -> Result<Vec<Document>> {
+        // Fields that are filled in after the last submission would be lost.
+        if !matches!(steps.last(), Some(Step::Press(_))) {
+            return Err(Error::Unavailable {
+                page,
+                what: "the steps have to end with a button, as nothing else submits a form"
+                    .to_owned(),
+            });
+        }
         let mut doc = self.read(page).await?;
         let mut shown = Vec::new();
         for step in steps {
@@ -198,11 +216,7 @@ impl Gateway {
                         return Err(Error::NoSuchButton {
                             page,
                             name: button.clone(),
-                            known: doc
-                                .forms
-                                .iter()
-                                .flat_map(|form| form.buttons.iter().map(|b| b.name.clone()))
-                                .collect(),
+                            known: button_names(&doc),
                         });
                     };
                     if form.upload {
@@ -338,35 +352,93 @@ impl Gateway {
         })
     }
 
-    /// Interrupts the network or erases settings. Returns the page that the gateway shows next, which
-    /// can be a question that has to be answered first.
+    /// Interrupts the network or erases settings.
     ///
     /// # Errors
     ///
-    /// When the gateway refuses. A connection that ends early counts as success.
-    pub async fn reset(&mut self, reset: Reset) -> Result<Option<Document>> {
-        let press = [Step::Press(reset.button().to_owned())];
-        match self.run_steps(Page::Resets, &press).await {
-            Ok(mut shown) => Ok(shown.pop()),
-            Err(Error::Http { what, .. }) if what.starts_with("a form on") => Ok(None),
-            Err(error) => Err(error),
+    /// When the gateway refuses, or the button was not pressed. The connection ending after the button was
+    /// pressed is not an error.
+    pub async fn reset(&mut self, reset: Reset) -> Result<Pressed> {
+        let page = Page::Resets;
+        let doc = self.read(page).await?;
+        let form = doc
+            .form_with(reset.button())
+            .ok_or_else(|| Error::NoSuchButton {
+                page,
+                name: reset.button().to_owned(),
+                known: button_names(&doc),
+            })?;
+        let body = form.submission(page, Some(reset.button()))?;
+        let answer = match self.post(page, &form.action, &body).await {
+            Ok(answer) => answer,
+            // The gateway went away without an answer.
+            Err(Error::Http { source, .. }) if !source.is_connect() => return Ok(Pressed::Done),
+            Err(error) => return Err(error),
+        };
+        let shown = match (answer.document(), answer.next()) {
+            (Some(doc), _) => doc,
+            (None, Some(Page::Login)) => return Err(Error::SessionEnded(page)),
+            (None, Some(next)) => match self.open(next).await {
+                Ok(doc) => doc,
+                // It went away after the answer.
+                Err(Error::Http { .. } | Error::Status { .. }) => return Ok(Pressed::Done),
+                Err(error) => return Err(error),
+            },
+            (None, None) => return Ok(Pressed::Done),
+        };
+        if shown.state == State::Login {
+            return Err(Error::SessionEnded(page));
         }
+        if let Some(notice) = shown.notice.as_ref().filter(|notice| notice.error) {
+            return Err(Error::Rejected {
+                page,
+                message: notice.text.clone(),
+                outcome: Aftermath::Unknown("this is not a setting".to_owned()),
+            });
+        }
+        // A question has other buttons than the page with the resets.
+        let known = button_names(&doc);
+        let asks = button_names(&shown)
+            .iter()
+            .any(|name| !known.contains(name))
+            && matches!(answer.next(), None | Some(Page::Resets | Page::Restart));
+        Ok(if asks {
+            Pressed::Question(Box::new(shown))
+        } else {
+            Pressed::Done
+        })
     }
 
-    /// Waits until the gateway answers again after a restart. Returns how long that took.
+    /// Waits until the gateway has restarted and answers again. Returns how long that took. `before` is
+    /// its uptime before the restart.
     ///
     /// # Errors
     ///
-    /// When it does not answer within `limit`.
-    pub async fn wait_until_back(&mut self, limit: Duration) -> Result<Duration> {
+    /// When it did not restart, or does not answer, within `limit`.
+    pub async fn wait_for_restart(
+        &mut self,
+        before: Option<Duration>,
+        limit: Duration,
+        poll: Duration,
+    ) -> Result<Duration> {
         let start = Instant::now();
-        // The gateway takes a moment to go away.
-        sleep(RESTART_POLL * 2).await;
+        let mut away = false;
         while start.elapsed() < limit {
-            if self.get(Page::SysInfo).await.is_ok() {
-                return Ok(start.elapsed());
+            sleep(poll).await;
+            match self.system_info().await {
+                Ok(system) => {
+                    let restarted = match (before, system.uptime) {
+                        (Some(before), Some(now)) => {
+                            now + RESTART_TOLERANCE < before + start.elapsed() || now < before
+                        }
+                        _ => away,
+                    };
+                    if restarted {
+                        return Ok(start.elapsed());
+                    }
+                }
+                Err(_) => away = true,
             }
-            sleep(RESTART_POLL).await;
         }
         Err(Error::TimedOut {
             what: "the restart".to_owned(),
@@ -379,16 +451,36 @@ impl Gateway {
     ///
     /// # Errors
     ///
-    /// When the gateway refuses the new code.
+    /// When the gateway refuses the new code, and [`Error::CodeNotChecked`] if the code was or may have been
+    /// changed and it is not known whether the new one works.
     pub async fn set_access_code(&mut self, old: &AccessCode, new: &AccessCode) -> Result<()> {
         let steps = [
             Step::Set(Change::new("oldpassword", old.expose())),
             Step::Set(Change::new("newpassword", new.expose())),
             Step::Press("UseNew".to_owned()),
         ];
-        self.run_steps(Page::AccessCode, &steps).await?;
+        // Problems with the session show up here, before anything is sent.
+        self.read(Page::AccessCode).await?;
+        match self.run_steps(Page::AccessCode, &steps).await {
+            Ok(_) => {}
+            Err(
+                source @ (Error::Http { .. }
+                | Error::Status { .. }
+                | Error::Unexpected { .. }
+                | Error::SessionsFull
+                | Error::AccessCodeRejected { .. }),
+            ) => {
+                return Err(Error::CodeNotChecked {
+                    certain: false,
+                    source: Box::new(source),
+                });
+            }
+            Err(error) => return Err(error),
+        }
         self.use_access_code(new.clone());
-        self.check_access_code().await
+        self.forget_rejection()?;
+        let checked = self.check_access_code().await;
+        checked.map_err(code_not_checked)
     }
 
     /// Sets the access code back to the printed one, without knowing the current one.
@@ -435,8 +527,29 @@ impl Gateway {
             });
         }
         self.use_access_code(default.clone());
-        self.check_access_code().await
+        self.forget_rejection()?;
+        // The session has to log in again, which checks the code.
+        let checked = self.read(Page::AccessCode).await.map(drop);
+        checked.map_err(code_not_checked)
     }
+}
+
+/// An error of checking a code that the gateway took. If it rejects the code after all, that says enough.
+fn code_not_checked(source: Error) -> Error {
+    match source {
+        Error::AccessCodeRejected { .. } => source,
+        source => Error::CodeNotChecked {
+            certain: true,
+            source: Box::new(source),
+        },
+    }
+}
+
+fn button_names(doc: &Document) -> Vec<String> {
+    doc.forms
+        .iter()
+        .flat_map(|form| form.buttons.iter().map(|button| button.name.clone()))
+        .collect()
 }
 
 fn checks_of(doc: &Document, area: &str) -> Vec<Check> {

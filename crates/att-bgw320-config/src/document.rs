@@ -9,10 +9,14 @@ use std::collections::HashMap;
 use scraper::{ElementRef, Html, Node};
 use serde::Serialize;
 
-use crate::form::{Button, Field, FieldKind, Form};
+use crate::form::{Button, Field, FieldKind, Form, is_secret, names_secret};
+use crate::settings::HIDDEN;
 
 /// Elements whose text is not part of what a person reads in a table cell or heading.
-const SILENT: &[&str] = &["script", "style", "noscript", "select", "textarea", "title"];
+/// Tables in cells are read on their own.
+const SILENT: &[&str] = &[
+    "script", "style", "noscript", "select", "textarea", "title", "table",
+];
 
 /// A parsed page.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -217,6 +221,7 @@ impl Walk {
                 let mut table = Table::default();
                 let mut inner = Vec::new();
                 collect_rows(element, &mut table, &mut inner);
+                hide_secret_columns(&mut table);
                 if !table.rows.is_empty() {
                     self.current().tables.push(table);
                 }
@@ -227,12 +232,13 @@ impl Walk {
             }
             // The status page shows some of its values without a table.
             "div" if has_class(element, "status-line") => {
-                let cells: Vec<_> = element
+                let mut cells: Vec<_> = element
                     .child_elements()
                     .filter(|e| has_class(*e, "status-label") || has_class(*e, "status-value"))
                     .map(text_of)
                     .filter(|text| !text.is_empty())
                     .collect();
+                hide_secrets(&mut cells);
                 if !cells.is_empty() {
                     let section = self.current();
                     match section.tables.last_mut() {
@@ -271,7 +277,7 @@ fn collect_rows<'a>(element: ElementRef<'a>, table: &mut Table, inner: &mut Vec<
                     }
                 }
                 if row.iter().any(|cell| !cell.is_empty()) {
-                    hide_passwords(&mut row);
+                    hide_secrets(&mut row);
                     table.rows.push(row);
                 }
             }
@@ -280,24 +286,50 @@ fn collect_rows<'a>(element: ElementRef<'a>, table: &mut Table, inner: &mut Vec<
     }
 }
 
-/// The Wi-Fi pages show passwords as text, and the printed ones even in the labels.
-fn hide_passwords(row: &mut [String]) {
-    let Some((label, values)) = row.split_first_mut() else {
+/// Hides values next to a label of a secret. The Wi-Fi pages show passwords as text, and the printed ones
+/// even in the labels.
+fn hide_secrets(row: &mut [String]) {
+    let Some(label) = row.iter().position(|cell| !cell.is_empty()) else {
         return;
     };
-    if !label.starts_with("Password") {
+    if !names_secret(&row[label]) {
         return;
     }
-    *label = without_default(label);
-    for value in values.iter_mut().filter(|value| !value.is_empty()) {
-        *value = "(hidden)".to_owned();
+    row[label] = without_default(&row[label]);
+    for value in row[label + 1..]
+        .iter_mut()
+        .filter(|value| !value.is_empty())
+    {
+        *value = HIDDEN.to_owned();
+    }
+}
+
+/// Hides the columns of a table whose headers are those of secrets.
+fn hide_secret_columns(table: &mut Table) {
+    let Some((header, rows)) = table.rows.split_first_mut() else {
+        return;
+    };
+    // Two columns are a label and a value.
+    if header.len() < 3 {
+        return;
+    }
+    for (column, _) in header
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| names_secret(cell))
+    {
+        for value in rows.iter_mut().filter_map(|row| row.get_mut(column)) {
+            if !value.is_empty() {
+                *value = HIDDEN.to_owned();
+            }
+        }
     }
 }
 
 /// Labels of settings end with their default value, which can be a password.
 fn without_default(label: &str) -> String {
-    match label.split_once(" Default:") {
-        Some((name, _)) if name.starts_with("Password") => name.to_owned(),
+    match label.split_once("Default:") {
+        Some((name, _)) if names_secret(name) => name.trim().to_owned(),
         _ => label.to_owned(),
     }
 }
@@ -390,10 +422,17 @@ fn add_control(form: &mut Form, element: ElementRef<'_>, labels: &HashMap<String
         .or_else(|| row_label(element))
         .map(|label| without_default(&label));
 
+    let secret = element
+        .attr("type")
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
+        || is_secret(&name)
+        || label.as_deref().is_some_and(names_secret);
     let mut field = |kind, value| {
         form.fields.push(Field {
             name: name.clone(),
             label: label.clone(),
+            // Choices and switches next to a secret are not secret.
+            secret: secret && matches!(kind, FieldKind::Text { .. } | FieldKind::Hidden),
             kind,
             value,
             disabled,
@@ -456,7 +495,8 @@ fn add_control(form: &mut Form, element: ElementRef<'_>, labels: &HashMap<String
                 }
                 _ => form.fields.push(Field {
                     name,
-                    label: row_label(element),
+                    label: row_label(element).map(|label| without_default(&label)),
+                    secret: false,
                     kind: FieldKind::Radio {
                         options: vec![(value.clone(), label)],
                     },
@@ -477,20 +517,7 @@ fn add_control(form: &mut Form, element: ElementRef<'_>, labels: &HashMap<String
             );
         }
         (_, "hidden") => field(FieldKind::Hidden, Some(value)),
-        (_, "password") => field(
-            FieldKind::Text {
-                max_length,
-                secret: true,
-            },
-            Some(value),
-        ),
-        _ => field(
-            FieldKind::Text {
-                max_length,
-                secret: false,
-            },
-            Some(value),
-        ),
+        _ => field(FieldKind::Text { max_length }, Some(value)),
     }
 }
 
@@ -522,7 +549,7 @@ fn has_class(element: ElementRef<'_>, class: &str) -> bool {
 }
 
 fn contains_text(root: ElementRef<'_>, needle: &str) -> bool {
-    text_of(root).contains(needle)
+    clean(&root.text().collect::<String>()).contains(needle)
 }
 
 /// The text of an element as a person reads it.
@@ -686,10 +713,17 @@ b </textarea>"#,
             <td><input id="k" name="key11" value="s3cret2"></td></tr>
             <tr><th>Password Default: s3cret3</th><td>s3cret4</td></tr>
             <tr><th>Password Default: s3cret5</th><td><input name="homeSSID_key" value="s3cret6"></td></tr>
-            </table></form>"#,
+            <tr><th>Wi-Fi Password Default: s3cret7</th><td><table><tr><th>Network password</th>
+            <td>s3cret8</td></tr></table></td></tr>
+            <tr><th></th><th>Password Default:s3cret9</th><td>s3creta</td></tr></table>
+            <table><tr><th>Name</th><th>Password</th><th>Mode</th></tr><tr><td>one</td><td>s3cretb</td>
+            <td>WPA</td></tr></table>
+            <div class="status-line"><div class="status-label">Password</div>
+            <div class="status-value">s3cretc</div></div></form>"#,
         );
         let json = serde_json::to_string(&doc).unwrap();
         assert!(!json.contains("s3cret"), "{json}");
+        assert!(json.contains("WPA") && json.contains("one"), "{json}");
     }
 
     #[test]

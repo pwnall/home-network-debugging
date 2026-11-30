@@ -5,17 +5,20 @@ use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use att_bgw320_config::actions::{NetworkTest, PingSummary, Prefer, Reset, Step};
+use att_bgw320_config::actions::{NetworkTest, PingSummary, Prefer, Pressed, Reset, Step};
 use att_bgw320_config::health::judge;
 use att_bgw320_config::monitor::Interval;
 use att_bgw320_config::page::{Risk, button_risk};
 use att_bgw320_config::settings::HIDDEN;
 use att_bgw320_config::{AccessCode, Change, Error, Gateway, Guard, Guarded, Page, Snapshot};
+use serde_json::json;
 
+use super::print::ChangeResult;
 use super::{
     AccessCodeCommand, Command, FormArgs, GuardArgs, MonitorArgs, ResetTarget, Session, SetArgs,
     SettingsCommand, TestArgs, parse_change, parse_step, print,
@@ -23,6 +26,7 @@ use super::{
 
 /// A restart takes a few minutes.
 const RESTART_LIMIT: Duration = Duration::from_secs(15 * 60);
+const RESTART_POLL: Duration = Duration::from_secs(5);
 
 /// A monitor keeps going when the gateway is away, and tries again at least this often.
 const MONITOR_RETRY: Duration = Duration::from_secs(10);
@@ -52,22 +56,9 @@ pub async fn run(session: Session, command: Command) -> Result<ExitCode> {
         Command::Settings(command) => return settings(&mut gateway, command, json).await,
         Command::Set(args) => return set(&mut gateway, &args, json).await,
         Command::Form(args) => form(&mut gateway, &args, json).await?,
-        Command::Ping(args) => {
-            let output = test(&mut gateway, NetworkTest::Ping, &args).await?;
-            match PingSummary::parse(&output) {
-                Some(summary) if json => print::json(&summary)?,
-                _ => println!("{output}"),
-            }
-        }
-        Command::Trace(args) => {
-            println!(
-                "{}",
-                test(&mut gateway, NetworkTest::Traceroute, &args).await?
-            );
-        }
-        Command::Lookup(args) => {
-            println!("{}", test(&mut gateway, NetworkTest::Lookup, &args).await?);
-        }
+        Command::Ping(args) => test(&mut gateway, NetworkTest::Ping, &args, json).await?,
+        Command::Trace(args) => test(&mut gateway, NetworkTest::Traceroute, &args, json).await?,
+        Command::Lookup(args) => test(&mut gateway, NetworkTest::Lookup, &args, json).await?,
         Command::Diagnose => print::checks(&gateway.diagnose().await?, json)?,
         Command::SpeedTest { yes } => {
             ensure!(
@@ -79,28 +70,56 @@ pub async fn run(session: Session, command: Command) -> Result<ExitCode> {
         Command::Reset { what, yes } => reset(&mut gateway, what, yes, json).await?,
         Command::AccessCode(command) => {
             let codes = (config.access_code, config.default_access_code);
-            access_code(&mut gateway, command, codes).await?;
+            let done = access_code(&mut gateway, command, codes).await?;
+            result(json, json!({ "accepted": true }), done)?;
         }
-        Command::Capture { directory } => capture(&mut gateway, &directory).await?,
+        Command::Capture { directory } => {
+            let saved = capture(&mut gateway, &directory).await?;
+            let text = format!(
+                "Saved {saved} pages to {}. They contain secrets.",
+                directory.display()
+            );
+            result(json, json!({ "saved": saved }), &text)?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-async fn test(gateway: &mut Gateway, test: NetworkTest, args: &TestArgs) -> Result<String> {
+/// Prints what a command did.
+fn result(json: bool, value: serde_json::Value, text: &str) -> Result<()> {
+    if json {
+        return print::json(&value);
+    }
+    print::out!("{text}");
+    Ok(())
+}
+
+async fn test(gateway: &mut Gateway, test: NetworkTest, args: &TestArgs, json: bool) -> Result<()> {
     let prefer = if args.ipv6 {
         Prefer::Ipv6
     } else {
         Prefer::Ipv4
     };
-    Ok(gateway.network_test(test, &args.host, prefer).await?)
+    let output = gateway.network_test(test, &args.host, prefer).await?;
+    let summary = PingSummary::parse(&output).filter(|_| test == NetworkTest::Ping);
+    result(
+        json,
+        json!({ "output": output, "summary": summary }),
+        &output,
+    )
+}
+
+/// Creates files that only their owner can read.
+fn private(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    options
 }
 
 async fn monitor(gateway: &mut Gateway, args: &MonitorArgs, json: bool) -> Result<()> {
     let mut log = match &args.log {
         Some(path) => Some(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
+            private(OpenOptions::new().create(true).append(true))
                 .open(path)
                 .with_context(|| format!("cannot write to {}", path.display()))?,
         ),
@@ -158,15 +177,13 @@ async fn settings(gateway: &mut Gateway, command: SettingsCommand, json: bool) -
         SettingsCommand::Get { page } => print::settings(page, &gateway.read(page).await?, json)?,
         SettingsCommand::Save { file } => {
             let snapshot = gateway.snapshot().await?;
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut out = options
+            let mut out = private(OpenOptions::new().write(true).create_new(true))
                 .open(&file)
                 .with_context(|| format!("cannot create {}", file.display()))?;
             writeln!(out, "{}", serde_json::to_string_pretty(&snapshot)?)?;
-            println!("Saved the settings of {} pages.", snapshot.pages.len());
+            let saved = snapshot.pages.len();
+            let text = format!("Saved the settings of {saved} pages.");
+            result(json, json!({ "saved": saved }), &text)?;
         }
         SettingsCommand::Diff { before, .. } => {
             let diffs = load_snapshot(&before)?.diff(&gateway.snapshot().await?);
@@ -197,43 +214,125 @@ async fn restore(
     guard: &GuardArgs,
     json: bool,
 ) -> Result<ExitCode> {
+    let mut stop = std::pin::pin!(stop_signal()?);
     let saved = load_snapshot(file)?;
-    let diffs = gateway.snapshot().await?.diff(&saved);
-    let mut changes: BTreeMap<String, Vec<Change>> = BTreeMap::new();
-    for diff in &diffs {
-        let skip = if diff.name == "entries" {
-            Some("lists are not restored")
-        } else if diff.after.as_deref() == Some(HIDDEN) {
-            Some("secrets are not saved")
-        } else if diff.after.is_none() {
-            Some("it is not in the file")
-        } else {
-            None
-        };
-        if let Some(why) = skip {
-            eprintln!("Skipping {}.{}: {why}.", diff.page, diff.name);
-            continue;
-        }
-        if let Some(value) = &diff.after {
-            changes
-                .entry(diff.page.clone())
-                .or_default()
-                .push(Change::new(&diff.name, value));
-        }
-    }
-    let mut code = ExitCode::SUCCESS;
-    for (name, changes) in changes {
-        let page: Page = name.parse()?;
+    let now = tokio::select! {
+        now = gateway.snapshot() => now?,
+        () = &mut stop => bail!("told to stop"),
+    };
+    let mut results = Vec::new();
+    let mut changes: BTreeMap<Page, Vec<Change>> = BTreeMap::new();
+    for diff in now.diff(&saved) {
+        let page: Page = diff.page.parse()?;
         if only.is_some_and(|only| only != page) {
             continue;
         }
-        if dry_run {
-            print::planned(page, &changes);
-            continue;
+        let exists = now.pages.get(&diff.page).is_some_and(|page| {
+            page.fields.contains_key(&diff.name) || page.inactive.contains_key(&diff.name)
+        });
+        let skip = match &diff.after {
+            _ if diff.name == "entries" => Some("lists are not restored"),
+            None => Some("it is not in the file"),
+            Some(value) if value == HIDDEN => Some("secrets are not saved"),
+            Some(_) if !exists => Some("the gateway does not have it"),
+            Some(_) if page == Page::Dhcp && diff.name == "ipaddr" && !guard.no_guard => {
+                Some("a guard cannot follow the gateway to another address. --no-guard changes it")
+            }
+            Some(_) => None,
+        };
+        match (skip, diff.after) {
+            (None, Some(value)) => changes
+                .entry(page)
+                .or_default()
+                .push(Change::new(&diff.name, value)),
+            (why, _) => {
+                let skipped = ChangeResult::Skipped {
+                    page: diff.page,
+                    name: diff.name,
+                    why: why.unwrap_or_default().to_owned(),
+                };
+                if !json {
+                    print::changed(&skipped);
+                }
+                results.push(skipped);
+            }
         }
-        if !change(gateway, page, &changes, guard, json).await? {
+    }
+    if dry_run {
+        if json {
+            let planned: Vec<_> = changes
+                .iter()
+                .flat_map(|(page, changes)| {
+                    changes.iter().map(move |change| {
+                        json!({ "page": page, "name": change.name, "value": change.value })
+                    })
+                })
+                .collect();
+            print::json(&json!({ "planned": planned, "skipped": results }))?;
+        } else {
+            for (page, changes) in &changes {
+                print::planned(*page, changes);
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut code = ExitCode::SUCCESS;
+    let mut left: Vec<Page> = changes.keys().copied().collect();
+    for (page, changes) in &changes {
+        let stopped = tokio::select! {
+            biased;
+            () = &mut stop => true,
+            () = std::future::ready(()) => false,
+        };
+        if stopped {
+            print::note!("Told to stop.");
+            code = ExitCode::FAILURE;
+            break;
+        }
+        left.retain(|other| other != page);
+        let (changed, go_on) = match change(gateway, *page, changes, guard, stop.as_mut()).await {
+            Ok(changed) => {
+                // Whatever is next would not go better without a connection, or after a stop.
+                let go_on = matches!(changed, ChangeResult::Kept(_));
+                (changed, go_on)
+            }
+            Err(error) => {
+                // Other pages can still work, unless this is about the gateway as a whole.
+                let go_on = match error.aftermath() {
+                    Some(outcome) => outcome.is_good(),
+                    None => matches!(
+                        error,
+                        Error::NoSuchField { .. }
+                            | Error::FieldDisabled { .. }
+                            | Error::InvalidValue { .. }
+                            | Error::Unexpected { .. }
+                            | Error::Unavailable { .. }
+                    ),
+                };
+                let failed = ChangeResult::Failed {
+                    page: *page,
+                    error: error.chain(),
+                };
+                (failed, go_on)
+            }
+        };
+        if !matches!(changed, ChangeResult::Kept(_)) {
             code = ExitCode::FAILURE;
         }
+        if !json {
+            print::changed(&changed);
+        }
+        results.push(changed);
+        if !go_on {
+            break;
+        }
+    }
+    if !left.is_empty() {
+        let left: Vec<_> = left.iter().map(ToString::to_string).collect();
+        print::note!("These pages were not restored: {}.", left.join(", "));
+    }
+    if json {
+        print::json(&results)?;
     }
     Ok(code)
 }
@@ -247,6 +346,7 @@ async fn set(gateway: &mut Gateway, args: &SetArgs, json: bool) -> Result<ExitCo
     if args.dry_run {
         // Also finds misspelled names and values.
         let doc = gateway.read(args.page).await?;
+        let mut planned = Vec::new();
         for change in &changes {
             let field = doc
                 .forms
@@ -259,35 +359,45 @@ async fn set(gateway: &mut Gateway, args: &SetArgs, json: bool) -> Result<ExitCo
             } else {
                 value.unwrap_or_else(|| "off".to_owned())
             };
-            println!(
-                "{}.{}: {:?} -> {value:?}",
-                args.page,
-                change.name,
-                field.display()
-            );
+            if !json {
+                let old = field.display();
+                print::out!("{}.{}: {old:?} -> {value:?}", args.page, change.name);
+            }
+            planned.push(json!({
+                "page": args.page,
+                "name": change.name,
+                "before": field.display(),
+                "value": value,
+            }));
+        }
+        if json {
+            print::json(&json!({ "planned": planned }))?;
         }
         return Ok(ExitCode::SUCCESS);
     }
-    Ok(
-        if change(gateway, args.page, &changes, &args.guard, json).await? {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        },
-    )
+    let stop = std::pin::pin!(stop_signal()?);
+    let changed = change(gateway, args.page, &changes, &args.guard, stop).await?;
+    if json {
+        print::json(&changed)?;
+    } else {
+        print::changed(&changed);
+    }
+    Ok(match changed {
+        ChangeResult::Kept(_) => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    })
 }
 
-/// Makes changes. Returns whether they were kept.
+/// Makes changes to a page, with or without a guard.
 async fn change(
     gateway: &mut Gateway,
     page: Page,
     changes: &[Change],
     args: &GuardArgs,
-    json: bool,
-) -> Result<bool> {
+    stop: Pin<&mut impl Future<Output = ()>>,
+) -> Result<ChangeResult, Error> {
     if args.no_guard || !(args.guard || page.can_cut_connection()) {
-        print::applied(&gateway.apply(page, changes).await?, json)?;
-        return Ok(true);
+        return gateway.apply(page, changes).await.map(ChangeResult::Kept);
     }
     let mut guard = Guard::for_page(page, gateway.host());
     if let Some(seconds) = args.hold {
@@ -296,24 +406,21 @@ async fn change(
     if let Some(seconds) = args.grace {
         guard.grace = Duration::from_secs(seconds);
     }
-    let stop = stop_signal()?;
-    let progress = |text: &str| eprintln!("Guard: {text}.");
-    match gateway
+    let progress = |text: &str| print::note!("Guard: {text}.");
+    let guarded = gateway
         .apply_guarded(page, changes, &guard, stop, progress)
-        .await?
-    {
-        Guarded::Kept(applied, _) => {
-            print::applied(&applied, json)?;
-            Ok(true)
-        }
+        .await?;
+    Ok(match guarded {
+        Guarded::Kept(applied, _) => ChangeResult::Kept(applied),
         Guarded::Undone {
             reason, outcome, ..
-        } => {
-            eprintln!("The change was undone: {reason}. {outcome}.");
-            Ok(false)
-        }
-        _ => bail!("the guard ended in an unknown way"),
-    }
+        } => ChangeResult::Undone {
+            page,
+            reason,
+            outcome,
+        },
+        _ => unreachable!("there are no other results"),
+    })
 }
 
 /// Ends when the program is told to stop. Signals count from the time of the call.
@@ -363,10 +470,11 @@ async fn form(gateway: &mut Gateway, args: &FormArgs, json: bool) -> Result<()> 
     let shown = gateway.run_steps(args.page, &steps).await?;
     match shown.last() {
         Some(doc) => print::document(doc, json),
-        None => {
-            println!("Submitted. The gateway shows no page that this tool reads.");
-            Ok(())
-        }
+        None => result(
+            json,
+            json!({ "submitted": true }),
+            "Submitted. The gateway shows no page that this tool reads.",
+        ),
     }
 }
 
@@ -388,25 +496,50 @@ async fn reset(gateway: &mut Gateway, what: ResetTarget, yes: bool, json: bool) 
             "interrupts the Internet connection"
         }
     );
-    if let Some(doc) = gateway.reset(reset).await? {
-        print::document(&doc, json)?;
+    let uptime = gateway.system_info().await?.uptime;
+    if let Pressed::Question(doc) = gateway.reset(reset).await? {
+        let buttons: Vec<_> = doc
+            .forms
+            .iter()
+            .flat_map(|form| form.buttons.iter().map(|button| button.name.as_str()))
+            .collect();
+        bail!(
+            "the gateway asks for a confirmation, so nothing happened yet. Buttons: {}. To answer, use \
+             `form reset` with the button for this reset, and then the button of the answer",
+            buttons.join(", ")
+        );
     }
-    if matches!(reset, Reset::Restart | Reset::Factory) {
-        let took = gateway.wait_until_back(RESTART_LIMIT).await?;
-        println!("The gateway answers again after {} s.", took.as_secs());
+    if !matches!(reset, Reset::Restart | Reset::Factory) {
+        return result(
+            json,
+            json!({ "pressed": true }),
+            "The gateway took the request.",
+        );
     }
-    Ok(())
+    print::note!("The gateway took the request. Waiting until it has restarted.");
+    let took = gateway
+        .wait_for_restart(uptime, RESTART_LIMIT, RESTART_POLL)
+        .await?;
+    let text = format!(
+        "The gateway restarted, and answers again after {} s.",
+        took.as_secs()
+    );
+    result(
+        json,
+        json!({ "pressed": true, "seconds": took.as_secs() }),
+        &text,
+    )
 }
 
 async fn access_code(
     gateway: &mut Gateway,
     command: AccessCodeCommand,
     (current, default): (Option<String>, Option<String>),
-) -> Result<()> {
-    match command {
+) -> Result<&'static str> {
+    Ok(match command {
         AccessCodeCommand::Check => {
             gateway.check_access_code().await?;
-            println!("The gateway accepts the access code.");
+            "The gateway accepts the access code."
         }
         AccessCodeCommand::Change { yes } => {
             ensure!(yes, "this changes the access code. Confirm with --yes");
@@ -421,23 +554,19 @@ async fn access_code(
             gateway
                 .set_access_code(&AccessCode::new(current), &AccessCode::new(new))
                 .await?;
-            println!(
-                "The gateway accepts the new code. Update `access-code` in the configuration."
-            );
+            "The gateway accepts the new code. Update `access-code` in the configuration."
         }
         AccessCodeCommand::Reset { yes } => {
             ensure!(yes, "this replaces the access code. Confirm with --yes");
             let default = default.context("the configuration file has no `default-access-code`")?;
             gateway.reset_access_code(&AccessCode::new(default)).await?;
-            println!(
-                "The gateway accepts the printed code. Update `access-code` in the configuration."
-            );
+            "The gateway accepts the printed code. Update `access-code` in the configuration."
         }
-    }
-    Ok(())
+    })
 }
 
-async fn capture(gateway: &mut Gateway, directory: &Path) -> Result<()> {
+/// Saves all pages. Returns how many.
+async fn capture(gateway: &mut Gateway, directory: &Path) -> Result<usize> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -451,12 +580,17 @@ async fn capture(gateway: &mut Gateway, directory: &Path) -> Result<()> {
             continue;
         }
         let html = gateway.read_html(page).await?;
-        fs::write(directory.join(format!("{page}.html")), html)?;
+        let path = directory.join(format!("{page}.html"));
+        // A file that exists would keep its permissions.
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+        private(OpenOptions::new().write(true).create_new(true))
+            .open(&path)
+            .and_then(|mut file| file.write_all(html.as_bytes()))
+            .with_context(|| format!("cannot write {}", path.display()))?;
         saved += 1;
     }
-    println!(
-        "Saved {saved} pages to {}. They contain secrets.",
-        directory.display()
-    );
-    Ok(())
+    Ok(saved)
 }

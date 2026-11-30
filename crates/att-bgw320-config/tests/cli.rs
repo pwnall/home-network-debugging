@@ -42,7 +42,8 @@ impl Tool {
             .args(args)
             .current_dir(self.dir.path())
             .env("XDG_RUNTIME_DIR", self.path("run"))
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
         command
     }
 
@@ -232,15 +233,216 @@ async fn signals_undo_a_guarded_change() {
     while tool.fake.state().get("dosprotect", "reflexive") == "off" {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    signal(&child, "-TERM").await;
+    assert!(!child.wait().await.unwrap().success());
+    assert_eq!(tool.fake.state().get("dosprotect", "reflexive"), "off");
+}
+
+#[cfg(unix)]
+async fn signal(child: &tokio::process::Child, name: &str) {
     let pid = child.id().unwrap().to_string();
-    let killed = Command::new("kill")
-        .args(["-TERM", &pid])
+    let sent = Command::new("kill")
+        .args([name, &pid])
         .status()
         .await
         .unwrap();
-    assert!(killed.success());
-    assert!(!child.wait().await.unwrap().success());
-    assert_eq!(tool.fake.state().get("dosprotect", "reflexive"), "off");
+    assert!(sent.success());
+}
+
+/// Waits until a guarded change was made.
+async fn wait_until(tool: &Tool, page: &str, name: &str, value: &str) {
+    while tool.fake.state().get(page, name) != value {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guards_survive_the_end_of_their_terminal() {
+    for name in ["-HUP", "-INT"] {
+        let tool = Tool::new().await;
+        let mut child = tool
+            .command(&["set", "dosprotect", "reflexive=on", "--hold", "600"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_until(&tool, "dosprotect", "reflexive", "on").await;
+        // Nobody reads the output any more.
+        drop(child.stdout.take());
+        drop(child.stderr.take());
+        signal(&child, name).await;
+        assert_eq!(child.wait().await.unwrap().code(), Some(1));
+        assert_eq!(tool.fake.state().get("dosprotect", "reflexive"), "off");
+    }
+}
+
+#[tokio::test]
+async fn guards_do_not_block_other_commands() {
+    let tool = Tool::new().await;
+    let mut child = tool
+        .command(&["set", "dosprotect", "reflexive=on", "--hold", "600"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until(&tool, "dosprotect", "reflexive", "on").await;
+    tool.ok(&["system"]).await;
+    tool.ok(&["settings", "get", "syslog"]).await;
+    child.kill().await.unwrap();
+}
+
+/// A saved file that differs from the gateway on three pages.
+async fn three_differences(tool: &Tool) {
+    tool.ok(&["settings", "save", "before.json"]).await;
+    let mut state = tool.fake.state();
+    for (page, name, value) in [
+        ("dosprotect", "reflexive", "on"),
+        ("events", "bbevent", "off"),
+        ("wconfig", "wl80211on", "on"),
+    ] {
+        state
+            .settings
+            .get_mut(page)
+            .unwrap()
+            .insert(name.into(), value.into());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restoring_stops_when_told_to() {
+    let tool = Tool::new().await;
+    three_differences(&tool).await;
+    let child = tool
+        .command(&["settings", "restore", "before.json", "--hold", "600"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(&tool, "dosprotect", "reflexive", "off").await;
+    signal(&child, "-TERM").await;
+    let output = child.wait_with_output().await.unwrap();
+    assert!(!output.status.success());
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("not restored: events"), "{text}");
+    let state = tool.fake.state();
+    assert_eq!(state.get("dosprotect", "reflexive"), "on");
+    assert_eq!(state.get("events", "bbevent"), "off");
+    // This page comes earlier.
+    assert_eq!(state.get("wconfig", "wl80211on"), "off");
+}
+
+#[tokio::test]
+async fn one_bad_page_does_not_keep_others_from_being_restored() {
+    let tool = Tool::new().await;
+    three_differences(&tool).await;
+    let path = tool.path("before.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    // A choice and a setting that an update removed.
+    saved["pages"]["dosprotect"]["fields"]["reflexive"] = "sometimes".into();
+    saved["pages"]["events"]["fields"]["gone"] = "on".into();
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let planned = tool
+        .ok(&["settings", "restore", "before.json", "--dry-run"])
+        .await;
+    assert!(
+        planned.contains("Skipping") || !planned.contains("gone"),
+        "{planned}"
+    );
+    let error = tool
+        .fails(&["settings", "restore", "before.json", "--no-guard"])
+        .await;
+    assert!(error.contains("dosprotect was not changed"), "{error}");
+    assert!(error.contains("Skipping events.gone"), "{error}");
+    let state = tool.fake.state();
+    assert_eq!(state.get("events", "bbevent"), "on");
+    assert_eq!(state.get("wconfig", "wl80211on"), "off");
+}
+
+#[tokio::test]
+async fn every_command_can_print_json() {
+    let tool = Tool::new().await;
+    tool.ok(&["settings", "save", "before.json"]).await;
+    for args in [
+        &["status"][..],
+        &["health"],
+        &["system"],
+        &["broadband"],
+        &["lan"],
+        &["devices"],
+        &["nat"],
+        &["logs"],
+        &["speed"],
+        &["pages"],
+        &["show", "syslog"],
+        &["settings", "get", "syslog"],
+        &["settings", "save", "other.json"],
+        &["settings", "diff", "before.json"],
+        &["set", "events", "bbevent=off", "--dry-run"],
+        &["set", "events", "bbevent=off"],
+        &["set", "dosprotect", "algsip=on", "--no-guard"],
+        &["settings", "restore", "before.json", "--dry-run"],
+        &["settings", "restore", "before.json", "--no-guard"],
+        &["form", "services", "Service=x", "extMinPort=1", "@Add"],
+        &["ping", "192.0.2.1"],
+        &["reset", "connection", "--yes"],
+        &["access-code", "check"],
+        &["capture", "pages"],
+    ] {
+        let text = tool.ok(&[&["--json"], args].concat()).await;
+        let json = serde_json::from_str::<serde_json::Value>(&text);
+        assert!(json.is_ok(), "{args:?}: {text}");
+    }
+    let shown: serde_json::Value =
+        serde_json::from_str(&tool.ok(&["--json", "show", "syslog"]).await).unwrap();
+    let port = shown["forms"][0]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["name"] == "port")
+        .unwrap();
+    assert_eq!(port["value"], "514");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_with_private_contents_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tool = Tool::new().await;
+    let pages = tool.path("pages");
+    std::fs::create_dir(&pages).unwrap();
+    std::fs::set_permissions(&pages, PermissionsExt::from_mode(0o755)).unwrap();
+    // An earlier capture with other permissions.
+    std::fs::write(pages.join("wconfig.html"), "old").unwrap();
+    tool.ok(&["capture", "pages"]).await;
+    tool.ok(&["settings", "save", "saved.json"]).await;
+    tool.ok(&["monitor", "--count", "1", "--log", "log.jsonl"])
+        .await;
+    let files = std::fs::read_dir(&pages)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .chain([tool.path("saved.json"), tool.path("log.jsonl")]);
+    for file in files {
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{file:?}");
+    }
+    let captured = std::fs::read_to_string(pages.join("wconfig.html")).unwrap();
+    assert!(captured.contains("wl80211on"), "{captured}");
+}
+
+#[tokio::test]
+async fn unfinished_forms_are_errors() {
+    let tool = Tool::new().await;
+    let error = tool.fails(&["form", "services", "Service=game"]).await;
+    assert!(error.contains("button"), "{error}");
+}
+
+#[tokio::test]
+async fn questions_after_a_reset_are_not_successes() {
+    let tool = Tool::new().await;
+    tool.fake.state().reset_asks = true;
+    let error = tool.fails(&["reset", "restart", "--yes"]).await;
+    assert!(error.contains("Continue"), "{error}");
 }
 
 #[tokio::test]

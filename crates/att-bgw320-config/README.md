@@ -9,7 +9,8 @@ API, so they read its web pages and submit its web forms. Tested with the HUMAX 
 ## Usage
 
 The tool needs Rust 1.100.1. It reads `ip`, `access-code` and `default-access-code` under `gateway` in
-`data/network.json`. All commands take `--json`.
+`data/network.json`. All commands take `--json`, and then print one JSON document, or one per line for
+`monitor`. Secrets such as Wi-Fi passwords are never printed.
 
 ```bash
 alias gw='cargo run -q -p att-bgw320-config --'
@@ -57,22 +58,31 @@ gateway to others.
     settings already have the values.
 2.  **Save** the form, pulldowns that unlock other fields first. Nothing is submitted twice.
 3.  **Read back** the settings, after leaving the page. The gateway shows stale values otherwise.
-4.  **Roll back** if the gateway refused the change or kept something else. It can keep part of a refused
-    change. The error says whether the old values are back.
+4.  **Roll back** if the gateway refused the change, kept something else, or asks a question that the tool
+    does not know. It can keep part of a refused change. The error says whether the old values are back. An
+    answer that got lost is not an error if the settings turn out right.
 
 Changes on pages that can cut the connection are also **guarded**, or all changes with `--guard`. The tool
 watches the gateway, IPv4, IPv6 and DNS for a while (`--hold`), and puts the old settings back if one of
-them fails for too long (`--grace`). Ctrl-C, SIGTERM and SIGHUP also put them back.
+them fails for too long (`--grace`). Ctrl-C, SIGTERM and SIGHUP also put them back, as does the end of the
+terminal. While the settings are put back, these have no effect.
+
+`settings restore` goes on with other pages if one cannot be restored, and says so. It stops after a signal,
+and when a page had to be undone.
 
 *   The guard runs on this computer, and needs no Internet access. An AI agent that loses its own
     connection because of a change gets it back without help. Start such a change in the background, so
     that it outlives the agent's turn, and read its result later.
 *   Changes to IP Passthrough and DHCP are watched for 12 minutes. Devices keep their old address until
     its lease ends, which takes 10 minutes for IP Passthrough.
+*   Guarded changes and monitors have sessions of their own, so that other commands work in the meantime.
 *   A guard cannot help if the gateway itself cannot be reached for 15 minutes, or if the tool is killed
     with SIGKILL. Use `settings restore` then, or see [Recovery](#recovery).
 
 `form` has neither verification nor a guard. Prefer `set` where both work.
+
+A rejected access code is remembered, and not tried again, so that nothing that runs on a schedule locks the
+gateway. Use `--retry-code` once the code is right.
 
 ## Testing
 
@@ -98,8 +108,9 @@ administered MAC addresses (02:...).
 *   Only touch what does nothing: a checkbox about a notification, a service definition that is not
     assigned to a device, syslog without a server.
 *   Save a snapshot of all settings to `data/gateway-before-*.json` first, so that a failed test can be
-    undone with `settings restore`.
-*   Put the old value back before asserting anything.
+    undone with `settings restore`. Do not overwrite the snapshot of a failed test. Lists are not restored.
+*   Put the old value back before asserting or unwrapping anything.
+*   Do not add to a list that has entries, as it may not be clear which one to remove.
 *   Compare all settings with the snapshot at the end, from a new session. The session that made a change
     can show what it wants to see.
 *   Use few sessions. The gateway has about 20, and they last for 10 to 15 minutes. Each write test takes
@@ -116,17 +127,20 @@ administered MAC addresses (02:...).
 ### What was tested on the real gateway
 
 All of tiers 3 and 4, `speed-test`, `access-code change`, and `access-code reset` (the printed code, without
-the current one). Guards were only tested on a setting that cannot cut the connection.
+the current one). A guarded change of `dosprotect` was kept, and another one was undone after SIGHUP. Neither
+interrupted the network.
 
-Not tested: `reset`, changes on the pages that `set` guards, packet filter rules, port forwarding, Wi-Fi
-settings (the radios are off), IP allocation, MAC filters, remote access. Uploading software is not
-possible on purpose.
+Not tested: `reset`, changes on other pages that `set` guards, a guard on a connection that really breaks,
+packet filter rules, port forwarding, Wi-Fi settings (the radios are off), IP allocation, MAC filters, remote
+access. Uploading software is not possible on purpose.
 
 ### Recovery
 
 *   **Wrong settings, gateway reachable:** `gw settings restore FILE`.
-*   **Access code lost:** `gw access-code reset --yes` sets it to the printed one, then
-    `gw access-code change --yes < file`.
+*   **Access code lost:** `gw access-code reset --yes` sets it to the printed one. Put it into `access-code`,
+    and then `gw access-code change --yes < file` sets another one.
+*   **"The code was changed, but could not be checked":** keep both codes, and try them with
+    `gw --retry-code access-code check`.
 *   **"All web sessions are in use":** wait for 10 to 15 minutes. Other tools that do not keep the session
     cookie cause this, such as `curl` in a loop.
 *   **Gateway not reachable:** plug a computer into one of the gateway's other Ethernet ports, and open

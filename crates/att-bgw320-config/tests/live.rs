@@ -16,7 +16,7 @@ use att_bgw320_config::error::Aftermath;
 use att_bgw320_config::guard::{ConnectionCheck, Probe};
 use att_bgw320_config::monitor::Interval;
 use att_bgw320_config::{
-    AccessCode, Change, Error, Gateway, Guard, Guarded, Page, SessionStore, Snapshot,
+    AccessCode, Change, Document, Error, Gateway, Guard, Guarded, Page, SessionStore, Snapshot,
 };
 use tokio::net::TcpListener;
 
@@ -108,10 +108,20 @@ async fn read_ping() {
     assert!(checks.len() >= 8, "{checks:?}");
 }
 
-/// Reads all settings, and stores them where a person can find them.
+fn saved_settings(test: &str) -> PathBuf {
+    data().join(format!("gateway-before-{test}.json"))
+}
+
+/// Reads all settings, and stores them where a person can find them. A file that is there already is from a
+/// test that did not clean up after itself.
 async fn before(gateway: &mut Gateway, test: &str) -> Snapshot {
+    let path = saved_settings(test);
+    assert!(
+        !path.exists(),
+        "an earlier run may have left changes behind. Look at `settings diff {0}`, undo them, and delete {0}",
+        path.display()
+    );
     let snapshot = gateway.snapshot().await.unwrap();
-    let path = data().join(format!("gateway-before-{test}.json"));
     std::fs::write(&path, serde_json::to_string_pretty(&snapshot).unwrap()).unwrap();
     snapshot
 }
@@ -120,11 +130,14 @@ async fn before(gateway: &mut Gateway, test: &str) -> Snapshot {
 async fn unchanged(before: &Snapshot, test: &str) {
     let after = fresh_gateway().snapshot().await.unwrap();
     let diffs: Vec<_> = before.diff(&after);
+    let path = saved_settings(test);
     assert!(
         diffs.is_empty(),
-        "the test left changes behind: {diffs:?}. To undo them: att-bgw320-config settings restore \
-         data/gateway-before-{test}.json"
+        "the test left changes behind: {diffs:?}. To undo them: `settings restore {}`. Lists are not \
+         restored: remove a leftover {MARK} with `form services @Remove_...`",
+        path.display()
     );
+    std::fs::remove_file(path).unwrap();
 }
 
 #[tokio::test]
@@ -135,18 +148,14 @@ async fn write_checkbox() {
     let page = Page::EventNotifications;
     let old = snapshot.pages[page.name()].fields["bbevent"].clone();
     let new = if old == "on" { "off" } else { "on" };
-    let applied = gateway
-        .apply(page, &[Change::new("bbevent", new)])
-        .await
-        .unwrap();
+    let applied = gateway.apply(page, &[Change::new("bbevent", new)]).await;
+    let seen = fresh_gateway().settings(page).await;
+    let restored = gateway.apply(page, &[Change::new("bbevent", old)]).await;
+    restored.unwrap();
+    let applied = applied.unwrap();
     assert_eq!(applied.diffs.len(), 1);
     assert_eq!(applied.message.as_deref(), Some("Changes saved"));
-    let seen = fresh_gateway().settings(page).await.unwrap();
-    gateway
-        .apply(page, &[Change::new("bbevent", old)])
-        .await
-        .unwrap();
-    assert_eq!(seen.fields["bbevent"].value, new);
+    assert_eq!(seen.unwrap().fields["bbevent"].value, new);
     unchanged(&snapshot, "checkbox").await;
 }
 
@@ -175,8 +184,22 @@ async fn write_refused_change_is_rolled_back() {
 #[ignore = "changes settings of the real gateway, and changes them back"]
 async fn write_list_entry() {
     let mut gateway = gateway();
-    let snapshot = before(&mut gateway, "list").await;
     let page = Page::CustomServices;
+    let remove_buttons = |doc: &Document| -> Vec<Step> {
+        doc.forms
+            .iter()
+            .flat_map(|form| &form.buttons)
+            .filter(|button| button.name.starts_with("Remove_"))
+            .map(|button| Step::Press(button.name.clone()))
+            .collect()
+    };
+    // Otherwise it would not be clear which button belongs to the new entry.
+    let existing = remove_buttons(&gateway.read(page).await.unwrap());
+    assert!(
+        existing.is_empty(),
+        "there are services already, so nothing was added"
+    );
+    let snapshot = before(&mut gateway, "list").await;
     let set = |name: &str, value: &str| Step::Set(Change::new(name, value));
     let steps = [
         set("Service", MARK),
@@ -187,22 +210,13 @@ async fn write_list_entry() {
         Step::Press("Add".to_owned()),
     ];
     // A definition does nothing until it is assigned to a device.
-    let shown = gateway.run_steps(page, &steps).await.unwrap();
-    let doc = shown.last().unwrap();
-    let remove: Vec<_> = doc
-        .forms
-        .iter()
-        .flat_map(|form| &form.buttons)
-        .filter(|button| button.name.starts_with("Remove_"))
-        .map(|button| Step::Press(button.name.clone()))
-        .collect();
-    let entries = gateway.settings(page).await.unwrap().entries;
-    assert_eq!(
-        remove.len(),
-        1,
-        "there are other services, so none was removed"
-    );
-    gateway.run_steps(page, &remove).await.unwrap();
+    let added = gateway.run_steps(page, &steps).await;
+    let entries = gateway.settings(page).await;
+    let remove = remove_buttons(&gateway.read(page).await.unwrap());
+    let removed = gateway.run_steps(page, &remove).await;
+    added.unwrap();
+    removed.unwrap();
+    let entries = entries.unwrap().entries;
     assert!(entries.iter().any(|row| row[0] == MARK), "{entries:?}");
     unchanged(&snapshot, "list").await;
 }
@@ -220,6 +234,7 @@ async fn write_guarded_change_is_undone() {
     let guard = Guard {
         hold: Duration::from_secs(60),
         grace: Duration::from_secs(3),
+        retry: Duration::from_secs(10),
         checks: vec![ConnectionCheck {
             name: "test".to_owned(),
             probes: vec![Probe::Tcp(listener.local_addr().unwrap())],

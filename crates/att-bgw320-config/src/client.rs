@@ -82,7 +82,8 @@ pub struct Gateway {
     code: Option<AccessCode>,
     cookie: Option<String>,
     store: Option<SessionStore>,
-    saved: Saved,
+    /// The fingerprint of an access code that the gateway rejected.
+    rejected: Option<String>,
     /// The page that the session requested last. `None` if it is not known.
     last_page: Option<Page>,
 }
@@ -138,7 +139,7 @@ impl Gateway {
             code,
             cookie: None,
             store: None,
-            saved: Saved::default(),
+            rejected: None,
             last_page: None,
         })
     }
@@ -146,8 +147,8 @@ impl Gateway {
     /// Uses the session in `store`, and keeps it up to date.
     #[must_use]
     pub fn with_session(mut self, mut store: SessionStore) -> Self {
-        self.saved = store.load();
-        self.cookie.clone_from(&self.saved.cookie);
+        self.cookie = store.load().cookie;
+        self.rejected = store.rejected();
         self.store = Some(store);
         self
     }
@@ -174,17 +175,14 @@ impl Gateway {
     /// Reads a page without leaving it first, so that staged changes are kept.
     pub(crate) async fn open(&mut self, page: Page) -> Result<Document> {
         let mut doc = self.get(page).await?;
-        for _ in 0..2 {
-            match doc.state {
-                State::Page => break,
-                State::SessionsFull => return Err(Error::SessionsFull),
-                // The answer set the session cookie.
-                State::CookieNeeded => doc = self.get(page).await?,
-                State::Login => {
-                    self.log_in(page, &doc).await?;
-                    doc = self.get(page).await?;
-                }
-            }
+        if doc.state == State::CookieNeeded {
+            // The answer set the session cookie.
+            doc = self.get(page).await?;
+        }
+        if doc.state == State::Login {
+            // Only once, as a second login form means that something is wrong with the first login.
+            self.log_in(page, &doc).await?;
+            doc = self.get(page).await?;
         }
         match doc.state {
             State::Page => Ok(doc),
@@ -208,8 +206,7 @@ impl Gateway {
         pairs: Vec<(String, String)>,
     ) -> Result<Submitted> {
         let response = self.post(page, action, &pairs).await?;
-        if response.status.is_success() {
-            let document = Document::parse(&response.body);
+        if let Some(document) = response.document() {
             return match document.state {
                 State::Login => Err(Error::SessionEnded(page)),
                 State::SessionsFull => Err(Error::SessionsFull),
@@ -219,8 +216,7 @@ impl Gateway {
                 }),
             };
         }
-        let location = response.location;
-        let next = location.as_deref().and_then(Page::from_path);
+        let next = response.next();
         if next == Some(Page::Login) {
             return Err(Error::SessionEnded(page));
         }
@@ -228,7 +224,10 @@ impl Gateway {
             Some(next) => Some(self.open(next).await?),
             None => None,
         };
-        Ok(Submitted { location, document })
+        Ok(Submitted {
+            location: response.location,
+            document,
+        })
     }
 
     /// Submits a form, and returns the gateway's answer as it is, which is a page or a redirect.
@@ -264,7 +263,7 @@ impl Gateway {
             return Err(Error::AccessCodeNeeded(page));
         };
         // Programs that run on a schedule must not keep trying a wrong code.
-        if self.saved.rejected.as_deref() == Some(code.fingerprint().as_str()) {
+        if self.rejected.as_deref() == Some(code.fingerprint().as_str()) {
             return Err(Error::AccessCodeRejected {
                 message: "it was rejected earlier, so it was not tried again".to_owned(),
             });
@@ -289,20 +288,25 @@ impl Gateway {
             ("Continue", "Continue".to_owned()),
         ]
         .map(|(name, value)| (name.to_owned(), value));
-        let response = self.post(Page::Login, &form.action, &pairs).await?;
-        if response.accepts_login() {
-            self.saved.rejected = None;
-            return self.save();
-        }
-        // The gateway sends the browser back to the login form.
-        let message = match response.status.is_redirection() {
-            true => self.get(Page::Login).await?.notice,
-            false => Document::parse(&response.body).notice,
+        let answer = self.post(Page::Login, &form.action, &pairs).await;
+        let refused = match &answer {
+            Ok(response) if response.accepts_login() => return self.remember_rejection(None),
+            Ok(response) => Some(response.status),
+            // Such as a lockout. Other failures say nothing about the code.
+            Err(Error::Status { status, .. }) if (400..500).contains(status) => None,
+            Err(_) => return answer.map(drop),
         };
-        self.saved.rejected = Some(code.fingerprint());
-        self.save()?;
+        // First of all, so that the code is not tried again whatever happens next.
+        self.remember_rejection(Some(code.fingerprint()))?;
+        let notice = match (refused, answer) {
+            (Some(status), _) if status.is_redirection() => {
+                self.get(Page::Login).await.ok().and_then(|doc| doc.notice)
+            }
+            (_, Ok(response)) => Document::parse(&response.body).notice,
+            (_, Err(_)) => None,
+        };
         Err(Error::AccessCodeRejected {
-            message: message.map(|notice| notice.text).unwrap_or_default(),
+            message: notice.map(|notice| notice.text).unwrap_or_default(),
         })
     }
 
@@ -312,8 +316,15 @@ impl Gateway {
     ///
     /// When the session file cannot be written.
     pub fn forget_rejection(&mut self) -> Result<()> {
-        self.saved.rejected = None;
-        self.save()
+        self.remember_rejection(None)
+    }
+
+    fn remember_rejection(&mut self, fingerprint: Option<String>) -> Result<()> {
+        self.rejected = fingerprint;
+        match &self.store {
+            Some(store) => store.set_rejected(self.rejected.as_deref()),
+            None => Ok(()),
+        }
     }
 
     /// Checks that the gateway accepts the access code, with a session of its own.
@@ -322,8 +333,15 @@ impl Gateway {
     ///
     /// When the code is rejected, or cannot be tried.
     pub async fn check_access_code(&mut self) -> Result<()> {
+        let working = self.cookie.clone();
         self.forget_session();
-        self.read(Page::AccessCode).await.map(drop)
+        let result = self.read(Page::AccessCode).await.map(drop);
+        // A full session table says nothing about the code, and the old session may still be good.
+        if matches!(result, Err(Error::SessionsFull)) && working.is_some() {
+            self.cookie = working;
+            self.save()?;
+        }
+        result
     }
 
     /// Starts over without a session.
@@ -411,9 +429,11 @@ impl Gateway {
     }
 
     fn save(&mut self) -> Result<()> {
-        self.saved.cookie.clone_from(&self.cookie);
+        let saved = Saved {
+            cookie: self.cookie.clone(),
+        };
         match &mut self.store {
-            Some(store) => store.save(&self.saved),
+            Some(store) => store.save(&saved),
             None => Ok(()),
         }
     }
@@ -424,9 +444,11 @@ impl Gateway {
 
     /// Removes the gateway's own address from a redirect.
     fn local(&self, location: &str) -> String {
+        let own = self.host.strip_suffix(":80").unwrap_or(&self.host);
         location
             .strip_prefix("http://")
-            .and_then(|rest| rest.strip_prefix(self.host.as_str()))
+            .and_then(|rest| rest.strip_prefix(own))
+            .map(|rest| rest.strip_prefix(":80").unwrap_or(rest))
             .unwrap_or(location)
             .to_owned()
     }
@@ -446,14 +468,22 @@ pub(crate) struct Response {
 }
 
 impl Response {
+    /// The page, if the answer is one.
+    pub(crate) fn document(&self) -> Option<Document> {
+        self.status
+            .is_success()
+            .then(|| Document::parse(&self.body))
+    }
+
+    /// The page that the browser is sent to.
+    pub(crate) fn next(&self) -> Option<Page> {
+        self.location.as_deref().and_then(Page::from_path)
+    }
+
     /// Whether this answer to a login form means that the code is right. The gateway then sends the
     /// browser to the page that it wanted, and otherwise back to the login form.
     pub(crate) fn accepts_login(&self) -> bool {
-        self.status.is_redirection()
-            && self
-                .location
-                .as_deref()
-                .is_some_and(|location| Page::from_path(location) != Some(Page::Login))
+        self.status.is_redirection() && self.location.is_some() && self.next() != Some(Page::Login)
     }
 }
 
@@ -500,5 +530,12 @@ mod tests {
         assert_eq!(next("/cgi-bin/home.ha"), Some(Page::Home));
         assert_eq!(next("http://192.0.2.10/cgi-bin/home.ha"), None);
         assert_eq!(next("https://192.0.2.1/cgi-bin/home.ha"), None);
+        let gateway = Gateway::new("192.0.2.1:80", None).unwrap();
+        for location in [
+            "http://192.0.2.1/cgi-bin/home.ha",
+            "http://192.0.2.1:80/cgi-bin/home.ha",
+        ] {
+            assert_eq!(gateway.local(location), "/cgi-bin/home.ha");
+        }
     }
 }

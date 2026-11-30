@@ -6,7 +6,7 @@ use super::{number, on_off, text};
 use crate::document::{Document, Section, Table};
 
 /// The Fiber Status page.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Fiber {
     /// Whether the optical link is up.
     pub up: Option<bool>,
@@ -60,6 +60,15 @@ impl Reading {
     pub fn margin(&self) -> Option<f64> {
         let range = self.warning.or(self.alarm)?;
         Some((self.value - range.low).min(range.high - self.value))
+    }
+
+    /// Whether the module reports an alarm or a warning.
+    #[must_use]
+    pub fn is_flagged(&self) -> bool {
+        [self.alarm, self.warning]
+            .iter()
+            .flatten()
+            .any(|range| range.flagged)
     }
 
     /// Reads the section whose heading starts with `name`. `scale` is how many units of the page make

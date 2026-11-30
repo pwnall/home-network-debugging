@@ -267,6 +267,13 @@ fn judge_drops(what: &str, drops: Option<u64>, packets: Option<u64>, report: &mu
 }
 
 fn judge_fiber(fiber: &Fiber, report: &mut Report) {
+    if fiber.up == Some(false) {
+        report.add(
+            Severity::Problem,
+            "fiber",
+            "the optical link is down".to_owned(),
+        );
+    }
     if fiber.tx_fault == Some(true) || fiber.rx_lost == Some(true) {
         report.add(
             Severity::Problem,
@@ -282,25 +289,42 @@ fn judge_fiber(fiber: &Fiber, report: &mut Report) {
         let Some(reading) = reading else {
             continue;
         };
-        let flagged = [reading.alarm, reading.warning]
-            .iter()
-            .flatten()
-            .any(|range| range.flagged);
-        let margin = reading.margin().unwrap_or_default();
-        let severity = if flagged || margin < 0.0 {
+        let margin = reading.margin();
+        let severity = if reading.is_flagged() || margin.is_some_and(|margin| margin < 0.0) {
             Severity::Problem
-        } else if margin < comfortable {
+        } else if margin.is_some_and(|margin| margin < comfortable) {
             Severity::Notice
         } else {
             Severity::Good
         };
-        report.add(
-            severity,
+        let mut text = format!("{name} {:.1} {unit}", reading.value);
+        if let Some(margin) = margin {
+            text += &format!(", {margin:.1} from its warning threshold");
+        }
+        if reading.is_flagged() {
+            text += ", and the module reports a warning";
+        }
+        report.add(severity, "fiber", text);
+    }
+    // The laser of an old module needs more and more current.
+    if let Some(bias) = fiber.tx_bias {
+        let bad = bias.is_flagged() || bias.margin().is_some_and(|margin| margin < 0.0);
+        report.check(
+            !bad,
+            Severity::Problem,
             "fiber",
             format!(
-                "{name} {:.1} {unit}, {margin:.1} from its warning threshold",
-                reading.value
+                "the laser's current is {}. High currents mean an old module",
+                if bad { "out of its range" } else { "normal" }
             ),
+        );
+    }
+    // Its value is cut off, so that only the module's own judgement means something.
+    if fiber.vcc.is_some_and(|vcc| vcc.is_flagged()) {
+        report.add(
+            Severity::Problem,
+            "fiber",
+            "the module reports a warning about its supply voltage".to_owned(),
         );
     }
 }
@@ -504,14 +528,6 @@ mod tests {
     fn optical_readings_are_judged_by_their_margin() {
         let fiber = |value, flagged| Facts {
             fiber: Some(Fiber {
-                up: Some(true),
-                wavelength: None,
-                vendor: None,
-                part: None,
-                tx_fault: Some(false),
-                rx_lost: Some(false),
-                temperature: None,
-                tx_power: None,
                 rx_power: Some(Reading {
                     value,
                     alarm: None,
@@ -521,8 +537,7 @@ mod tests {
                         flagged,
                     }),
                 }),
-                tx_bias: None,
-                vcc: None,
+                ..Fiber::default()
             }),
             ..Facts::default()
         };
@@ -542,6 +557,53 @@ mod tests {
             worst(&fiber(-24.0, true)).unwrap().severity,
             Severity::Problem
         );
+    }
+
+    #[test]
+    fn everything_that_the_optical_module_reports_is_judged() {
+        let reading = |flagged| Reading {
+            value: 3.0,
+            alarm: None,
+            // As cut off as the page shows the voltage.
+            warning: Some(Thresholds {
+                low: 3.0,
+                high: 3.0,
+                flagged,
+            }),
+        };
+        let judge = |fiber: Fiber| {
+            worst(&Facts {
+                fiber: Some(fiber),
+                ..Facts::default()
+            })
+            .map(|finding| finding.severity)
+        };
+        let bias = |tx_bias| Fiber {
+            tx_bias: Some(tx_bias),
+            ..Fiber::default()
+        };
+        assert_eq!(judge(bias(reading(true))), Some(Severity::Problem));
+        assert_eq!(judge(bias(reading(false))), Some(Severity::Good));
+        let vcc = |flagged| Fiber {
+            vcc: Some(reading(flagged)),
+            ..Fiber::default()
+        };
+        assert_eq!(judge(vcc(true)), Some(Severity::Problem));
+        assert_eq!(judge(vcc(false)), None);
+        let down = Fiber {
+            up: Some(false),
+            ..Fiber::default()
+        };
+        assert_eq!(judge(down), Some(Severity::Problem));
+        let unknown = Fiber {
+            rx_power: Some(Reading {
+                value: -24.0,
+                alarm: None,
+                warning: None,
+            }),
+            ..Fiber::default()
+        };
+        assert_eq!(judge(unknown), Some(Severity::Good));
     }
 
     #[test]

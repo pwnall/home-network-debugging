@@ -2,14 +2,13 @@
 
 use serde::Serialize;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result as GatewayResult};
 use crate::page::Page;
 
 /// The field that ties a form to the session and the page view it came from.
 pub(crate) const NONCE: &str = "nonce";
 
-/// Settings whose values are secret, besides password inputs. The gateway shows most of these as
-/// plain text.
+/// Settings whose values are secret. Their labels say so as well, but not everywhere.
 const SECRET: &[&str] = &[
     "password",
     "oldpassword",
@@ -17,9 +16,6 @@ const SECRET: &[&str] = &[
     "defpassword",
     "homeSSID_key",
     "guestSSID_key",
-    "key11",
-    "key12",
-    "key21",
     "WPSPIN",
 ];
 
@@ -37,18 +33,18 @@ pub struct Form {
 }
 
 /// A form field.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     /// The name that the field is submitted with.
     pub name: String,
     /// The description next to the field.
     pub label: Option<String>,
     /// The kind of field.
-    #[serde(flatten)]
     pub kind: FieldKind,
     /// The current value. `None` is an unchecked checkbox, or a choice without a selection.
-    #[serde(skip)]
     pub value: Option<String>,
+    /// Whether the value must not be shown or stored.
+    pub secret: bool,
     /// Whether the gateway does not let the field be edited right now.
     pub disabled: bool,
     /// Whether the page submits the form as soon as the field changes. The gateway then shows the page
@@ -64,8 +60,6 @@ pub enum FieldKind {
     Text {
         /// The longest accepted text.
         max_length: Option<usize>,
-        /// Whether the page hides the text.
-        secret: bool,
     },
     /// A value that the page does not show.
     Hidden,
@@ -97,17 +91,49 @@ pub struct Button {
     pub disabled: bool,
 }
 
-/// Whether the value of a setting must not be shown or stored.
+/// Whether a setting must not be shown or stored, going by its name.
 #[must_use]
 pub fn is_secret(name: &str) -> bool {
-    SECRET.contains(&name)
+    // As in key11, which is the password of the first network on the first radio.
+    let numbered_key = name
+        .strip_prefix("key")
+        .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()));
+    numbered_key || SECRET.contains(&name) || names_secret(name)
+}
+
+/// Whether a label or name is that of a secret.
+#[must_use]
+pub(crate) fn names_secret(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    ["password", "passphrase", "access code", "psk"]
+        .iter()
+        .any(|word| text.contains(word))
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "pin" | "key" | "secret"))
+}
+
+/// What scripts get. Secrets are hidden, and the form's own bookkeeping is left out.
+impl Serialize for Field {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("Field", 6)?;
+        out.serialize_field("name", &self.name)?;
+        out.serialize_field("label", &self.label)?;
+        out.serialize_field("kind", &self.kind)?;
+        let value = self.is_setting().then(|| self.display());
+        out.serialize_field("value", &value)?;
+        out.serialize_field("disabled", &self.disabled)?;
+        out.serialize_field("submits_on_change", &self.submits_on_change)?;
+        out.end()
+    }
 }
 
 impl Field {
     /// Whether the value of this field must not be shown or stored.
     #[must_use]
     pub fn is_secret(&self) -> bool {
-        is_secret(&self.name) || matches!(self.kind, FieldKind::Text { secret: true, .. })
+        self.secret
     }
 
     /// Whether the field is a setting, rather than the form's own bookkeeping.
@@ -131,7 +157,7 @@ impl Field {
     /// # Errors
     ///
     /// When the field cannot take the value.
-    pub fn normalize(&self, input: &str) -> Result<Option<String>> {
+    pub fn normalize(&self, input: &str) -> GatewayResult<Option<String>> {
         let invalid = |why: String| Error::InvalidValue {
             name: self.name.clone(),
             value: if self.is_secret() {
@@ -206,7 +232,7 @@ impl Form {
     /// # Errors
     ///
     /// When the field does not exist, cannot be edited, or cannot take the value.
-    pub fn set(&mut self, page: Page, name: &str, input: &str) -> Result<()> {
+    pub fn set(&mut self, page: Page, name: &str, input: &str) -> GatewayResult<()> {
         let known = || self.settings().map(|field| field.name.clone()).collect();
         let Some(index) = self
             .fields
@@ -235,7 +261,11 @@ impl Form {
     /// # Errors
     ///
     /// When the button does not exist or cannot be pressed.
-    pub fn submission(&self, page: Page, button: Option<&str>) -> Result<Vec<(String, String)>> {
+    pub fn submission(
+        &self,
+        page: Page,
+        button: Option<&str>,
+    ) -> GatewayResult<Vec<(String, String)>> {
         let mut pairs: Vec<_> = self
             .fields
             .iter()
@@ -356,6 +386,24 @@ mod tests {
         let error = form.field("key11").unwrap();
         assert!(error.is_secret());
         let json = serde_json::to_string(&form).unwrap();
-        assert!(!json.contains("abc"), "{json}");
+        assert!(!json.contains("abc") && !json.contains("n1"), "{json}");
+        assert!(json.contains("514"), "{json}");
+    }
+
+    #[test]
+    fn secrets_are_recognized_by_name_and_label() {
+        for name in ["key11", "key22", "WPSPIN", "newpassword", "wpa_passphrase2"] {
+            assert!(is_secret(name), "{name}");
+        }
+        for name in ["passmode", "passmac", "keyboard", "port", "allocmode"] {
+            assert!(!is_secret(name), "{name}");
+        }
+        let doc = Document::parse(
+            r#"<form action="/a"><table><tr><th>WPS PIN</th><td><input name="x" value="1"></td></tr>
+            <tr><th>Wi-Fi Password</th><td><input name="y" value="1"></td></tr>
+            <tr><th>Shipping</th><td><input name="z" value="1"></td></tr></table></form>"#,
+        );
+        let secret: Vec<_> = doc.forms[0].fields.iter().map(Field::is_secret).collect();
+        assert_eq!(secret, [true, true, false]);
     }
 }

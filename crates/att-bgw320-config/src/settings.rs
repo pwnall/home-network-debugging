@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::client::Gateway;
 use crate::document::{Document, State};
 use crate::error::{Aftermath, Error, Result};
-use crate::form::{Field, FieldKind, Form};
+use crate::form::{Field, FieldKind, Form, is_secret};
 use crate::page::Page;
 
 /// The button that stores a settings form.
@@ -29,6 +29,9 @@ const SAVE: &str = "Save";
 
 /// How long to wait for the gateway to answer again after it stored a change.
 const PATIENCE: Duration = Duration::from_secs(90);
+
+/// How often to try to put old settings back. One pass can be too few, as fields depend on each other.
+const RECOVERY_PASSES: u32 = 3;
 
 /// The text that stands for a secret value.
 pub const HIDDEN: &str = "(hidden)";
@@ -262,7 +265,8 @@ impl Gateway {
     ///
     /// # Errors
     ///
-    /// When the change cannot be made, or did not have the requested effect.
+    /// When the change cannot be made, or did not have the requested effect. [`Error::aftermath`] says
+    /// what the settings are then. Errors without one happened before anything was changed.
     pub async fn apply(&mut self, page: Page, changes: &[Change]) -> Result<Applied> {
         let before = self.settings(page).await?;
         self.apply_from(&before, changes).await
@@ -275,137 +279,156 @@ impl Gateway {
         changes: &[Change],
     ) -> Result<Applied> {
         let page = before.page;
-        match self.attempt(page, changes, Mode::Strict).await {
-            Ok(Attempt::NothingToDo) => Ok(Applied {
-                page,
-                diffs: Vec::new(),
-                message: None,
-            }),
-            Ok(Attempt::Saved(message)) => {
-                let after = self.settings_patiently(page).await?;
-                let wrong = self.wrong(&after, changes).await?;
-                if wrong.is_empty() {
-                    return Ok(Applied {
-                        page,
-                        diffs: before.diff(&after),
-                        message,
-                    });
-                }
-                let outcome = self.recover(before).await;
-                Err(Error::NotApplied {
+        let mut sent = false;
+        let attempt = self.attempt(page, changes, Mode::Strict, &mut sent).await;
+        let (message, failure) = match attempt {
+            Ok(Attempt::NothingToDo) => {
+                return Ok(Applied {
                     page,
-                    wrong,
-                    outcome,
-                })
+                    diffs: Vec::new(),
+                    message: None,
+                });
             }
+            Ok(Attempt::Saved(message)) => (message, None),
             Err(Error::Rejected { message, .. }) => {
-                let outcome = self.recover(before).await;
-                Err(Error::Rejected {
+                return Err(Error::Rejected {
                     page,
                     message,
+                    outcome: self.recover(before).await,
+                });
+            }
+            Err(Error::ConfirmationNeeded { buttons, .. }) => {
+                return Err(Error::ConfirmationNeeded {
+                    page,
+                    buttons,
+                    outcome: self.recover(before).await,
+                });
+            }
+            // The gateway may have stored the change, whatever went wrong after that.
+            Err(error) if sent => (None, Some(error)),
+            Err(error) => return Err(error),
+        };
+        let doc = match self.read_patiently(page).await {
+            Ok(doc) => doc,
+            Err(error) => {
+                let outcome = Aftermath::Unknown(error.chain());
+                return Err(Error::Interrupted {
+                    page,
+                    source: Box::new(failure.unwrap_or(error)),
                     outcome,
-                })
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Settings that do not have the requested values.
-    async fn wrong(&mut self, after: &PageSettings, changes: &[Change]) -> Result<Vec<FieldDiff>> {
-        let doc = self.read(after.page).await?;
-        let mut wrong = Vec::new();
-        for change in changes {
-            let Some(field) = doc.forms.iter().find_map(|form| form.field(&change.name)) else {
-                wrong.push(FieldDiff {
-                    page: after.page,
-                    name: change.name.clone(),
-                    before: Some(change.value.clone()),
-                    after: None,
-                });
-                continue;
-            };
-            if field.value != field.normalize(&change.value)? {
-                wrong.push(FieldDiff {
-                    page: after.page,
-                    name: change.name.clone(),
-                    before: Some(if field.is_secret() {
-                        HIDDEN.to_owned()
-                    } else {
-                        change.value.clone()
-                    }),
-                    after: Some(field.display()),
                 });
             }
+        };
+        let after = PageSettings::from_document(page, &doc);
+        let wrong = wrong(before, &doc, changes);
+        if wrong.is_empty() {
+            return Ok(Applied {
+                page,
+                diffs: before.diff(&after),
+                message,
+            });
         }
-        Ok(wrong)
+        let outcome = self.recover(before).await;
+        Err(match failure {
+            None => Error::NotApplied {
+                page,
+                wrong,
+                outcome,
+            },
+            Some(source) => Error::Interrupted {
+                page,
+                source: Box::new(source),
+                outcome,
+            },
+        })
     }
 
     /// Puts old settings back, if they changed.
     pub(crate) async fn recover(&mut self, before: &PageSettings) -> Aftermath {
-        let after = match self.settings_patiently(before.page).await {
-            Ok(after) => after,
-            Err(error) => return Aftermath::Unknown(error.to_string()),
-        };
-        let diffs = before.diff(&after);
-        if diffs.is_empty() {
-            return Aftermath::Unchanged;
-        }
-        let changes: Vec<_> = diffs
-            .iter()
-            .filter_map(|diff| {
-                let setting = before.fields.get(&diff.name)?;
-                Some(Change::new(&diff.name, &setting.value))
-            })
-            .collect();
-        if let Err(error) = self.attempt(before.page, &changes, Mode::Lenient).await
-            && !matches!(error, Error::Rejected { .. })
-        {
-            return Aftermath::Unknown(error.to_string());
-        }
-        match self.settings_patiently(before.page).await {
-            Ok(now) => {
-                let left = before.diff(&now);
-                if left.is_empty() {
-                    Aftermath::RolledBack(diffs)
-                } else {
-                    Aftermath::LeftChanged(left)
-                }
+        let mut changed = None;
+        for pass in 0..=RECOVERY_PASSES {
+            let now = match self.read_patiently(before.page).await {
+                Ok(doc) => PageSettings::from_document(before.page, &doc),
+                Err(error) => return Aftermath::Unknown(error.chain()),
+            };
+            let left = before.diff(&now);
+            if left.is_empty() {
+                return changed.map_or(Aftermath::Unchanged, Aftermath::RolledBack);
             }
-            Err(error) => Aftermath::Unknown(error.to_string()),
+            let changes: Vec<_> = left
+                .iter()
+                .filter_map(|diff| {
+                    let setting = before.fields.get(&diff.name)?;
+                    Some(Change::new(&diff.name, &setting.value))
+                })
+                .collect();
+            // Lists cannot be put back.
+            if changes.is_empty() || pass == RECOVERY_PASSES {
+                return Aftermath::LeftChanged(left);
+            }
+            changed.get_or_insert(left);
+            let attempt = self
+                .attempt(before.page, &changes, Mode::Lenient, &mut false)
+                .await;
+            match attempt {
+                // The next pass finds out what came of it.
+                Ok(_) | Err(Error::Rejected { .. } | Error::ConfirmationNeeded { .. }) => {}
+                Err(error) => return Aftermath::Unknown(error.chain()),
+            }
         }
+        unreachable!("the last pass returns")
     }
 
-    /// Fills in and saves the form on `page`, without checking what came of it.
-    async fn attempt(&mut self, page: Page, changes: &[Change], mode: Mode) -> Result<Attempt> {
+    /// Fills in and saves the form on `page`, without checking what came of it. Sets `sent` once the
+    /// gateway may have stored something.
+    async fn attempt(
+        &mut self,
+        page: Page,
+        changes: &[Change],
+        mode: Mode,
+        sent: &mut bool,
+    ) -> Result<Attempt> {
         let mut form = settings_form(page, &self.read(page).await?)?.clone();
         let mut differs = false;
 
-        // Pulldowns that the page submits by itself, as they change which other fields exist.
-        for change in changes {
-            let Some(field) = form.field(&change.name) else {
-                // May appear once another pulldown changes, so it is looked up again below.
-                continue;
-            };
-            if !field.submits_on_change || field.value == field.normalize(&change.value)? {
-                continue;
+        // Pulldowns that the page submits by itself, as they change which other fields exist. Staging one
+        // can unlock another.
+        for _ in 0..=changes.len() {
+            let mut staged = false;
+            for change in changes {
+                let Some(field) = form.field(&change.name) else {
+                    // May appear once another pulldown changes, so it is looked up again below.
+                    continue;
+                };
+                if !field.submits_on_change {
+                    continue;
+                }
+                let wanted = match field.normalize(&change.value) {
+                    Ok(wanted) => wanted,
+                    // The choices can depend on another pulldown.
+                    Err(_) if mode == Mode::Lenient => continue,
+                    Err(error) => return Err(error),
+                };
+                // Another pulldown can unlock this one.
+                if field.value == wanted || field.disabled {
+                    continue;
+                }
+                form.set(page, &change.name, &change.value)?;
+                let body = form.submission(page, None)?;
+                let doc = self.submit(page, &form.action, body).await?.page(page)?;
+                refuse_errors(page, &doc)?;
+                form = settings_form(page, &doc)?.clone();
+                if form.field(&change.name).map(|field| &field.value) != Some(&wanted) {
+                    return Err(Error::Unexpected {
+                        page,
+                        what: format!("the page did not take the new value of {}", change.name),
+                    });
+                }
+                staged = true;
+                differs = true;
             }
-            if field.disabled && mode == Mode::Lenient {
-                continue;
-            }
-            differs = true;
-            form.set(page, &change.name, &change.value)?;
-            let body = form.submission(page, None)?;
-            let doc = self.submit(page, &form.action, body).await?.page(page)?;
-            refuse_errors(page, &doc)?;
-            form = settings_form(page, &doc)?.clone();
-            let staged = form.field(&change.name);
-            if staged
-                .is_none_or(|f| Ok(f.value.clone()) != f.normalize(&change.value).map_err(drop))
-            {
-                return Err(Error::Unexpected {
-                    page,
-                    what: format!("the page did not take the new value of {}", change.name),
-                });
+            if !staged {
+                break;
             }
         }
 
@@ -415,7 +438,11 @@ impl Gateway {
                 continue;
             }
             let before = field.map(|field| field.value.clone());
-            form.set(page, &change.name, &change.value)?;
+            match form.set(page, &change.name, &change.value) {
+                Ok(()) => {}
+                Err(Error::InvalidValue { .. }) if mode == Mode::Lenient => continue,
+                Err(error) => return Err(error),
+            }
             differs |= before != form.field(&change.name).map(|field| field.value.clone());
         }
         if !differs {
@@ -423,6 +450,7 @@ impl Gateway {
         }
 
         let body = form.submission(page, Some(SAVE))?;
+        *sent = true;
         let doc = self.submit(page, &form.action, body).await?.page(page)?;
         refuse_errors(page, &doc)?;
         match doc.notice {
@@ -435,15 +463,16 @@ impl Gateway {
                     .iter()
                     .flat_map(|form| form.buttons.iter().map(|button| button.name.clone()))
                     .collect(),
+                outcome: not_read_back(),
             }),
         }
     }
 
-    /// Reads settings, while the gateway may still be busy with a change.
-    async fn settings_patiently(&mut self, page: Page) -> Result<PageSettings> {
+    /// Reads a page, while the gateway may still be busy with a change.
+    async fn read_patiently(&mut self, page: Page) -> Result<Document> {
         let deadline = tokio::time::Instant::now() + PATIENCE;
         loop {
-            match self.settings(page).await {
+            match self.read(page).await {
                 Err(Error::Http { .. } | Error::Status { .. })
                     if tokio::time::Instant::now() < deadline =>
                 {
@@ -453,6 +482,40 @@ impl Gateway {
             }
         }
     }
+}
+
+/// Settings on `doc` that do not have the requested values.
+fn wrong(before: &PageSettings, doc: &Document, changes: &[Change]) -> Vec<FieldDiff> {
+    let mut wrong = Vec::new();
+    for change in changes {
+        let field = doc.forms.iter().find_map(|form| form.field(&change.name));
+        let right = field.is_some_and(|field| {
+            field
+                .normalize(&change.value)
+                .is_ok_and(|wanted| wanted == field.value)
+        });
+        if right {
+            continue;
+        }
+        let secret = is_secret(&change.name)
+            || field.is_some_and(Field::is_secret)
+            || before.fields.get(&change.name).is_some_and(|s| s.secret);
+        wrong.push(FieldDiff {
+            page: before.page,
+            name: change.name.clone(),
+            before: Some(if secret {
+                HIDDEN.to_owned()
+            } else {
+                change.value.clone()
+            }),
+            after: field.map(Field::display),
+        });
+    }
+    wrong
+}
+
+fn not_read_back() -> Aftermath {
+    Aftermath::Unknown("the settings were not read back".to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,7 +546,7 @@ fn refuse_errors(page: Page, doc: &Document) -> Result<()> {
         Some(notice) if notice.error => Err(Error::Rejected {
             page,
             message: notice.text.clone(),
-            outcome: Aftermath::Unknown("not read back yet".to_owned()),
+            outcome: not_read_back(),
         }),
         _ => Ok(()),
     }

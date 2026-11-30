@@ -124,6 +124,24 @@ pub struct WanCounters {
     pub collisions: Option<u64>,
 }
 
+impl WanCounters {
+    /// All counters.
+    pub(crate) fn values(&self) -> impl Iterator<Item = Option<u64>> {
+        [
+            self.rx_packets,
+            self.tx_packets,
+            self.rx_bytes,
+            self.tx_bytes,
+            self.rx_drops,
+            self.tx_drops,
+            self.rx_errors,
+            self.tx_errors,
+            self.collisions,
+        ]
+        .into_iter()
+    }
+}
+
 impl Broadband {
     /// Reads the Broadband Status page.
     #[must_use]

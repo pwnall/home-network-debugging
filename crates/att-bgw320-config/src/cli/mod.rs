@@ -28,7 +28,7 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "gateway")]
     gateway_key: String,
 
-    /// Prints JSON instead of text.
+    /// Prints one JSON document instead of text, and one per line for `monitor`.
     #[arg(long, global = true)]
     json: bool,
 
@@ -329,14 +329,19 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
     let code = config.access_code.clone().map(AccessCode::new);
     let mut gateway = Gateway::new(&config.ip, code)?;
     if !cli.no_saved_session {
-        // A monitor runs for long, and would keep other commands waiting.
+        // Monitors run for long, and so do guarded changes. They would keep other commands waiting.
         let name = match &cli.command {
             Command::Monitor(_) => "monitor",
+            Command::Set(SetArgs { dry_run: false, .. })
+            | Command::Settings(SettingsCommand::Restore { dry_run: false, .. }) => "change",
             _ => "cli",
         };
         if let Some(path) = SessionStore::default_path(&config.ip, name) {
             let store = SessionStore::open(&path, || {
-                eprintln!("Waiting for another run of this tool to end.");
+                print::note!(
+                    "Waiting for another run of this tool to end, such as a guarded change or a monitor. \
+                     --no-saved-session does not wait."
+                );
             })?;
             gateway = gateway.with_session(store);
         }
