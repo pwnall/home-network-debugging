@@ -207,24 +207,9 @@ impl Gateway {
         action: &str,
         pairs: Vec<(String, String)>,
     ) -> Result<Submitted> {
-        if !action.starts_with("/cgi-bin/") {
-            return Err(Error::Unexpected {
-                page,
-                what: format!("its form is submitted to {action}"),
-            });
-        }
-        let what = format!("a form on {page}");
-        let response = self
-            .send(&what, self.http.post(self.url(action)).body(encode(&pairs)))
-            .await?;
-        self.last_page = Some(page);
-        let Response {
-            status,
-            location,
-            body,
-        } = response;
-        if status.is_success() {
-            let document = Document::parse(&body);
+        let response = self.post(page, action, &pairs).await?;
+        if response.status.is_success() {
+            let document = Document::parse(&response.body);
             return match document.state {
                 State::Login => Err(Error::SessionEnded(page)),
                 State::SessionsFull => Err(Error::SessionsFull),
@@ -234,14 +219,9 @@ impl Gateway {
                 }),
             };
         }
-        if !status.is_redirection() {
-            return Err(Error::Status {
-                what,
-                status: status.as_u16(),
-            });
-        }
+        let location = response.location;
         let next = location.as_deref().and_then(Page::from_path);
-        if next == Some(Page::Login) && page != Page::Login {
+        if next == Some(Page::Login) {
             return Err(Error::SessionEnded(page));
         }
         let document = match next {
@@ -249,6 +229,33 @@ impl Gateway {
             None => None,
         };
         Ok(Submitted { location, document })
+    }
+
+    /// Submits a form, and returns the gateway's answer as it is, which is a page or a redirect.
+    pub(crate) async fn post(
+        &mut self,
+        page: Page,
+        action: &str,
+        pairs: &[(String, String)],
+    ) -> Result<Response> {
+        if !action.starts_with("/cgi-bin/") {
+            return Err(Error::Unexpected {
+                page,
+                what: format!("its form is submitted to {action}"),
+            });
+        }
+        let what = format!("a form on {page}");
+        let response = self
+            .send(&what, self.http.post(self.url(action)).body(encode(pairs)))
+            .await?;
+        self.last_page = Some(page);
+        if response.status.is_success() || response.status.is_redirection() {
+            return Ok(response);
+        }
+        Err(Error::Status {
+            what,
+            status: response.status.as_u16(),
+        })
     }
 
     /// Fills in the login form on `doc`, which was shown instead of `page`.
@@ -282,14 +289,8 @@ impl Gateway {
             ("Continue", "Continue".to_owned()),
         ]
         .map(|(name, value)| (name.to_owned(), value));
-        let response = self
-            .send(
-                "the login form",
-                self.http.post(self.url(&form.action)).body(encode(&pairs)),
-            )
-            .await?;
-        let location = response.location.unwrap_or_default();
-        if response.status.is_redirection() && Page::from_path(&location) != Some(Page::Login) {
+        let response = self.post(Page::Login, &form.action, &pairs).await?;
+        if response.accepts_login() {
             self.saved.rejected = None;
             return self.save();
         }
@@ -437,10 +438,23 @@ impl Gateway {
     }
 }
 
-struct Response {
+#[derive(Debug)]
+pub(crate) struct Response {
     status: StatusCode,
     location: Option<String>,
     body: String,
+}
+
+impl Response {
+    /// Whether this answer to a login form means that the code is right. The gateway then sends the
+    /// browser to the page that it wanted, and otherwise back to the login form.
+    pub(crate) fn accepts_login(&self) -> bool {
+        self.status.is_redirection()
+            && self
+                .location
+                .as_deref()
+                .is_some_and(|location| Page::from_path(location) != Some(Page::Login))
+    }
 }
 
 fn header_text(response: &reqwest::Response, name: &reqwest::header::HeaderName) -> Option<String> {

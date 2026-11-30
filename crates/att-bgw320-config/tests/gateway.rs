@@ -484,10 +484,13 @@ async fn access_codes_can_be_changed_and_reset() {
     assert!(matches!(wrong, Error::AccessCodeRejected { .. }), "{wrong}");
     assert_eq!(fake.state().code, "made-up-code-2");
 
+    let attempts = fake.state().login_attempts;
     gateway
         .reset_access_code(&AccessCode::new(DEFAULT_CODE))
         .await
         .unwrap();
+    // The reset, and one login to check it. The old code is not tried.
+    assert_eq!(fake.state().login_attempts, attempts + 2);
     assert_eq!(fake.state().code, DEFAULT_CODE);
 }
 

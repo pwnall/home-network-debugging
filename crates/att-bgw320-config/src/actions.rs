@@ -424,26 +424,16 @@ impl Gateway {
         ]
         .map(|(name, value)| (name.to_owned(), value));
         let action = form.action.clone();
-        let submitted = self.submit(Page::Login, &action, pairs.to_vec()).await;
-        let refused = match &submitted {
-            Ok(submitted) => {
-                let next = submitted.location.as_deref().and_then(Page::from_path);
-                next == Some(Page::Login)
-                    || submitted
-                        .document
-                        .as_ref()
-                        .and_then(|doc| doc.notice.as_ref())
-                        .is_some_and(|notice| notice.error)
-            }
-            Err(Error::SessionEnded(_)) => true,
-            Err(_) => false,
-        };
-        if refused {
+        // The redirect is not followed, as it leads to a page that needs a login with the new code.
+        if !self
+            .post(Page::Login, &action, &pairs)
+            .await?
+            .accepts_login()
+        {
             return Err(Error::AccessCodeRejected {
                 message: "it is not the printed code".to_owned(),
             });
         }
-        submitted?;
         self.use_access_code(default.clone());
         self.check_access_code().await
     }

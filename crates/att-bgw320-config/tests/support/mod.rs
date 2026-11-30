@@ -425,6 +425,11 @@ impl State {
             let good = matches(DEFAULT_CODE, "hashdefpassword");
             if good {
                 DEFAULT_CODE.clone_into(&mut self.code);
+                // The session that did this has to log in. Others were not studied.
+                for session in self.sessions.values_mut() {
+                    session.logged_in = false;
+                }
+                return redirect("routerpasswd");
             }
             good
         } else {
