@@ -475,6 +475,11 @@ impl Response {
             .then(|| Document::parse(&self.body))
     }
 
+    /// Where the browser is sent to.
+    pub(crate) fn location(&self) -> Option<&str> {
+        self.location.as_deref()
+    }
+
     /// The page that the browser is sent to.
     pub(crate) fn next(&self) -> Option<Page> {
         self.location.as_deref().and_then(Page::from_path)

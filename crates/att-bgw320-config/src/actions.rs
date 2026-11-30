@@ -228,11 +228,17 @@ impl Gateway {
                     let body = form.submission(page, Some(button))?;
                     let action = form.action.clone();
                     let submitted = self.submit(page, &action, body).await?;
-                    match submitted.document {
-                        Some(next) => doc = next,
-                        // Nothing is left to fill in.
-                        None => return Ok(shown),
-                    }
+                    let Some(next) = submitted.document else {
+                        return Err(Error::Unexpected {
+                            page,
+                            what: format!(
+                                "{button} was pressed, and leads to {}, which was not opened. Some such \
+                                 pages only act when they are opened. `reset` opens them",
+                                submitted.location.as_deref().unwrap_or("an empty page")
+                            ),
+                        });
+                    };
+                    doc = next;
                     shown.push(doc.clone());
                 }
             }
@@ -375,16 +381,31 @@ impl Gateway {
             Err(Error::Http { source, .. }) if !source.is_connect() => return Ok(Pressed::Done),
             Err(error) => return Err(error),
         };
-        let shown = match (answer.document(), answer.next()) {
+        let shown = match (answer.document(), answer.location()) {
             (Some(doc), _) => doc,
-            (None, Some(Page::Login)) => return Err(Error::SessionEnded(page)),
-            (None, Some(next)) => match self.open(next).await {
-                Ok(doc) => doc,
-                // It went away after the answer.
-                Err(Error::Http { .. } | Error::Status { .. }) => return Ok(Pressed::Done),
-                Err(error) => return Err(error),
-            },
-            (None, None) => return Ok(Pressed::Done),
+            (None, _) if answer.next() == Some(Page::Login) => {
+                return Err(Error::SessionEnded(page));
+            }
+            // This is where it happens: the restart only starts when `restarting.ha` is requested. That page
+            // is not in the list, because requesting it must not happen by accident.
+            (None, Some(location)) if is_gateway_page(location) => {
+                match self.get_path(location, answer.next()).await {
+                    Ok(doc) => doc,
+                    // It went away after the answer.
+                    Err(Error::Http { .. } | Error::Status { .. }) => return Ok(Pressed::Done),
+                    Err(error) => return Err(error),
+                }
+            }
+            (None, location) => {
+                return Err(Error::Unexpected {
+                    page,
+                    what: format!(
+                        "pressing {} leads to {}",
+                        reset.button(),
+                        location.unwrap_or("nothing")
+                    ),
+                });
+            }
         };
         if shown.state == State::Login {
             return Err(Error::SessionEnded(page));
@@ -401,7 +422,8 @@ impl Gateway {
         let asks = button_names(&shown)
             .iter()
             .any(|name| !known.contains(name))
-            && matches!(answer.next(), None | Some(Page::Resets | Page::Restart));
+            && matches!(answer.next(), None | Some(Page::Resets | Page::Restart))
+            && shown.refresh_seconds.is_none();
         Ok(if asks {
             Pressed::Question(Box::new(shown))
         } else {
@@ -545,6 +567,16 @@ fn code_not_checked(source: Error) -> Error {
     }
 }
 
+/// Whether a redirect leads to a page of the gateway itself.
+fn is_gateway_page(location: &str) -> bool {
+    location
+        .strip_prefix("/cgi-bin/")
+        .and_then(|rest| rest.strip_suffix(".ha"))
+        .is_some_and(|name| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
 fn button_names(doc: &Document) -> Vec<String> {
     doc.forms
         .iter()
@@ -589,6 +621,21 @@ mod tests {
         let ping = PingSummary::parse(lost).unwrap();
         assert_eq!((ping.received, ping.avg_ms), (0, None));
         assert_eq!(PingSummary::parse("ping: bad address 'x'"), None);
+    }
+
+    #[test]
+    fn only_redirects_to_the_gateway_are_followed() {
+        assert!(is_gateway_page("/cgi-bin/restarting.ha"));
+        for location in [
+            "http://192.0.2.1/cgi-bin/restarting.ha",
+            "//192.0.2.1/cgi-bin/restarting.ha",
+            "/cgi-bin/../x.ha",
+            "/cgi-bin/crestart.ha?1",
+            "/cgi-bin/.ha",
+            "/restarting.ha",
+        ] {
+            assert!(!is_gateway_page(location), "{location}");
+        }
     }
 
     #[test]

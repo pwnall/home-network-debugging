@@ -276,6 +276,19 @@ impl State {
         if let Some(status) = self.login_page_status.filter(|_| page == "login") {
             return ResponseTemplate::new(status);
         }
+        // The restart happens here, and not when the button is pressed.
+        if page == "restarting" {
+            let logged_in = cookie.is_some_and(|id| self.sessions[&id].logged_in);
+            if logged_in && self.restarts {
+                self.uptime = "0:00:00:05";
+                self.failing = 2;
+                self.sessions.clear();
+            }
+            return html(
+                r#"<title>Restarting</title><meta http-equiv="refresh"
+                content="155; URL=/cgi-bin/home.ha"><h1>Restarting</h1>"#,
+            );
+        }
         let open = OPEN.contains(&page);
         if !open && !PROTECTED.contains(&page) && page != "login" {
             return ResponseTemplate::new(400);
@@ -400,13 +413,8 @@ impl State {
                 redirect("routerpasswd")
             }
             "reset" if self.reset_asks => redirect("restart"),
-            "reset" => {
-                if form.contains_key("Restart") && self.restarts {
-                    self.uptime = "0:00:00:05";
-                    self.failing = 2;
-                }
-                redirect("reset")
-            }
+            "reset" if form.contains_key("Restart") => redirect("restarting"),
+            "reset" => redirect("reset"),
             _ => self.post_settings(page, &id, form),
         }
     }

@@ -744,8 +744,12 @@ async fn restarts_are_waited_for() {
     let fake = FakeGateway::start().await;
     let mut gateway = fake.client();
     let uptime = gateway.system_info().await.unwrap().uptime;
-    // The gateway goes away before it shows the next page.
     assert_eq!(gateway.reset(Reset::Restart).await.unwrap(), Pressed::Done);
+    assert!(
+        fake.state()
+            .requests
+            .contains(&"GET /cgi-bin/restarting.ha".to_owned())
+    );
     let (limit, poll) = (Duration::from_secs(5), Duration::from_millis(20));
     gateway.wait_for_restart(uptime, limit, poll).await.unwrap();
 }
@@ -808,6 +812,19 @@ async fn buttons_count_as_pressed_once_the_gateway_got_the_request() {
     let mut gateway = vanishing_gateway(false).await;
     let error = gateway.reset(Reset::Connection).await.unwrap_err();
     assert!(matches!(error, Error::Http { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn forms_do_not_open_pages_that_act() {
+    let fake = FakeGateway::start().await;
+    let steps = [Step::Press("Restart".to_owned())];
+    let error = fake
+        .client()
+        .run_steps(Page::Resets, &steps)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("restarting.ha"), "{error}");
+    assert_eq!(fake.state().uptime, "2:00:00:00");
 }
 
 #[tokio::test]
