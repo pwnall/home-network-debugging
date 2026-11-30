@@ -1,6 +1,7 @@
 [workspace]
 
 members = [
+  "crates/att-bgw320-config",
   "crates/dev-runner",
   "crates/meet-workload",
   "crates/nest-wifi-pro-ethernet",
@@ -12,3 +13,10 @@ resolver = "2"
 
 [workspace.package]
 rust-version = "1.100.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

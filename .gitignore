@@ -11,6 +11,7 @@
 # Private network information.
 data/network.json
 data/*.jsonl
+data/gateway-*
 meet-workload-*.jsonl
 data/nest_backhaul.pcap
 data/nest_backhaul_large.pcap
