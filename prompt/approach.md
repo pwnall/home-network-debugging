@@ -38,7 +38,8 @@ change does not have to learn it again.
 ## Testing Against Live Hardware
 
 The equipment is in use, and an AI agent's own Internet access goes through it. Somebody has to walk over to
-fix what cannot be reached any more. `crates/att-bgw320-config/README.md` has a full example of the following.
+fix what cannot be reached any more. `crates/att-bgw320-config/README.md` and
+`crates/trendnet-teg3102ws-config/README.md` have full examples of the following.
 
 1. **Go from harmless to risky:** tests against a fake device, parsers against captured output, reading from
    the device, changing settings that do nothing, and only then what interrupts the network.

@@ -30,8 +30,8 @@ SFP+ link. Two Ethernet cables are connected to the second switch, but the outle
 are not used.
 
 The two adapters for the switches have addresses in the same management subnet. A program that does not
-choose an adapter uses the main connection, so reaching the second switch takes a choice, such as
-`curl --interface`.
+choose an adapter uses the main connection, so reaching the second switch takes a choice. Use
+`trendnet-teg3102ws-config -s switch2`, which makes it. Do not change the switches with other programs.
 
 On all three wired adapters, IPv6 is off, and no DNS server or default route is set. Otherwise an adapter that
 NetworkManager sets up by itself takes over: the gateway's port offers a better default route than WiFi, and
@@ -47,7 +47,7 @@ Use `crates/host-network` for the primary host's connections. `host-network heal
 * The second switch's management page, at the address in `switch2`. The second adapter negotiates 2.5 Gbps.
 * The cable to the gateway, which negotiates 1 Gbps.
 * Energy Efficient Ethernet is off on all ports of both switches, and saved to flash. It caused packet loss.
-  Do not turn it on. See `docs/switch-analysis.md`.
+  Do not turn it on. See `docs/switch-analysis.md`. `trendnet-teg3102ws-config health` checks it.
 * All four Nest units are wired to the first switch, each on its own 1G port. Do not judge this from the
   units' status APIs. See `docs/nest-wifi-analysis.md`.
 
@@ -74,9 +74,12 @@ keys:
 * `switch` - object representing the primary Ethernet switch, with keys:
     * `ip` - IPv4 address accessible from the main Ethernet connection
     * `username`, `password` - credentials for the admin console
+    * `mac` - optional, but recommended. The switch's Ethernet address. The tool refuses to change a switch with
+      another one
+    * `interface` - optional. The adapter that leads to the switch, if it is not `eth-main`
 
 * `switch2` - object representing the secondary Ethernet switch, with the
-  same keys as `switch`
+  same keys as `switch`. Its adapter is `eth-switch2`, if it has no `interface`
 
 * `router` - object with keys:
     * `ip` - IPv4 address on the home network

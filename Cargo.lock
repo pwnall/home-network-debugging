@@ -1397,7 +1397,6 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde",
- "serde_json",
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
@@ -1801,7 +1800,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -1904,13 +1902,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "connection-check",
  "oui-data",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
- "url",
- "wiremock",
 ]
 
 [[package]]

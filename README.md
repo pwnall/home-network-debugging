@@ -1,7 +1,7 @@
 # Network Debugging Project
 
 The analysis and tools included here can guide an AI agent to configure a
-TrendNet TEG3102-WS switch to serve as Ethernet backhaul for a wireless mesh
+TRENDnet TEG-3102WS switch to serve as Ethernet backhaul for a wireless mesh
 made of Google Nest WiFi Pro units.
 
 ## Problem Statement
@@ -50,4 +50,4 @@ known vulnerabilities in dependencies.
 * [`crates/meet-workload`](crates/meet-workload/README.md) - A synthetic Google Meet call, to measure the network without a real one.
 * [`crates/nest-wifi-pro-ethernet`](crates/nest-wifi-pro-ethernet/README.md) - Watches what Nest WiFi Pro units send on Ethernet, and reads their status.
 * [`crates/netgear-cm3000-config`](crates/netgear-cm3000-config/README.md) - Reads and configures the previous ISP's Netgear cable modem. Cannot be tested any more.
-* [`crates/trendnet-teg3102ws-config`](crates/trendnet-teg3102ws-config/README.md) - A configuration utility and API client for the TRENDnet switch.
+* [`crates/trendnet-teg3102ws-config`](crates/trendnet-teg3102ws-config/README.md) - Monitors and configures the TRENDnet switches.

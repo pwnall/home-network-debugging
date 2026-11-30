@@ -228,7 +228,7 @@ When the units and the monitoring host are connected through an Ethernet switch,
 
 ### 2. Detection Strategies for Switched Environments
 
-*   **RSTP Port Roles**: The roles of the switch's ports, which `trendnet-teg3102ws-config` shows, are a highly reliable indicator. With the switch at priority `4096`, ports to Nest units should be **Designated**. A port in the **Root** role means the switch accepted that Nest unit as the Spanning Tree Root, so it lost the election.
+*   **RSTP Port Roles**: The roles of the switch's ports, which the `stp` command of `trendnet-teg3102ws-config` shows, are a highly reliable indicator. With the switch at priority `4096`, ports to Nest units should be **Designated**. A port in the **Root** role means the switch accepted that Nest unit as the Spanning Tree Root, so it lost the election.
 *   **Topology changes**: each makes the switches forget behind which port they saw a device, which floods traffic for a moment. `nest-check` counts those that the switch announces.
 
 ### 3. Switch-Induced Artifacts

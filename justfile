@@ -110,3 +110,15 @@ host-test-read:
 # The same, with changes to an adapter that only exists for the test.
 host-test-write:
     cargo test --locked -p host-network --test live -- --ignored --test-threads=1 --nocapture write_
+
+# Test the switch library against the real switches, without changing anything.
+switch-test-read:
+    cargo test --locked -p trendnet-teg3102ws-config --test live -- --ignored --test-threads=1 --nocapture read_
+
+# Have the second switch write its flash to a file twice, and compare the files.
+switch-test-backup:
+    cargo test --locked -p trendnet-teg3102ws-config --test live -- --ignored --test-threads=1 --nocapture backup_
+
+# Test the switch library against the second switch. Changes inert settings, and changes them back.
+switch-test-write:
+    cargo test --locked -p trendnet-teg3102ws-config --test live -- --ignored --test-threads=1 --nocapture write_

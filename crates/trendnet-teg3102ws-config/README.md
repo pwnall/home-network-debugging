@@ -1,202 +1,335 @@
-# TRENDnet TEG-3102WS Configuration Utility
+# TRENDnet TEG-3102WS Switch
 
-A Rust-based library and CLI tool for programmatically managing the TRENDnet TEG-3102WS 10-Port Multi-Gig Web Smart Switch via its REST API.
+A library and a command-line tool that monitor and configure the managed switches. They use the HTTP API of the
+switch's own web page, which TRENDnet does not document. The firmware is v1.00.16.
 
-## Features
+[`docs/switch-analysis.md`](../../docs/switch-analysis.md) has what is known about the switch and its API.
 
-- **JWT Authentication**: Handles the switch's session-based authentication flow (via `PATCH /api/system/login`).
-- **Monitoring & Status**: Retrieve system information, uptime, temperature, and firmware version.
-- **System Settings**: View and update switch metadata such as Device Name, Location, and Contact.
-- **Reboot Management**: Remote reboot capability.
-- **L2 Management**: View the MAC address forwarding table and detailed port status/configurations (including MTU, flow control, and speed).
-- **STP Management**: View and modify global Spanning Tree Protocol settings.
-- **Loopback Detection (LBD)**: Enable or disable LBD globally.
-- **Multicast Control**: View IGMP snooping and multicast filter settings.
-- **Security Features**: Manage DHCP Snooping, Trust Ports, Jumbo Frames (via `_extended` API), and DoS protection.
-- **CLI Access Control**: Enable or disable SSH and Telnet management interfaces.
-- **Configuration Persistence**: Save the running configuration to the switch's flash memory.
+## Usage
 
-## Prerequisites
-
-- **Rust**: Ensure you have the Rust toolchain installed, version 1.100.1 or later.
-- **Connectivity**: The switch must be reachable over the network on port 80 (HTTP).
-
-## Building
-
-This crate only uses plain HTTP, so it needs no TLS library.
+The tool needs Rust 1.100.1. It reads `ip`, `username` and `password` under `switch` or `switch2` in
+`data/network.json`. All commands take `--json`, and then print one JSON document, or one per line for
+`monitor`. Secrets are never printed.
 
 ```bash
-cargo build -p trendnet-teg3102ws-config
+alias sw='cargo run -q -p trendnet-teg3102ws-config --'
+
+# Monitoring. -s switch2 is the second switch. These take both: -s switch -s switch2
+sw status; sw health
+sw monitor --every 60 --log data/switch-monitor.jsonl --quiet
+
+# One area in full.
+sw system; sw ports; sw counters; sw counters --every 10; sw mac-table --port 1-4
+sw stp; sw loops; sw sfp; sw igmp; sw lldp; sw logs --last 20
+
+# Anything that can be read, also without a command of its own.
+sw areas
+sw show vlans
+
+# Settings.
+sw settings get rstp.1-3
+sw settings save data/switch-before.json       # to a file here, not to the switch's flash
+sw settings diff data/switch-before.json
+
+# Changes. Without --yes, they are only shown.
+sw set system systemContact=somebody
+sw set rstp.1-3 edgePortConf=Yes pathCost=1 --yes
+sw eee off 1-8 --yes
+sw settings restore data/switch-before.json --dry-run
+
+# Changes are gone after a power cycle, until they are saved to the switch's flash.
+sw flash status
+sw flash save --yes
+
+# If a run was ended in the middle of a change, as with SIGKILL.
+sw unfinished show; sw unfinished undo --yes
+
+# Tests by the switch itself.
+sw ping 192.168.10.2; sw trace 192.168.10.2
+sw cable-test 3 --yes
+
+# The rest.
+sw clear-counters 1-4 --yes
+sw restart --yes
+sw password check
+sw password change --yes < file
+sw address set 192.168.10.201/24 --yes
 ```
 
-## CLI Usage
+Exit codes: 0 is success, 1 a failure or a change that was not confirmed, 2 a wrong use of the command line, and
+3 a problem that `health` found. A switch that cannot be reached is a problem, and does not hide the other one.
+`settings save`, `diff` and `restore` exit with 1 if an area of the settings could not be read, and say which.
 
-The binary `trendnet-teg3102ws-config` wraps the library's functionality. By default, it looks for credentials in `data/network.json`.
+### Two Switches
 
-### Global Options
-- `-c, --config <PATH>`: Path to the network configuration JSON file (default: `data/network.json`).
+Both switches can be in one subnet, and both have the same address after a factory reset. So the tool chooses
+the network adapter: `eth-main` under `primary` in `data/network.json` leads to `switch`, and `eth-switch2` to
+`switch2`. `interface` in the switch's own entry, or `--interface`, choose another one. The connection is bound
+to the adapter and to its address. `-s` goes before or after the command, not both. Each plan, each result and each
+error names the switch.
 
-### Commands
+Before each login, the device has to say that it is a TEG-3102WS. This needs no login. `--any-model` skips this.
 
-**Monitoring & System**
-```bash
-# Show current system status (firmware, uptime, etc.)
-cargo run -p trendnet-teg3102ws-config -- status
+Before anything is changed, the switch's Ethernet address has to be the one in `mac` of its entry, or else the one that
+the tool saw the first time. `--new-switch` forgets that one. The address is looked at again before each step of a
+change, before each step of undoing it, and after each login, as a switch that does not know the session may be another
+one. **Put `mac` into the configuration.** The other address is in a file of the user, which another account, or a
+program with another `XDG_STATE_HOME`, does not have. If that file is damaged, nothing is changed until somebody looks
+at it.
 
-# Show current system settings (name, location, contact)
-cargo run -p trendnet-teg3102ws-config -- system-settings
+## Changing Settings Safely
 
-# Update system location
-cargo run -p trendnet-teg3102ws-config -- system-settings --location "Lab Environment"
+**Nothing is changed without `--yes`.** A command without it shows what it would do, says that nothing was
+changed, and exits with 1. With `--dry-run` it exits with 0. The client that such a command uses refuses to send
+requests that change something, so that a mistake in the tool does not help either. `ping` and `trace` are not
+changes.
 
-# Set the switch management IP address and subnet mask
-cargo run -p trendnet-teg3102ws-config -- set-ip --ip 192.168.10.201 --mask 255.255.255.0
+`set`, `eee` and `settings restore` do the following. The library does the same in `Switch::plan` and
+`Switch::apply`.
 
-# Set the administrator password (use --first-login if this is the factory default password change)
-cargo run -p trendnet-teg3102ws-config -- set-password --password "new_secure_password" --first-login
+1.  **Check** names and values without the switch. Then look at the switch: is it the right one, does the port
+    exist, does it belong to a trunk, does this computer use it, and what is different at all?
+2.  **Write down** what is about to be changed, in case the tool is killed.
+3.  **Change** one thing at a time. Nothing is sent twice, except when the switch says that the session had ended, and
+    nothing else. Not even then for what is worse when it is done twice: a restart, a password, an address, a cable
+    test.
+4.  **Wait** for the change. EEE and the frame size are jobs that the switch does later, and it says in a file how
+    they went. Nothing cancels a job. So one whose end is not known is never called unchanged.
+5.  **Read back** the settings. The switch answers success to some changes that it ignores. Something else in the
+    same area that changed at the same time, and can do harm, is a failure: a port that went off, EEE, a speed,
+    spanning tree. Something harmless is reported.
+6.  **Wait for the port** if its link was reset. It has to be up again, and one of the Google devices that were there
+    has to be back, before the next port is touched. Other devices may sleep, so they are waited for for half a minute
+    only.
+7.  **Put everything back** in reverse order, with the same waits, if the switch refuses a change, ignores it,
+    fails to make it, or loses a port. Old values are only believed after they were seen for some seconds. The error
+    says whether the old values are back, and which ports are still down nevertheless. An answer that got lost is
+    not an error if the settings turn out right. This needs no login, unless the session ended.
 
-# Reboot the switch
-cargo run -p trendnet-teg3102ws-config -- reboot
+Changes that reset links, change paths, or can keep devices from reaching each other are also **guarded**, or
+all changes with `--guard`. The tool watches two things, and puts the old settings back if something is wrong for too
+long (`--grace`). It looks after each port, before it touches the next one, and then for a while (`--hold`).
 
-# Show the MAC address forwarding table
-cargo run -p trendnet-teg3102ws-config -- mac-table
+*   **What the switch says.** Ports must not lose their link or get slower, and some of the same Google devices have to
+    be there. Spanning tree must not block what it forwarded, and must have the same root, unless it was what changed.
+    There must not be more than a few frames with errors, however they are spread. A Nest unit that loses its cable goes
+    on over its radio, so that the Internet works all the time, only worse.
+*   **What this computer can reach:** the switches, the gateway and the router, each through its adapter, and IPv4,
+    IPv6 and DNS.
 
-# Show detailed port configuration and status
-cargo run -p trendnet-teg3102ws-config -- ports
+A change is kept when everything was good for the last minute without a break, and when its values are still in
+effect. One that makes links come and go is undone, as is one after which the switch restarted. After undoing, the
+tool looks whether the network is what it was, and says what is still worse: undoing settings does not bring every link
+back.
 
-# Show CLI (SSH/Telnet) configuration
-cargo run -p trendnet-teg3102ws-config -- show-cli
+A false alarm makes an outage twice as long. So nothing that gets better counts, and at a port that the change has
+nothing to do with, only Google devices and the link to the other switch count. Somebody may just have turned off a
+television.
 
-# Enable or disable SSH/Telnet
-cargo run -p trendnet-teg3102ws-config -- set-cli --ssh true --telnet false
-```
+Ctrl-C, SIGTERM and SIGHUP also put the old settings back, as does the end of the terminal. While that happens,
+they have no effect.
 
-**Spanning Tree Protocol (STP)**
-```bash
-# Show current STP status (including Root Bridge and counters)
-cargo run -p trendnet-teg3102ws-config -- show-stp
+*   The guard runs on this computer, and needs no Internet access. An AI agent that loses its own connection
+    because of a change gets it back without help. Start such a change in the background, so that it outlives the
+    agent's turn, and read its result later.
+*   Undoing EEE or a speed resets the link again. So `--grace` is longer than a reset takes (90 s for links, 120 s
+    for paths). Do not shorten it. Less than 60 s are refused for it and for `--hold`.
+*   Only one run of the tool can change a switch at a time, and the guard is such a run. `flash save` and `restart`
+    refuse to work in the meantime. On Linux, this holds for all accounts of this computer. It does not hold for other
+    computers.
+*   **Do not change anything on the switch's web page while a change is guarded.** The page saves everything to
+    flash after each of its changes, also what is guarded.
+*   Changes to spanning tree may show no effect until the whole Nest network is restarted. Nest units remember
+    their paths. See `docs/nest-wifi-analysis.md`.
+*   The guard cannot help if the switch cannot be reached for 15 minutes. See [Recovery](#recovery).
+*   If the tool is killed with SIGKILL, or this computer loses power, what it was changing stays written down. `set`,
+    `settings restore` and `flash save` refuse to work, and `health` reports a problem, until `unfinished undo --yes`
+    put the old values back, `unfinished accept --yes` took the new ones for what is meant, or the switch restarted.
+*   A password that stops working during a run, or a login that fails for an unclear reason, is tried three times, and
+    not at once. Five wrong passwords lock all logins.
 
-# Show RSTP per-port roles and states (Active only in RSTP mode)
-cargo run -p trendnet-teg3102ws-config -- rstp-ports
+Some things need a confirmation of their own: `--force-own-port` for the port that this computer is connected to,
+and `--i-know` for turning spanning tree off, as a guard cannot undo a broadcast storm.
 
-# Show CIST per-port roles and states (Active only in MSTP mode)
-cargo run -p trendnet-teg3102ws-config -- cist-ports
+**Not possible with this tool on purpose:** a factory reset, uploads of firmware and configurations, turning DHCP
+snooping on, and changes of VLANs, trunks, HTTP and HTTPS. `{"factoryReset": true}` is one word away from a restart,
+and erases the switch. The word is a constant, and everything that is sent is checked for it.
 
-# Enable STP with a specific protocol and priority
-cargo run -p trendnet-teg3102ws-config -- set-stp --enable true --protocol rstp --priority 4096
-```
+`settings restore` refuses settings of another switch, and leaves SSH and Telnet alone unless `--area cli` is
+given. It goes on with other areas if one cannot be restored, and says so. It stops after a signal, and when an area
+had to be undone. An area that the switch does not have now cannot be compared, such as the ports of spanning tree while
+it is off. It is looked at again once the rest is restored. If it is still not there, the command fails.
 
-**Port Configuration**
-```bash
-# Update multiple settings on a specific port
-cargo run -p trendnet-teg3102ws-config -- set-port --id 1 --eap-passthrough true --description "Uplink Port" --pvid 1
+If a change also changes something else that can do harm, and that belongs together, name both: `set ports.3
+linkSpeedConf=1G flowControl=off`.
 
-# Disable a port
-cargo run -p trendnet-teg3102ws-config -- set-port --id 2 --enable false
+A rejected password is remembered, and not tried again until `--retry-password`, as five wrong tries lock all
+logins for five minutes. The memory is in `~/.local/state/trendnet-teg3102ws-config`, together with the Ethernet
+address, the last settings that were saved to flash, and what was changed since.
 
-# Configure a port (or multiple ports) as an RSTP Edge Port and set a specific Path Cost
-cargo run -p trendnet-teg3102ws-config -- set-rstp-port --id 1,2,3,5 --edge true --path-cost 1
+### Flash
 
-# Show EEE configuration
-cargo run -p trendnet-teg3102ws-config -- show-eee
+Nobody can read the contents of the flash as settings. `flash status` shows what this tool changed since it saved
+last, and how the settings differ from what it saved. Others can save, too.
 
-# Disable EEE on a port. It caused packet loss; see docs/switch-analysis.md
-cargo run -p trendnet-teg3102ws-config -- set-eee --port 1 --enable false
-```
+That the switch saved is the word of the switch, which says success about some things that it ignores. `flash save
+--compare` downloads the flash before and after, to see whether it changed. If it did not, although there was something
+to save, the command fails and nothing counts as saved. If the answer to a save gets lost, it is not known whether a
+power cycle still undoes anything. The command fails, `flash status` says so, and another `flash save` settles it.
 
-**Loopback Detection (LBD)**
-```bash
-# Show current LBD status
-cargo run -p trendnet-teg3102ws-config -- show-lbd
+`flash backup` stores the flash in a file. Both transfer the password, so they are not part of every save.
 
-# Disable LBD
-cargo run -p trendnet-teg3102ws-config -- set-lbd --enable false
-```
+### Password and Address
 
-**Security & Advanced**
-```bash
-# Show Jumbo Frame configuration
-cargo run -p trendnet-teg3102ws-config -- show-jumbo-frame
+`password change` checks the new password with a login of its own. It says when to keep both. Put the new one into
+`data/network.json` right away, or the old one is tried.
 
-# Set Jumbo Frame size (uses _extended API)
-cargo run -p trendnet-teg3102ws-config -- set-jumbo-frame --size 9216
+`address set` refuses addresses that this computer could not reach, and ones that another device has. Then it looks
+for the switch at the new address, by its Ethernet address. It uses the request that does not save to flash. The web
+page only uses that one for DNS servers, and another one for the address, which also saves.
 
-# Show DHCP Snooping configuration
-cargo run -p trendnet-teg3102ws-config -- show-dhcp-snooping
+## Testing
 
-# Enable DHCP Snooping
-cargo run -p trendnet-teg3102ws-config -- set-dhcp-snooping --enable true
+| Tier | Command | What it does | When |
+| :--- | :--- | :--- | :--- |
+| 1 | `just check` | Unit tests, and the library and tool against a fake switch | Every commit |
+| 2 | `sw capture -s switch -s switch2`, then `just check` | The parsers against answers of the real switches | After new firmware, and after changes to parsers |
+| 3 | `just switch-test-read` | Reads everything of both switches through their adapters, and has one ping this computer | After changes to the client |
+| 3 | `just switch-test-backup` | Has the second switch write its flash to a file twice | Before relying on `flash save --compare` |
+| 4 | `just switch-test-write` | Changes inert settings of the second switch, and changes them back | After changes to how settings are changed |
+| 5 | By hand, see below | Resets links, restarts, changes paths | Rarely, and when the user expects it |
 
-# Set a port as Trusted for DHCP Snooping
-cargo run -p trendnet-teg3102ws-config -- set-dhcp-trust --id 1 --state trusted
+**The fake switch** (`tests/support/mod.rs`) has the behaviors that were observed on the real one, or that the web
+page's code expects, odd ones included: success for changes that are ignored, jobs that fail later or that the switch
+gets to when it wants, sessions that end, locked logins, refusals that leave half a change, links that are reset, stale
+answers, a flash of its own. What is a guess has a knob. When the real switch does something unexpected, first teach it
+to the fake switch so that a test fails, and then fix the library.
 
-# Show Storm Control configuration
-cargo run -p trendnet-teg3102ws-config -- show-storm-control
+**Captured answers** go to `data/switch-answers`, which is not in the repository. Secrets and serial numbers are left
+out, but the addresses of everybody's devices are in them. Never copy them into tests.
 
-# Set Storm Control configuration for a port
-cargo run -p trendnet-teg3102ws-config -- set-storm-control --port 1 --broadcast 1024
+**Live write tests** follow these rules. New ones should as well.
 
-# Show DoS protection configuration
-cargo run -p trendnet-teg3102ws-config -- show-dos
+*   Only touch what does nothing: the name of the responsible person, the description of a port without a link and
+    without devices. Use the second switch, which has no Nest units.
+*   Save a snapshot of all settings to `data/switch-before-*.json` first, so that a failed test can be undone with
+    `settings restore`. Do not overwrite the snapshot of a failed test.
+*   Put the old value back before asserting or unwrapping anything.
+*   Compare all settings with the snapshot at the end, from another session.
+*   Never save to flash. A power cycle is the last resort.
+*   Do not try wrong passwords.
 
-# Enable DoS protection
-cargo run -p trendnet-teg3102ws-config -- set-dos --enable true
+**Tier 5** is for what resets links, changes paths, or restarts. From harmless to risky:
 
-# Show QoS configuration
-cargo run -p trendnet-teg3102ws-config -- show-qos
+1.  EEE on and off on an unused port without a link, on the second switch. This tests jobs.
+2.  `cable-test` of an unused port, then of a used one.
+3.  A forced speed of this computer's own port on the second switch, with `--force-own-port`.
+4.  `address set` and `password change` on the second switch, then a power cycle by the user instead of
+    `flash save`.
+5.  `restart` of the second switch.
+6.  EEE off on a port of a Nest unit, if it is on at all. Spanning tree settings.
 
-# Enable QoS
-cargo run -p trendnet-teg3102ws-config -- set-qos --enable true
+For each: store the settings, read `sw health`, and tell the user what will be interrupted. Put everything into a
+script that runs detached (`setsid nohup`) with its output in a file, and that does not need the Internet. Use a copy
+of the tool, so that building does not replace it. Have the script check for **the effect that the change is meant to
+have**, and fall back by itself. Compare `sw settings diff` and `sw health` at the end, and save to flash only after it
+has held for a day.
 
-# Show LLDP configuration
-cargo run -p trendnet-teg3102ws-config -- show-lldp
+### What was tested on the real switches
 
-# Enable LLDP
-cargo run -p trendnet-teg3102ws-config -- set-lldp --enable true
-```
+**Nothing of this version.** It was written from the web page's code, with a fake switch. An earlier version of the
+tool read the status, ports, MAC table, spanning tree and the simple settings of both switches, and changed spanning
+tree, edge ports and path costs, EEE, the address and the password. What that says about this version's requests:
 
-**Multicast**
-```bash
-# Show IGMP snooping configuration
-cargo run -p trendnet-teg3102ws-config -- show-igmp
+| Request | What is known |
+| :--- | :--- |
+| EEE | The same as the web page's and the earlier version's |
+| Spanning tree of the switch | The web page's. The earlier version sent the same object, not always with all of its values |
+| Spanning tree of ports | The web page always sends seven values. The earlier version sent the ones that change, like this one |
+| Ports | The web page sends some of the values in two places. Which values the switch takes by themselves is not known |
+| Address | The earlier version sent two more values to the same place. The web page uses that for DNS servers only |
+| Password | The web page's. The earlier version's was another one |
+| All others | The web page's |
 
-# Enable IGMP snooping
-cargo run -p trendnet-teg3102ws-config -- set-igmp --enable true
+That the switch leaves alone what a request does not have is an assumption. The tool checks it after each change, for
+the area that it changed.
 
-# Show global multicast filter configuration
-cargo run -p trendnet-teg3102ws-config -- show-multicast-filter
+Run tiers 2 and 3 first. They answer these questions, and print what they find:
 
-# Enable Multicast Filter
-cargo run -p trendnet-teg3102ws-config -- set-multicast-filter --enable true
-```
+*   Does `/static/js/module_name.js` tell the model without a login? If not, `--any-model` is needed.
+*   Do all answers have the names that the web page's code expects? A value under another name is reported as not
+    there, and tier 2 fails.
+*   Which HTTP status do refusals have? The client understands any, if the body has a reason. A 401 without one is the
+    end of a session, and a 403 without one means that the user may not do this. The web page does not look at the body
+    of these two.
+*   Does a second login end the first session, and does a logout end others? Until this is known, the tool does not
+    log out, unless `--logout` is given.
+*   Are the counters wider than 32 bits? At 10 Gbps, 32 bits are full after three seconds.
+*   Are two snapshots without a change the same? What differs is a state that has to be left out.
+*   Are two backups without a change the same? `flash save --compare` is worthless otherwise.
+*   Is there a temperature sensor? Are there readings of the fiber modules?
+*   Does the switch use the Ethernet address that it calls its own as its spanning tree address? `health` does not
+    rely on it.
 
-**Persistence**
-```bash
-# Save changes to persistent flash memory
-cargo run -p trendnet-teg3102ws-config -- save
-```
+Not known until tier 4 or 5: whether a refused change leaves a part behind, how long jobs take, how long old settings
+are shown, whether a change of one port's speed also changes its flow control, how much a cable test disturbs, whether
+sessions survive a change of the address, and whether a password can be changed like the web page does it. How a wrong
+password is answered should not be tried out. The tool treats an error code of 2600 to 2605 as certain, and everything
+else as worth two more tries.
 
-## Running Tests
+### Recovery
 
-The project includes a suite of unit tests that use `wiremock` to simulate the switch's API.
+*   **Wrong settings, switch reachable:** `sw unfinished undo --yes` if a run was ended in the middle, or else
+    `sw settings restore FILE --yes`.
+*   **Settings undone, and still something wrong:** look at what the tool says. A port without its link needs a look at
+    the cable, or `sw set ports.PORT enable=off --yes` and `on` again. Nest units that stay on their radio need a restart
+    of the Nest network.
+*   **Wrong settings, switch not reachable:** a power cycle brings back what is in the flash. Anybody who can pull the
+    plug can do it. It does not help if the change was saved, by this tool or by the web page. Do not use the reset
+    button for it: more than 5 seconds erase the switch.
+*   **Password lost:** a power cycle, if the new one was not saved. Otherwise a factory reset (hold the reset button
+    for more than 5 seconds) sets the password to `password` and the address to `192.168.10.200`. Both switches then
+    have the same address, so keep choosing the adapter. EEE may be on again.
+*   **"takes no logins":** wait for five minutes, and find out which program has a wrong password.
+*   **"did not take the login":** wait for as long as it says. If it goes on, check the password, and use
+    `--retry-password`.
+*   **"another switch", or "is damaged":** look at the cables and addresses before using `--new-switch`.
+*   **HTTPS was turned on in the switch:** that can turn HTTP off, which this tool needs. Use the web page at
+    `https://`.
+*   **After a factory reset:** change the password, then `sw settings restore` with a stored file, EEE off, and
+    `sw flash save --yes --compare`. `sw settings diff` with the same file has to exit with 0 and show nothing but what
+    the tool does not change. Then restart the Nest network.
 
-```bash
-cargo test -p trendnet-teg3102ws-config
-```
+## Working on This Crate
 
-## Library Usage
+| File | Contents |
+| :--- | :--- |
+| `src/area.rs` | What can be read, and which settings can be changed, with their values and risks |
+| `src/api.rs` | The only place that builds requests that do something, with a test of each body |
+| `src/client.rs`, `src/route.rs` | HTTP, logins, sessions, jobs, and the way to the switch |
+| `src/settings.rs` | Plans, changes, undoing, snapshots. Explains how the switch takes changes |
+| `src/guard.rs` | Undoing changes that do harm |
+| `src/flash.rs`, `src/store.rs` | Saving, and what runs remember |
+| `src/actions.rs` | Tests, restarts, password, address |
+| `src/status/`, `src/monitor.rs`, `src/health.rs` | Typed views of areas, changes over time, judgement |
+| `src/config.rs` | `data/network.json` |
+| `src/cli/` | The tool. `change.rs` has the commands that change something |
 
-```rust
-use trendnet_teg3102ws_config::{SwitchClient, StpConfig};
+*   **A new area** needs a line in `src/area.rs`. `show` then works on it. Never add a `GET` that acts: the cable test,
+    the backup, `/diagnostic/connection_diag`, `/immortal`.
+*   **A new setting** needs a `Field` with a risk in `src/area.rs`, an arm in `Request::settings`, and a row in the
+    test next to it. The risk also decides what happens if it changes without being asked for: more than `Inert` is
+    undone. The kind decides how it is sent and compared: a text of digits stays a text. Send what the web page sends. The web page's code is the only documentation, see
+    `docs/switch-analysis.md`.
+*   **A new area with a list** may need a line in `ids` in `src/area.rs`, which names the values that tell the entries
+    apart. Otherwise entries get lost in snapshots, or all of them seem to change when one is added.
+*   **A new value** goes into the structure in `src/status/` whose area shows it. Missing values are `None`.
+*   **A new rule** in `src/health.rs` should say what to do about it, and needs a row in the test of the rules. Do not
+    call something good that the switch did not tell.
+*   **A new command that changes something** has to check `--yes`, and to be listed in `Command::is_confirmed` and in
+    `CHANGING` in `tests/cli.rs`.
+*   **Never run a command that can change a switch just to see whether its arguments parse.** A test in `src/cli/mod.rs`
+    has all documented commands.
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = SwitchClient::new("192.168.10.200")?;
-    client.login("admin", "password").await?;
-    
-    let stp = client.get_stp_config().await?;
-    println!("STP Enabled: {}", stp.enable);
-    
-    Ok(())
-}
-```
+Ideas: the clock and SNTP, so that the log has times; mirroring, for captures of any port; RMON counters, which count
+CRC errors and fragments; DHCP snooping's trusted ports; restoring settings onto a replacement.
