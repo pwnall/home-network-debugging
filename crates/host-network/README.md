@@ -244,6 +244,15 @@ was to be undone.
     sizes and times of the files in `/etc/netplan`. It once moved its profile to disk and back, and the list of the
     files showed what netplan does then. Do not add that again. That a kept change gets to disk is tested with the
     fake, and by hand in tier 4.
+*   **What was tested on the real computer** (NetworkManager 1.54.3, Ubuntu's netplan 1.2): tiers 2 and 3, and tier
+    4 on the adapter of the second switch. There, a change was stopped with SIGTERM and with SIGINT, one cut the
+    connection to the switch, one was kept and taken back with `profiles restore --last`, one was `--temporary` and
+    taken back by `apply`, and five commands were refused while another one was being watched. Every time,
+    the profiles, the addresses, the routes, and the names and sizes of netplan's files were the same in the end.
+    Not tested: tier 5, `use` and `disconnect` on an adapter with a cable, changes of passwords, and new
+    profiles, as deleting them again makes netplan rewrite its files.
+*   **Tests of signals:** start the tool with `setsid -w` and its output in files. A shell that runs a command which
+    ends by SIGINT ends too, and `setsid` without `-w` may not wait.
 *   **Compare with other tools** when something looks wrong: `ip`, `iw`, `ethtool`, `nmcli` and `resolvectl` read
     the same sources.
 *   Tests use made-up names, documentation addresses and locally administered MAC addresses.
