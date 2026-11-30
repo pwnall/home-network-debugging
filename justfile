@@ -93,3 +93,11 @@ dev-runner-check:
 nest-check interface duration="65" *ARGS: dev-runner-check _libpcap-shim
     cargo build --locked -p nest-wifi-pro-ethernet
     {{dev_runner}} target/debug/nest-check --interface {{interface}} --duration {{duration}} {{ARGS}}
+
+# Test the gateway library against the real gateway, without changing anything.
+gateway-test-read:
+    cargo test --locked -p att-bgw320-config --test live -- --ignored --test-threads=1 --nocapture read_
+
+# Test the gateway library against the real gateway. Changes inert settings, and changes them back.
+gateway-test-write:
+    cargo test --locked -p att-bgw320-config --test live -- --ignored --test-threads=1 --nocapture write_
