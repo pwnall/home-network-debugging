@@ -387,7 +387,7 @@ fn judge_links(facts: &Facts, report: &mut Report) {
                 ),
             );
         }
-        // A trunk without ports says that it is turned off.
+        // A trunk without ports can say that it is turned off.
         if port.enabled == Some(false) && !matches!(port.port, PortId::Trunk(_)) {
             report.add(Severity::Notice, "link", format!("{name} is turned off"));
         }

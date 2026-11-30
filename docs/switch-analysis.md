@@ -25,13 +25,13 @@ tool have the operations that are worth using.
 ### Answers
 
 - Every answer is `{"restful_res": {..., "errCode": 0, "message": "OK"}}`. `errCode` 0 is success *(measured)*.
-- A refusal has another `errCode`, and most likely an HTTP status that is not a success *(page: only then does it look
-  at the code)*. Look at the body first, and at the status only if the body is something else.
+- A refusal has another `errCode`, and an HTTP status that is not a success *(measured: 400, and 404 with code -1 for
+  what the model does not have)*. Look at the body first, and at the status only if the body is something else.
 - HTTP status 401 means that the session ended, and 403 that the user may not do this. The page does not look at the
   body of these two. A wrong password may also be 401: the login is the only request for which the page looks at the body
   in any case *(page)*. The tool believes a reason in the body more than the status *(guess)*.
 - Code 1 means that this model does not have the feature. 2712 and 6003 mean that spanning tree is off, 2715 that it is
-  in MSTP mode, and 6004 that it is in RSTP mode.
+  in MSTP mode, and 6004 and 6100 that it is in RSTP mode.
 - The switch answers success to some requests that it ignores, such as ones with a `{"body": ...}` around them
   *(measured in May 2026)*. Always read back.
 
@@ -42,13 +42,13 @@ tool have the operations that are worth using.
   a `PATCH`, not a `POST`.
 - `timeout` follows the web session timeout (0 to 10000 minutes), and 0 is endless *(page)*.
   `PATCH /api/token_refresh` with `{"user": "admin"}` gives a new token, and `PATCH /api/system/logout` ends the
-  session *(page)*. Whether a logout, or a second login, ends other sessions is not known.
+  session *(page)*. Neither a logout nor a second login ends other sessions *(measured)*.
 - `forceChangePassword` is 1 for a switch that still has the default password *(page)*.
 - `utctimestamp` in the answer is the switch's clock. Around 946688727, the clock is at 1 January 2000: it was never
   set.
 - Five wrong passwords lock all logins for five minutes *(page)*, or until a power cycle *(measured in May 2026)*.
   Code 2603 is a wrong password, 2606 is locked.
-- `/static/js/module_name.js` tells the model without a login. It looks like JSON with single quotes *(page)*.
+- `/static/js/module_name.js` tells the model without a login *(measured)*. It looks like JSON with single quotes.
 
 ### Saving
 
@@ -78,6 +78,16 @@ How long jobs can take is not known.
   60 *(page)*. A few lists use numbers under the name that is a text elsewhere.
 - Ports 1 to 8 are copper, 9 and 10 are SFP+.
 - `linkSpeed` `"Disabled"` means that there is no link, also on a port that is turned on.
+- Trunks without ports can say either for `enable`: false on one switch, and true on the other *(measured)*.
+
+### Counters
+
+- `rx_64_octets` and `tx_64_octets` have the bytes with 64 bits. They do not count frames of 64 bytes: `rx_octets` is
+  the same number without the upper 32 bits *(measured)*. At 10 Gbps, 32 bits are full after three seconds.
+- Counters of frames were below 2^32 after 126 days on all ports, so they may have 32 bits.
+- The numbers of BPDUs that ports sent are 0 for some ports that do send them *(measured: 4, 8 and 9)*. The received
+  ones are right.
+- `upTime` is in seconds *(measured)*.
 
 ### Requests
 
@@ -128,7 +138,7 @@ them.
 3. **Storm Control**: **Medium Relevance**. Could throttle Nest's noisy discovery traffic. Currently disabled (0) on all ports.
 4. **DoS Protection**: **Medium Relevance**. Could misinterpret Nest heartbeats as attacks. Currently disabled.
 5. **IGMP Snooping / Multicast Filtering**: **Medium Relevance**. Nest uses multicast for discovery. Currently disabled, which is safe as it defaults to flooding behavior.
-6. **Jumbo Frames**: **Low Relevance**. Currently 1522 bytes, sufficient for standard backhaul. The manual says up to 10240 in one place and 9216 in another.
+6. **Jumbo Frames**: **Low Relevance**. 10240 bytes on both switches, the most that the web page allows. The manual says up to 10240 in one place and 9216 in another.
 7. **EEE (802.3az)**: **High Relevance**. Caused packet loss on two of the four ports connected to Nest units. Must stay disabled. Disabled on all ports of both switches, and saved to flash. See [Energy Efficient Ethernet](#energy-efficient-ethernet-eee).
 8. **LLDP**: **Low Relevance**. Currently disabled.
 
@@ -161,15 +171,15 @@ The Nest WiFi Pro relies on the **Spanning Tree Protocol (STP)** to detect wired
 
 ### Two Switches, One Root
 All Nest units are connected to the first switch, which has to be the root. The second switch is connected to it by
-fiber. It must not win the election: with the same priority, the bridge with the lower Ethernet address wins. Its root
-port has to be the fiber. `stp` of the tool tells whether a switch is the root, and which port leads to it otherwise.
+a 10 Gbps copper cable between SFP+ ports. It must not win the election: with the same priority, the bridge with the
+lower Ethernet address wins, and both have 4096 now. Its root port has to be that SFP+ port. `stp` of the tool tells whether a switch is the root, and which port leads to it otherwise.
 
 ### STP Port Blocking Issue
 In a mesh environment, Nest WiFi Pro units maintain a wireless backhaul while simultaneously attempting to establish a wired backhaul. This creates a physical loop that standard Spanning Tree algorithms will detect and block.
 - **Symptom**: Ports connected to secondary Nest units show as `Alternate/Discarding` in the output of `stp`. This occurs because the secondary Nest units advertise a better Root Path Cost (via their wireless connection to the root bridge) than the default wired path cost from the switch (e.g., 20000 for 1G). As a result, the switch yields and blocks its ports.
 - **Solution**: 
   1. **Critical Step**: Artificially lower the wired Path Cost by setting the **Path Cost** to `1` on **ALL switch ports connected to any Nest WiFi unit** (both primary and secondary units). Because any Nest unit might win the STP Root Bridge election (e.g., due to lower priority or MAC address), setting all of them to `1` ensures that no matter which unit is Root, the switch always advertises a near-zero Root Path Cost to the other units. This guarantees the switch becomes the Designated or Root bridge for all links, forcing secondary Nest units to prefer the wired backhaul and block their wireless links.
-  2. Configure all ports on the switch connected to Nest units as **RSTP Edge Ports** (`edgePortConf=Yes`). This ensures the switch ports rapidly transition to `Forwarding` without waiting for standard STP timers. By the standard, that only holds until a BPDU arrives, and the units send one every 2 seconds. This was not tested here.
+  2. Configure all ports on the switch connected to Nest units as **RSTP Edge Ports** (`edgePortConf=Yes`). This ensures the switch ports rapidly transition to `Forwarding` without waiting for standard STP timers. By the standard, that only holds until a BPDU arrives. All four ports with Nest units are set to be edge ports and are not in effect *(measured)*. They received 47 to 583 BPDUs in 126 days: probably, the units only send BPDUs while something changes, as the switch is the root *(guess)*.
 - **Verification**: Run `stp`, or `health`. Ensure none of the Nest unit ports are in an `Alternate/Discarding` state. With the priority at `4096` the switch should be the Root Bridge, which has no `Root` port, so all Nest ports should be `Designated` (Forwarding). A `Root` port facing a Nest unit means the switch lost the election to that unit.
 
 The web page's field for the path cost says that 0 is automatic, and turns a 0 that nobody touched into 20000. The
@@ -272,6 +282,6 @@ While explicitly disabling disconnected ports (`set ports.PORT enable=off --yes`
 - **Note**: Logical trunk/aggregation ports (t1-t8) cannot be disabled via the port API and will return API errors if attempted.
 
 ### Thermal Mitigation
-- **Passive Cooling**: The TEG-3102WS is a fanless model. Internal CPU load and power draw directly dictate the chassis temperature. Whether it has a temperature sensor is not known: the API reports 0, and `sensorType` of `/api/system/boardinfo` should tell.
+- **Passive Cooling**: The TEG-3102WS is a fanless model. Internal CPU load and power draw directly dictate the chassis temperature. It has no temperature sensor: `sensorType` of `/api/system/boardinfo` is `NONE` *(measured)*, so the 0 degrees of the API mean nothing.
 - **Physical Clearance**: The switch requires at least 10cm (4 inches) of physical clearance at the front and rear for passive ventilation.
 - The model has no Power over Ethernet, although the manual covers models that do.

@@ -237,9 +237,19 @@ has held for a day.
 
 ### What was tested on the real switches
 
-**Nothing of this version.** It was written from the web page's code, with a fake switch. An earlier version of the
-tool read the status, ports, MAC table, spanning tree and the simple settings of both switches, and changed spanning
-tree, edge ports and path costs, EEE, the address and the password. What that says about this version's requests:
+**Reading** works on both switches (firmware v1.00.16, November 2026). Tiers 2 and 3 pass: the parsers, the model
+check without a login, the way through the right adapter, sessions, snapshots, and a ping by the switch. That taught
+the following, and the fake switch does what matters of it:
+
+*   Refusals come with HTTP status 400, and 404 for what the switch does not have, with the reason in the body.
+*   A second login does not end the first session, and a logout does not end others.
+*   Two snapshots without a change are the same.
+*   Counters of bytes have 64 bits, in `rx_64_octets`, whose name suggests something else. Those of frames may have 32.
+*   There is no temperature sensor. The module in port 9 is a copper cable, which has no readings.
+*   The switch uses the Ethernet address that it calls its own as its spanning tree address.
+*   Ports have no switch for spanning tree of their own, although the page's simulator has one.
+*   The counters of sent BPDUs are 0 for ports 4, 8 and 9, which do send some. Do not rely on them.
+*   Ping by the switch once counted 6 answers to 4 requests. Other pings at the same time may be in it.
 
 | Request | What is known |
 | :--- | :--- |
@@ -254,7 +264,9 @@ tree, edge ports and path costs, EEE, the address and the password. What that sa
 That the switch leaves alone what a request does not have is an assumption. The tool checks it after each change, for
 the area that it changed.
 
-Run tiers 2 and 3 first. They answer these questions, and print what they find:
+An earlier version of the tool changed spanning tree, edge ports and path costs, EEE, the address and the password.
+
+After new firmware, run tiers 2 and 3 first. They answer these questions again, and print what they find:
 
 *   Does `/static/js/module_name.js` tell the model without a login? If not, `--any-model` is needed.
 *   Do all answers have the names that the web page's code expects? A value under another name is reported as not
@@ -262,12 +274,11 @@ Run tiers 2 and 3 first. They answer these questions, and print what they find:
 *   Which HTTP status do refusals have? The client understands any, if the body has a reason. A 401 without one is the
     end of a session, and a 403 without one means that the user may not do this. The web page does not look at the body
     of these two.
-*   Does a second login end the first session, and does a logout end others? Until this is known, the tool does not
-    log out, unless `--logout` is given.
+*   Does a second login end the first session, and does a logout end others?
 *   Are the counters wider than 32 bits? At 10 Gbps, 32 bits are full after three seconds.
 *   Are two snapshots without a change the same? What differs is a state that has to be left out.
 *   Are two backups without a change the same? `flash save --compare` is worthless otherwise.
-*   Is there a temperature sensor? Are there readings of the fiber modules?
+*   Is there a temperature sensor? Are there readings of the SFP+ modules?
 *   Does the switch use the Ethernet address that it calls its own as its spanning tree address? `health` does not
     rely on it.
 

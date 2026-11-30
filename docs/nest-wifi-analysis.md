@@ -37,8 +37,8 @@ The router sends a DHCP Discover **every 30 seconds** that no other device sends
     another ("rogue") DHCP server.
 *   It comes from 0.0.0.0 with a TTL of 2, is 244 bytes long, and asks for a broadcast as the answer. So the
     answers are visible on the whole segment.
-*   Not verified: the transaction ID is the unit's clock, in seconds since 1970. That holds for the two IDs that
-    were looked at. `nest-check` shows how far that clock is off.
+*   The transaction ID is the unit's clock, in seconds since 1970. That holds for all IDs of three captures in
+    November 2026. `nest-check` shows how far that clock is off.
 
 ### 3. Multicast DNS (mDNS)
 
@@ -61,8 +61,8 @@ several parts of a unit do, from link-local addresses that are derived from Goog
 
 The router announces that it is an Internet gateway **every 60 seconds**, to `239.255.255.250:1900`, for
 UPnP. The software calls itself `MiniUPnPd/1.9`, and an announcement is valid for 120 s. MiniUPnPd sends one
-message for each kind of service, so the interval only holds for each kind. That it does so here is not
-verified.
+message for each kind of service, so the interval only holds for each kind. It sends each twice, 0.3 s apart.
+Captured.
 
 ### 6. Address Resolution Protocol (ARP)
 
@@ -190,7 +190,7 @@ WiFi units on the wire
     b8:7b:d4:00:00:01 (Google, Inc.)
       addresses: 192.0.2.1
       DHCP probe: 3 times, every 30.0 s (30.0 to 30.0)
-      SSDP announcement: upnp:rootdevice: 2 times, every 60.0 s (60.0 to 60.0)
+      SSDP announcement: upnp:rootdevice: 2 times, every 0.3 s (0.3 to 0.3)
 ```
 
 What other results mean:
@@ -220,7 +220,7 @@ When the units and the monitoring host are connected through an Ethernet switch,
     *   **Resolution**: To permanently fix this and force all Nest units to use wired backhaul, **the Ethernet Switch must be configured as the Global Root Bridge**. Set the switch's STP Priority to `4096`. This low priority guarantees the switch wins the root election against all Nest units. As a result, all Nest units will see the switch as the Root Bridge and select their Ethernet ports as their Root Ports, guaranteeing wired backhaul.
 *   **Loop Prevention, Edge Ports, & Path Cost**: Because Nest units maintain a wireless mesh, managed switches will detect a loop between the wired and wireless paths. Secondary Nest units advertise a superior Root Path Cost via their wireless connection compared to the default wired path cost provided by a switch (e.g., 20000 for a 1G link). This causes the switch to yield and place ports connected to secondary units in an `Alternate/Discarding` state.
     *   **Resolution**: First, configure all ports intended for secondary Nest units as **Edge Ports** (Admin Edge). Second, and most critically, artificially lower the switch's perceived distance to the Root Bridge by setting the **Path Cost** of the ports connected to Nest units to `1`. (This matters when a Nest unit is the Root Bridge. A switch at priority `4096` is the Root Bridge itself.) This near-zero path cost forces the switch to become the Designated bridge for all secondary links, causing the secondary Nest units to prefer the wired connection and block their wireless backhaul.
-    *   **Edge ports do not stay edge ports.** By the standard, a port that receives a BPDU stops being one until its link goes down, and the units send BPDUs every 2 seconds. So after a restart of a unit, expect the ports to listen and learn for up to 30 s. This was not tested here.
+    *   **Edge ports do not stay edge ports.** By the standard, a port that receives a BPDU stops being one until its link goes down. All four ports with Nest units are set to be edge ports, and none is one in effect. So after a restart of a unit, expect its port to listen and learn for up to 30 s, if it gets a BPDU early. That was not tested here.
 *   **Network Restart Requirement**: Nest WiFi units cache their topological state (like the known Root Path Cost and established wireless backhaul links). If the switch is reconfigured while the units are running, they will often fail to dynamically renegotiate their backhaul to the new, superior wired path and remain stuck in a "Wireless" state.
     *   **Resolution**: **Always restart the entire Nest WiFi network** (or reboot all units simultaneously) *after* the switch's STP Priority and Path Cost settings have been correctly applied and saved. This forces the mesh to build its topology from scratch and discover the superior wired switch paths during its initial boot sequence.
 *   **mDNS and SSDP (Multicast)**: With IGMP Snooping disabled, the switch successfully flooded multicast traffic (`_matter`, `_googlecast` on port 5353, and SSDP on port 1900) to all ports, including the monitoring host.
@@ -254,4 +254,9 @@ sender and message:
 *   **STP (Spanning Tree Protocol):** Every 2 seconds.
 *   **ARP (Address Resolution Protocol):** Frequent bursts (every 1-10 seconds) as the router queries the LAN.
 *   **DHCP Rouge Probes:** Every 30 seconds.
-*   **SSDP (Simple Service Discovery Protocol):** Every 60 seconds.
+*   **SSDP (Simple Service Discovery Protocol):** Every 60 seconds, as a pair that is 0.3 seconds apart.
+*   **IPv6 router advertisements:** Every 60 seconds or less.
+
+Five minutes behind the first switch in November 2026 (software 3.78.518349) agree: 10 DHCP probes exactly 30.0 s
+apart, 6 pairs of SSDP announcements, 7 router advertisements, and 153 BPDUs of the switch without a change of the
+root or the topology.

@@ -151,7 +151,11 @@ async fn one_switch(session: &mut Session, command: Command) -> Result<ExitCode>
         }
         Command::Ping { host } => {
             let output = switch.ping(&host).await?;
-            print::ping(&output, PingSummary::parse(&output), json)?;
+            let summary = PingSummary::parse(&output);
+            print::ping(&output, summary, json)?;
+            if summary.is_some_and(|summary| summary.received == 0) {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         Command::Trace { host } => {
             let output = switch.trace(&host).await?;
