@@ -102,8 +102,17 @@ pub struct FakeProfile {
     pub external: bool,
     /// Whether NetworkManager uses it by itself. It gives up on some profiles, until they are changed.
     pub eligible: bool,
+    /// Not used by itself until it is used on purpose. Other than `eligible`, a change does not end that.
+    pub blocked: bool,
     /// Whether this user may not read it.
     pub unreadable: bool,
+}
+
+impl FakeProfile {
+    /// Whether NetworkManager would use it by itself, if its settings say so.
+    pub fn is_considered(&self) -> bool {
+        self.eligible && !self.blocked
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -490,6 +499,7 @@ impl State {
             generated: false,
             external: false,
             eligible: false,
+            blocked: false,
             unreadable: false,
         });
         self.profiles.last_mut().unwrap()
@@ -646,7 +656,7 @@ impl State {
         self.calls
             .push(format!("add {}", settings.id().unwrap_or_default()));
         let profile = self.add_profile(settings, in_memory);
-        profile.eligible = flags & 0x20 == 0;
+        (profile.eligible, profile.blocked) = (true, flags & 0x20 != 0);
         let path = object(&profile_path(profile.number));
         self.use_by_itself();
         let nothing: HashMap<String, OwnedVariant> = HashMap::new();
@@ -681,8 +691,8 @@ impl State {
             profile.disk = Some(settings.clone());
         }
         profile.settings = settings;
-        // If it is blocked, it is not used by itself until it is used on purpose.
-        profile.eligible = flags & 0x20 == 0;
+        profile.eligible = true;
+        profile.blocked |= flags & 0x20 != 0;
         self.use_by_itself();
         let nothing: HashMap<String, OwnedVariant> = HashMap::new();
         Ok(vec![Variant::from(nothing)])
@@ -719,7 +729,7 @@ impl State {
             let used = |uuid| self.devices.iter().any(|d| d.active.as_deref() == uuid);
             let profile = self.profiles.iter().position(|profile| {
                 let settings = &profile.settings;
-                profile.eligible
+                profile.is_considered()
                     && settings.autoconnect()
                     && settings.kind() == Some(kind)
                     && settings
@@ -794,7 +804,8 @@ impl State {
         self.calls
             .push(format!("activate {id} on {}", self.devices[at].interface));
         // Not if it is refused.
-        self.profile(&profile_path(profile.number))?.eligible = true;
+        let used = self.profile(&profile_path(profile.number))?;
+        (used.eligible, used.blocked) = (true, false);
         let activation = self.bring_up(at, &settings);
         if self.unusable.contains(&id) {
             // NetworkManager gives up on it, and uses another one by itself.
@@ -821,7 +832,7 @@ impl State {
         self.calls.push(text);
         for profile in &mut self.profiles {
             if profile.settings.uuid() == uuid.as_deref() {
-                profile.eligible = false;
+                profile.blocked = true;
             }
         }
         self.drop_external(uuid);

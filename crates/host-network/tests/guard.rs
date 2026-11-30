@@ -2140,7 +2140,7 @@ async fn an_adapter_that_goes_down_late_comes_back() {
         let calls = fake.calls();
         assert_eq!(fingerprint(&fake), before, "{looks}, {up}: {calls:?}");
         assert!(calls.contains(&"disconnect eth1".to_owned()), "{calls:?}");
-        assert!(!fake.state().named("spare").eligible, "{calls:?}");
+        assert!(!fake.state().named("spare").is_considered(), "{calls:?}");
     }
 }
 
@@ -2232,7 +2232,7 @@ async fn an_undone_profile_that_can_come_back_is_reported() {
         let problem = undone(result).1.err();
         assert_eq!(problem.as_deref(), denied.then_some(wanted));
         let mut state = fake.state();
-        assert_eq!(state.named("spare").eligible, denied);
+        assert_eq!(state.named("spare").is_considered(), denied);
     }
 }
 
@@ -2258,7 +2258,7 @@ async fn what_somebody_else_changes_while_a_profile_is_kept_away_stays() {
     assert_eq!(outcome, Ok(()));
     let mtu = fake.settings("spare").unwrap().get("ethernet.mtu").unwrap();
     assert_eq!(mtu.as_deref(), Some("1400"));
-    assert!(!fake.state().named("spare").eligible);
+    assert!(!fake.state().named("spare").is_considered());
 }
 
 #[tokio::test]
@@ -2275,7 +2275,7 @@ async fn an_adapter_goes_back_even_if_it_cannot_be_taken_down_first() {
     assert_eq!(outcome, Ok(()));
     assert_eq!(fingerprint(&fake), before);
     let mut state = fake.state();
-    assert!(!state.named("spare").eligible, "{:?}", state.calls);
+    assert!(!state.named("spare").is_considered(), "{:?}", state.calls);
     state.use_by_itself();
     assert_eq!(state.device("eth2").active, None);
 }
@@ -3152,7 +3152,7 @@ async fn a_profile_can_be_added_for_later() {
     let done = kept(good(&manager, &change).await);
     assert_eq!(done.applied, Applied::NotActive);
     // NetworkManager uses it when there is a cable.
-    assert!(fake.state().named("new").eligible);
+    assert!(fake.state().named("new").is_considered());
 }
 
 #[tokio::test]

@@ -232,9 +232,9 @@ next change is made.
     considered again too, if NetworkManager had given up on it. If the use of a profile is undone, its adapter is
     taken down before it goes back, which changes nothing on disk. If no adapter uses the profile any more, it is
     stored once more as it is, with the flag `block-autoconnect` (0x20), and read back, as netplan can lose settings
-    with that. That NetworkManager does not use the profile by itself then is from its documentation and its source,
-    and was not yet tried on a real one. If that is refused, the guard says that the profile can be used by itself
-    later.
+    with that. NetworkManager does not use the profile by itself then, until it is used on purpose. A change without
+    the flag does not end that. Tier 3 tests both. If that is refused, the guard says that the profile can be used by
+    itself later.
 *   **Profiles of the loopback adapter, bridges and tunnels** describe what other programs set up. NetworkManager
     makes them anew when it starts, and deletes them when the adapter uses another profile. They are not part of
     what is stored.
@@ -289,8 +289,8 @@ next change is made.
     connection to the switch, one was kept and taken back with `profiles restore --last`, one was `--temporary` and
     taken back by `apply`, and five commands were refused while another one was being watched. Every time,
     the profiles, the addresses, the routes, and the names and sizes of netplan's files were the same in the end.
-    Not tested: tier 5, `use` and `disconnect` on an adapter with a cable, changes of passwords, profiles that are
-    kept from being used by themselves, and new profiles, as deleting them again makes netplan rewrite its files.
+    Not tested: tier 5, `use` and `disconnect` on an adapter with a cable, changes of passwords, undoing the use of
+    a profile on a real adapter, and new profiles, as deleting them again makes netplan rewrite its files.
 *   **Tests of signals:** start the tool with `setsid -w` and its output in files. A shell that runs a command which
     ends by SIGINT ends too, and `setsid` without `-w` may not wait.
 *   **Compare with other tools** when something looks wrong: `ip`, `iw`, `ethtool`, `nmcli` and `resolvectl` read

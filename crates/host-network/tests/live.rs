@@ -7,7 +7,7 @@
 //!
 //! The README has the strategy. These tests never touch a real adapter.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::pending;
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ use host_network::resolver::Resolver;
 use host_network::{Change, Guard, Guarded, Layout, Manager, Settings};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use zbus::OwnedVariant;
 
 const PROFILE: &str = "zz-test";
 const ADAPTER: &str = "zztest0";
@@ -163,6 +164,89 @@ async fn write_profile_of_a_test_adapter() {
     assert!(eventually(|| !kernel_has("192.0.2.2") && !kernel_has("192.0.2.3")).await);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(everything(&manager).await, before);
+}
+
+#[tokio::test]
+#[ignore = "makes an adapter, and removes it again"]
+async fn write_profile_that_is_not_used_by_itself() {
+    let manager = Manager::connect().await.unwrap();
+    remove_leftovers(&manager).await;
+    let before = everything(&manager).await;
+    let result = block(&manager).await;
+    remove_leftovers(&manager).await;
+    result.unwrap();
+    assert!(eventually(|| !kernel_has("192.0.2.2")).await);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(everything(&manager).await, before);
+}
+
+/// What undoing relies on if no adapter uses the undone profile any more: the flag 0x20.
+///
+/// One profile is used, as [`Manager::add`] keeps it from being used by itself until then, and no update ends that.
+/// Then another one takes its adapter, and goes away again. Without the flag, the first one has to come back.
+async fn block(manager: &Manager) -> Result<(), String> {
+    for updates in [&[0][..], &[0x20], &[0x20, 0]] {
+        let mut waiting = settings("192.0.2.2/24");
+        waiting.set("connection.autoconnect", "yes").map_err(text)?;
+        let waiting = manager.add(&waiting, Storage::Memory).await;
+        let waiting = waiting.map_err(text)?;
+        let other = settings("192.0.2.3/24");
+        let other = manager.add(&other, Storage::Memory).await.map_err(text)?;
+        check(waiting.in_memory && other.in_memory, "a profile is on disk")?;
+        for profile in [&waiting, &other] {
+            manager.activate(profile, None).await.map_err(text)?;
+        }
+        for flags in updates {
+            let updated = update2(&waiting, *flags).await;
+            updated.map_err(|error| error.to_string())?;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        check(
+            kernel_has("192.0.2.3") && !kernel_has("192.0.2.2"),
+            "the adapter went back too early",
+        )?;
+        manager.delete(&other).await.map_err(text)?;
+        let by_itself = eventually(|| kernel_has("192.0.2.2")).await;
+        let what = format!("updates {updates:x?}, used by itself: {by_itself}");
+        check(by_itself != updates.contains(&0x20), &what)?;
+        if !by_itself {
+            manager.activate(&waiting, None).await.map_err(text)?;
+            check(
+                eventually(|| kernel_has("192.0.2.2")).await,
+                "it cannot be used on purpose",
+            )?;
+        }
+        remove_leftovers(manager).await;
+        check(
+            eventually(|| !kernel_has("192.0.2.2")).await,
+            "its adapter stays",
+        )?;
+    }
+    Ok(())
+}
+
+/// Stores the profile as it is, with `flags` that the library only has for undoing. Without a flag for where it is
+/// stored, it stays in memory.
+async fn update2(profile: &Profile, flags: u32) -> zbus::Result<()> {
+    const MANAGER: &str = "/org/freedesktop/NetworkManager/Settings";
+    const SETTINGS: &str = "org.freedesktop.NetworkManager.Settings";
+    const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
+    let bus = zbus::Connection::system().await?;
+    let name = Some("org.freedesktop.NetworkManager");
+    let uuid = profile.uuid.as_str();
+    let found = bus
+        .call_method(name, MANAGER, Some(SETTINGS), "GetConnectionByUuid", &uuid)
+        .await?;
+    let path: zbus::OwnedObjectPath = found.body().deserialize()?;
+    let read = bus
+        .call_method(name, path.as_str(), Some(CONNECTION), "GetSettings", &())
+        .await?;
+    let settings: HashMap<String, HashMap<String, OwnedVariant>> = read.body().deserialize()?;
+    let options: HashMap<String, OwnedVariant> = HashMap::new();
+    let body = (settings, flags, options);
+    bus.call_method(name, path.as_str(), Some(CONNECTION), "Update2", &body)
+        .await?;
+    Ok(())
 }
 
 fn text(error: host_network::Error) -> String {
