@@ -1360,8 +1360,8 @@ async fn wifi_is_judged() {
         (
             "asleep",
             |facts| wifi_of(facts, "wlan0").power_save = Some(true),
-            &["NOTICE wlan0: power saving is on. It delays packets. `set` with wifi.powersave=disable turns it \
-               off"],
+            &["NOTICE wlan0: power saving is on. It can delay packets, so compare `ping` without it. `set` with \
+               wifi.powersave=disable turns it off"],
         ),
         (
             "losses",

@@ -91,7 +91,8 @@ Settings survive. Counters start over.
 ## IP Passthrough
 
 *   In `dhcps-fcfs` mode, the first device that asks gets the public address, with a lease of 10 minutes.
-*   In `dhcps-fixed` mode, only the device with the MAC address `passmac` gets it, with a lease of 30 days.
+*   In `dhcps-fixed` mode, only the device with the MAC address `passmac` gets it, with a lease of 30 days. That cannot
+    be changed, according to the gateway's help (`docs/gateway-manual/admin-help.txt`, `ippass`).
 *   **In `dhcps-fixed` mode, a device that asks while the gateway is still starting can get a private
     address.** It is not known whether the other mode has this problem. After a restart in that mode, the
     Nest router had the public address 14 minutes later. With the gateway's usual lease of a day, the Nest router kept 192.168.1.x after a restart in `dhcps-fixed` mode,

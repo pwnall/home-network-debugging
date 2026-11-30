@@ -19,6 +19,27 @@ Netgear CM3000 cable modem described in [`modem-basics.md`](modem-basics.md).
     `default-access-code`, without the current one. It does what the login page's "Forgot your Access
     Code?" link does.
 
+## Manuals
+
+Nobody publishes a manual of the administration pages of this model, as far as a search in November 2026 could find.
+What there is, in `docs/gateway-manual/`, which is not in the repository:
+
+*   `admin-help.txt`: the help texts of 38 pages, from the gateway itself, so they fit its model and software. Each page
+    has them in the element with the ID `help`. After new software, get them again from the files of
+    `att-bgw320-config capture`, which contain secrets outside of that element.
+*   `humax-install-guide-0.9.2.pdf` (2022, [PDF](https://fccid.io/m/ea39fe21c1f08e933e70a28c3ab9a1e936a802ae72ee177469430231ae525975.pdf))
+    and `humax-install-guide-0.8.7.pdf` (2019, [PDF](https://fccid.io/O6ZBGW320/User-Manual/User-Manual-4522445.pdf)): 30
+    pages each, from the two FCC filings of the model. Hardware, installation, lights, and how to reset it. Nothing about
+    the pages. The FCC ID on the label tells which filing a device belongs to.
+*   `att-lights-2024.pdf` ([PDF](https://www.att.com/scmsassets/support/internet/bgw320_what-do-the-lights-mean_2024_english.pdf)):
+    what the lights mean.
+*   `arris-nvg599-handbook-1.pdf` and `-2.pdf` (2014,
+    [part 1](https://fccid.io/GZ5NVG599/Users-Manual/User-Manual-Part-1-2415885.pdf),
+    [part 2](https://fccid.io/GZ5NVG599/User-Manual/User-Manual-Part-2-2415886.pdf)): the administrator's handbook of a
+    gateway two generations older, with similar firewall and diagnostics pages. For background only.
+
+All have text versions (`pdftotext -layout`). Of the other model BGW320-505 by Nokia, there only are installation guides.
+
 ## Operating Mode
 
 *   **IP Passthrough** is on, and only for the Nest router's MAC address (`dhcps-fixed`). The Nest router's

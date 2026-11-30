@@ -770,7 +770,7 @@ fn judge_connection(
             } else {
                 "power saving is off"
             },
-            "It delays packets. `set` with wifi.powersave=disable turns it off",
+            "It can delay packets, so compare `ping` without it. `set` with wifi.powersave=disable turns it off",
         );
     }
     if let (Some(failed), Some(sent)) = (link.tx_failed, link.tx_packets) {

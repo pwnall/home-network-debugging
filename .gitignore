@@ -13,5 +13,6 @@
 meet-workload-*.jsonl
 
 # Copyrighted data.
+docs/gateway-manual/
 docs/modem-manual/
 docs/switch-manual/

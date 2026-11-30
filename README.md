@@ -34,7 +34,8 @@ We have gathered extensive documentation and performed analyses on the network h
 ### Manuals
 Manuals are copyrighted, so they are not distributed. Download links are in the `-basics.md` files.
 * **Switch:** `docs/switch-manual/all.pdf` (original) | `docs/switch-manual/all.txt` (`pdftotext -layout` output)
-* **Gateway:** not collected yet.
+* **Gateway:** `docs/gateway-manual/admin-help.txt` (the help texts of its administration pages) is the one to read
+  first. `docs/gateway-basics.md` lists the others.
 * **Modem:** not collected. The link is in `docs/modem-basics.md`.
 
 ## Utility Code (Rust Crates)

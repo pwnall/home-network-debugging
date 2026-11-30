@@ -505,13 +505,15 @@ impl Settings {
         Ok(Self { sections })
     }
 
-    /// The settings in the form that NetworkManager takes.
+    /// The settings in the form that NetworkManager takes. Without what it keeps track of by itself, which it adds to
+    /// what it answers, and would store with the profile if it got it back.
     pub(crate) fn to_wire(&self) -> Result<HashMap<&str, HashMap<&str, Variant<'static>>>> {
         self.sections
             .iter()
             .map(|(section, keys)| {
                 let keys = keys
                     .iter()
+                    .filter(|(key, _)| !BOOKKEEPING.contains(&(section.as_str(), key.as_str())))
                     .map(|(key, value)| Ok((key.as_str(), value.to_variant()?)))
                     .collect::<Result<_>>()?;
                 Ok((section.as_str(), keys))
@@ -1159,6 +1161,19 @@ mod tests {
         );
         let error = Settings::new().set("wifi-security.psk", "").err();
         assert!(error.is_none());
+    }
+
+    #[test]
+    fn what_networkmanager_keeps_track_of_is_not_sent_back() {
+        let mut settings = automatic();
+        let bssids = Value::texts(["02:00:00:00:00:01"]);
+        settings.set_raw(WIFI, "seen-bssids", bssids);
+        settings.set("wifi.ssid", "network").unwrap();
+        let sent = settings.to_wire().unwrap();
+        assert!(!sent["connection"].contains_key("timestamp"));
+        assert!(sent["connection"].contains_key("uuid"));
+        let wifi: Vec<_> = sent[WIFI].keys().copied().collect();
+        assert_eq!(wifi, ["ssid"]);
     }
 
     #[test]

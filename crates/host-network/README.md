@@ -218,6 +218,16 @@ next change is made.
     settings, and somebody else can store a profile on disk while it is watched. `profiles delete` warns,
     also for a profile in memory, if NetworkManager did not make it by itself: it can hide one on disk, which is
     deleted with it. `nmcli connection delete` does the same without a warning.
+*   **NetworkManager adds what it keeps track of to the settings that it answers**: when a profile was used last, and
+    the access points that were seen. It has these elsewhere, so that it does not have to write the profile. If they
+    are sent back, netplan stores them with it. So they are left out. Comparisons leave them out too, and did not
+    show that. The sizes of netplan's files did.
+*   **WiFi's power saving made no difference that could be measured** (`iwlwifi`, 6 GHz, 160 MHz, November 2026). Pings
+    to the router every 50, 200 and 1000 ms had medians of 2.6, 2.6 and 2.5 ms with it, and 2.5, 2.7 and 2.9 ms without.
+    Frames that were sent to the WiFi adapter from one at a switch, after gaps of up to 3 seconds, took 1.3 to 1.6 ms
+    either way. One of about 2300 packets took more than 100 ms in each case. So it was left on, as Ubuntu has it
+    (`/etc/NetworkManager/conf.d`). Whether the radio slept at all in the gaps is not known, as other programs used the
+    network too. Other drivers can differ.
 *   **A profile that was stored in memory can hide one on disk**, which comes back after a restart. That is another
     reason to move it to disk last.
 *   **A profile is used by one adapter only.** Using it on another one takes it away from the first.
@@ -297,8 +307,10 @@ next change is made.
     connection to the switch, one was kept and taken back with `profiles restore --last`, one was `--temporary` and
     taken back by `apply`, and five commands were refused while another one was being watched. Every time,
     the profiles, the addresses, the routes, and the names and sizes of netplan's files were the same in the end.
-    Not tested: tier 5, `use` and `disconnect` on an adapter with a cable, also undone, changes of passwords, and new
-    profiles on disk, as deleting them again makes netplan rewrite its files.
+    Of tier 5, a setting of WiFi was changed and taken back with `profiles restore --last`. WiFi was down for 6 to 7
+    seconds each time. IPv6 takes a moment longer, which the guard waited for.
+    Not tested: `wifi use`, `use` and `disconnect` on an adapter with a cable, also undone, changes of passwords, and
+    new profiles on disk, as deleting them again makes netplan rewrite its files.
 *   **Tests of signals:** start the tool with `setsid -w` and its output in files. A shell that runs a command which
     ends by SIGINT ends too, and `setsid` without `-w` may not wait.
 *   **Compare with other tools** when something looks wrong: `ip`, `iw`, `ethtool`, `nmcli` and `resolvectl` read
