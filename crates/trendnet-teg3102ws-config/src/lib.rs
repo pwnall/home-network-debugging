@@ -16,6 +16,7 @@ pub struct SwitchConfig {
     pub password: String,
 }
 
+#[derive(Debug)]
 pub struct SwitchClient {
     client: reqwest::Client,
     base_url: Url,
@@ -416,6 +417,20 @@ impl SwitchClient {
         Ok(serde_json::from_value(restful_res.clone())?)
     }
 
+    /// Sends a change, and checks the switch's answer.
+    async fn patch(&self, path: &str, body: &impl Serialize) -> Result<()> {
+        let resp: RestfulRes<GenericResponse> = self
+            .client
+            .patch(self.base_url.join(path)?)
+            .headers(self.auth_headers()?)
+            .json(body)
+            .send()
+            .await?
+            .json()
+            .await?;
+        resp.check()
+    }
+
     pub async fn change_password(
         &self,
         username: &str,
@@ -423,8 +438,6 @@ impl SwitchClient {
         is_first_login: bool,
         old_password: Option<&str>,
     ) -> Result<()> {
-        let url = self.base_url.join("system/settings/account")?;
-
         let payload = if is_first_login {
             serde_json::json!({
                 "isFirstChangePwd": true,
@@ -444,23 +457,7 @@ impl SwitchClient {
             }])
         };
 
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.token.as_ref().unwrap()),
-            )
-            .json(&payload)
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        if resp.restful_res.err_code != 0 {
-            return Err(anyhow::anyhow!("API Error: {}", resp.restful_res.message));
-        }
-        Ok(())
+        self.patch("system/settings/account", &payload).await
     }
 
     pub async fn get_mgmt_interface(&self) -> Result<MgmtInterface> {
@@ -474,10 +471,7 @@ impl SwitchClient {
         let req = self
             .client
             .patch(url)
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.token.as_ref().unwrap()),
-            )
+            .headers(self.auth_headers()?)
             .json(&config);
 
         let new_ip = config.ip.clone();
@@ -486,28 +480,29 @@ impl SwitchClient {
             match req.send().await {
                 Ok(resp) => {
                     if let Ok(parsed) = resp.json::<RestfulRes<GenericResponse>>().await
-                        && parsed.restful_res.err_code != 0 {
-                            return Err(anyhow::anyhow!("API Error: {}", parsed.restful_res.message));
-                        }
+                        && parsed.restful_res.err_code != 0
+                    {
+                        return Err(anyhow::anyhow!("API Error: {}", parsed.restful_res.message));
+                    }
                     Ok(())
                 }
                 Err(e) => Err(anyhow::Error::new(e).context("Request error")),
             }
         };
 
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(1))
+            .build()?;
         let poll_task = async {
             let new_url = format!("http://{}/", new_ip);
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(std::time::Duration::from_secs(1))
-                .build()
-                .unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             loop {
                 if let Ok(res) = client.get(&new_url).send().await
-                    && res.status().is_success() {
-                        return Ok::<(), anyhow::Error>(());
-                    }
+                    && res.status().is_success()
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         };
@@ -554,18 +549,7 @@ impl SwitchClient {
     }
 
     pub async fn patch_system_settings(&self, settings: &SystemSettings) -> Result<()> {
-        let url = self.base_url.join("system/settings")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(settings)
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+        self.patch("system/settings", settings).await
     }
 
     pub async fn reboot(&self) -> Result<()> {
@@ -702,106 +686,52 @@ impl SwitchClient {
     }
 
     pub async fn patch_eee_config(&self, port_no: u32, enable: bool) -> Result<()> {
-        let url = self.base_url.join("ports/eee_extended")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(&json!([
+        self.patch(
+            "ports/eee_extended",
+            &json!([
                     {
                         "portNo": port_no,
                         "enable": enable
                     }
-            ]))
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+            ]),
+        )
+        .await
     }
 
     pub async fn patch_igmp_config(&self, config: &IgmpConfig) -> Result<()> {
-        let url = self.base_url.join("igmp")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(config)
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+        self.patch("igmp", config).await
     }
 
     pub async fn patch_multicast_filter_config(
         &self,
         config: &MulticastFilterConfig,
     ) -> Result<()> {
-        let url = self.base_url.join("multicastfilter")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(config)
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+        self.patch("multicastfilter", config).await
     }
 
     pub async fn patch_dhcp_snooping_config(&self, config: &DhcpSnoopingConfig) -> Result<()> {
-        let url = self.base_url.join("system/settings/dhcpsnp")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(config)
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+        self.patch("system/settings/dhcpsnp", config).await
     }
 
     pub async fn patch_dhcp_snooping_trust_ports(&self, port_id: &str, state: &str) -> Result<()> {
-        let url = self.base_url.join("system/settings/dhcpsnp/trustports")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(&json!({
+        self.patch(
+            "system/settings/dhcpsnp/trustports",
+            &json!({
                 "portID": port_id,
                 "State": state
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+            }),
+        )
+        .await
     }
 
     pub async fn patch_jumbo_frame_config(&self, frame_size: u32) -> Result<()> {
-        let url = self.base_url.join("system/settings/jumboframe_extended")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(&json!({
+        self.patch(
+            "system/settings/jumboframe_extended",
+            &json!({
                 "frameSize": frame_size
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+            }),
+        )
+        .await
     }
 
     pub async fn patch_storm_control_config(
@@ -811,46 +741,31 @@ impl SwitchClient {
         unknown_multicast: u64,
         unknown_unicast: u64,
     ) -> Result<()> {
-        let url = self.base_url.join("ports/stormcontrol")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(&json!([
+        self.patch(
+            "ports/stormcontrol",
+            &json!([
                 {
                     "portNo": port_no,
                     "broadcast": broadcast,
                     "unknownMulticast": unknown_multicast,
                     "unknownUnicast": unknown_unicast
                 }
-            ]))
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+            ]),
+        )
+        .await
     }
 
     pub async fn patch_dos_config(&self, enable: bool) -> Result<()> {
-        let url = self.base_url.join("system/settings/dos")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(&json!({
+        self.patch(
+            "system/settings/dos",
+            &json!({
                 "enable": enable
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+            }),
+        )
+        .await
     }
 
     pub async fn patch_qos_config(&self, config: &QosConfig) -> Result<()> {
-        let url = self.base_url.join("system/settings/qos")?;
         let mut payload = json!({
             "enable": config.enable
         });
@@ -860,83 +775,29 @@ impl SwitchClient {
         if let Some(ref tm) = config.trust_mode {
             payload["trustMode"] = json!(tm);
         }
-
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(&payload)
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+        self.patch("system/settings/qos", &payload).await
     }
 
     pub async fn patch_lldp_config(&self, enable: bool) -> Result<()> {
-        let url = self.base_url.join("lldp")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(&json!({
+        self.patch(
+            "lldp",
+            &json!({
                 "enable": enable
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+            }),
+        )
+        .await
     }
 
     pub async fn patch_stp_config(&self, config: &StpConfig) -> Result<()> {
-        let url = self.base_url.join("stp")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(config)
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        resp.check()?;
-        Ok(())
+        self.patch("stp", config).await
     }
 
     pub async fn patch_lbd_config(&self, config: &LbdConfig) -> Result<()> {
-        let url = self.base_url.join("lbd")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(config)
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        resp.check()?;
-        Ok(())
+        self.patch("lbd", config).await
     }
 
     pub async fn patch_cli_config(&self, config: &CliConfig) -> Result<()> {
-        let url = self.base_url.join("system/settings/session/cli")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(config)
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        resp.check()?;
-        Ok(())
+        self.patch("system/settings/session/cli", config).await
     }
 
     pub async fn patch_rstp_config(
@@ -945,7 +806,6 @@ impl SwitchClient {
         edge_port: Option<bool>,
         path_cost: Option<u32>,
     ) -> Result<()> {
-        let url = self.base_url.join("stp/rstp")?;
         let mut port_obj = serde_json::Map::new();
         port_obj.insert("portID".to_string(), json!(port_id));
         if let Some(ep) = edge_port {
@@ -958,34 +818,11 @@ impl SwitchClient {
             port_obj.insert("pathCost".to_string(), json!(pc));
         }
         let payload = json!([port_obj]);
-
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(&payload)
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        resp.check()?;
-        Ok(())
+        self.patch("stp/rstp", &payload).await
     }
 
     pub async fn patch_port_config(&self, config: &PortConfig) -> Result<()> {
-        let url = self.base_url.join("ports")?;
-        let resp: RestfulRes<GenericResponse> = self
-            .client
-            .patch(url)
-            .headers(self.auth_headers()?)
-            .json(&vec![config])
-            .send()
-            .await?
-            .json()
-            .await?;
-        resp.check()?;
-        Ok(())
+        self.patch("ports", &vec![config]).await
     }
 
     pub async fn save_config(&self) -> Result<()> {
@@ -1010,330 +847,4 @@ impl SwitchClient {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    #[tokio::test]
-    async fn test_login() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("PATCH"))
-            .and(path("/api/system/login"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "restful_res": {
-                    "token": "test-token",
-                    "errCode": 0
-                }
-            })))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        client.login("admin", "password123").await?;
-        assert_eq!(client.token, Some("test-token".to_string()));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_login_failure_reports_the_error_code() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        // Failed logins carry no token.
-        Mock::given(method("PATCH"))
-            .and(path("/api/system/login"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "restful_res": {
-                    "errCode": 2603,
-                    "message": "error password"
-                }
-            })))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        let error = client.login("admin", "wrong").await.unwrap_err();
-        assert!(error.to_string().contains("2603"), "{error}");
-        assert_eq!(client.token, None);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_redirects_do_not_repeat_the_password() -> Result<()> {
-        for status in [301, 302, 307, 308] {
-            let target = MockServer::start().await;
-            let mock_server = MockServer::start().await;
-            Mock::given(method("PATCH"))
-                .and(path("/api/system/login"))
-                .respond_with(
-                    ResponseTemplate::new(status).insert_header("location", target.uri().as_str()),
-                )
-                .mount(&mock_server)
-                .await;
-
-            let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-            assert!(client.login("admin", "password123").await.is_err());
-            assert_eq!(client.token, None);
-            assert_eq!(target.received_requests().await.unwrap().len(), 0);
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_get_system_status() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/api/system/status"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "restful_res": {
-                    "systemInfo": {
-                        "deviceName": "TEG-3102WS",
-                        "firmwareVersion": "v1.00.16",
-                        "macAddr": "78:2d:7e:00:00:01",
-                        "serialNo": "TEST000000001",
-                        "modelName": "TEG-3102WS",
-                        "temperature": 0,
-                        "upTime": 5505
-                    },
-                    "errCode": 0,
-                    "message": "OK"
-                }
-            })))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        client.token = Some("test-token".to_string());
-
-        let status = client.get_system_status().await?;
-        assert_eq!(status.device_name, "TEG-3102WS");
-        assert_eq!(status.firmware_version, "v1.00.16");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_get_mac_table() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/api/macaddr"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "restful_res": {
-                    "macaddrConfs": {
-                        "macAddrTable": [
-                            {
-                                "vlanID": 1,
-                                "macAddr": "02:00:00:00:00:02",
-                                "portID": "1",
-                                "mode": "Dynamic"
-                            }
-                        ]
-                    },
-                    "errCode": 0,
-                    "message": "OK"
-                }
-            })))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        client.token = Some("test-token".to_string());
-
-        let table = client.get_mac_table().await?;
-        assert_eq!(table.len(), 1);
-        assert_eq!(table[0].mac_addr, "02:00:00:00:00:02");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_get_ports() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/api/ports"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "restful_res": {
-                    "portConfs": [
-                        {
-                            "portID": "1",
-                            "enable": true,
-                            "description": "Test Port",
-                            "linkSpeedConf": "Auto",
-                            "linkSpeed": "1G",
-                            "flowControl": true,
-                            "isolation": false,
-                            "pvid": 1,
-                            "802_1p": 0,
-                            "tagged_vlans": "",
-                            "untagged_vlans": "1",
-                            "acceptFrameType": "acceptAll",
-                            "ingressFilter": false,
-                            "mtu": 1522,
-                            "portSecMaxCount": 0,
-                            "eapPassthrough": true
-                        }
-                    ],
-                    "errCode": 0,
-                    "message": "OK"
-                }
-            })))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        client.token = Some("test-token".to_string());
-
-        let ports = client.get_ports().await?;
-        assert_eq!(ports.len(), 1);
-        assert_eq!(ports[0].port_id, "1");
-        assert_eq!(ports[0].mtu, 1522);
-        assert_eq!(ports[0].link_speed_conf, "Auto");
-        assert_eq!(ports[0].link_speed.as_deref(), Some("1G"));
-        assert!(ports[0].eap_passthrough);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_patch_port_config() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        let config = PortConfig {
-            port_id: "1".to_string(),
-            enable: true,
-            description: "New Description".to_string(),
-            link_speed_conf: "Auto".to_string(),
-            link_speed: None,
-            flow_control: true,
-            isolation: false,
-            pvid: 1,
-            dot1p: 0,
-            tagged_vlans: "".to_string(),
-            untagged_vlans: "1".to_string(),
-            accept_frame_type: "acceptAll".to_string(),
-            ingress_filter: false,
-            mtu: 1522,
-            port_sec_max_count: 0,
-            eap_passthrough: true,
-        };
-
-        Mock::given(method("PATCH"))
-            .and(path("/api/ports"))
-            .and(wiremock::matchers::body_json(json!([config])))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "restful_res": {
-                    "errCode": 0,
-                    "message": "OK"
-                }
-            })))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        client.token = Some("test-token".to_string());
-
-        client.patch_port_config(&config).await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_get_system_settings() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/api/system/settings"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "restful_res": {
-                    "systemConfs": {
-                        "deviceName": "TEG-3102WS",
-                        "systemDescription": "TRENDnet TEG-3102WS",
-                        "systemLocation": "Lab",
-                        "systemContact": "Admin"
-                    },
-                    "errCode": 0,
-                    "message": "OK"
-                }
-            })))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        client.token = Some("test-token".to_string());
-
-        let settings = client.get_system_settings().await?;
-        assert_eq!(settings.device_name, "TEG-3102WS");
-        assert_eq!(settings.system_location, "Lab");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_patch_jumbo_frame_config() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("PATCH"))
-            .and(path("/api/system/settings/jumboframe_extended"))
-            .and(wiremock::matchers::body_json(json!({"frameSize": 9216})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "restful_res": {
-                    "errCode": 0,
-                    "message": "OK"
-                }
-            })))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        client.token = Some("test-token".to_string());
-
-        client.patch_jumbo_frame_config(9216).await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_reboot() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path("/api/system/reboot"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        client.token = Some("test-token".to_string());
-
-        client.reboot().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_patch_rstp_config() -> Result<()> {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("PATCH"))
-            .and(path("/api/stp/rstp"))
-            .and(wiremock::matchers::body_json(json!([{
-                "portID": "1",
-                "edgePortConf": "Yes",
-                "pathCost": 1
-            }])))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "restful_res": {
-                    "errCode": 0,
-                    "message": "OK"
-                }
-            })))
-            .mount(&mock_server)
-            .await;
-
-        let mut client = SwitchClient::new(&mock_server.address().to_string())?;
-        client.token = Some("test-token".to_string());
-
-        client.patch_rstp_config("1", Some(true), Some(1)).await?;
-        Ok(())
-    }
-
-    include!("tests_more.rs");
-}
+mod tests;

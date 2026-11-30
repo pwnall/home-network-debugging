@@ -31,7 +31,7 @@ cargo build -p trendnet-teg3102ws-config
 
 ## CLI Usage
 
-The binary `trendnet-config` wraps the library's functionality. By default, it looks for credentials in `data/network.json`.
+The binary `trendnet-teg3102ws-config` wraps the library's functionality. By default, it looks for credentials in `data/network.json`.
 
 ### Global Options
 - `-c, --config <PATH>`: Path to the network configuration JSON file (default: `data/network.json`).

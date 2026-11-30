@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::fs;
 use std::path::PathBuf;
-use trendnet_teg3102ws_config::{CliConfig, LbdConfig, StpConfig, SwitchClient};
+use trendnet_teg3102ws_config::{DhcpSnoopingVlan, LbdConfig, StpConfig, SwitchClient};
 
 /// The command-line interface configuration for the TRENDnet switch utility.
 #[derive(Parser)]
@@ -83,14 +83,14 @@ enum Commands {
     },
     /// Show CLI (SSH/Telnet) configuration
     ShowCli,
-    /// Enable or disable SSH/Telnet
+    /// Enable or disable SSH/Telnet. What is left out stays as it is.
     SetCli {
-        /// Enable SSH
+        /// Enable SSH (true/false)
+        #[arg(long, required_unless_present = "telnet")]
+        ssh: Option<bool>,
+        /// Enable Telnet (true/false)
         #[arg(long)]
-        ssh: bool,
-        /// Enable Telnet
-        #[arg(long)]
-        telnet: bool,
+        telnet: Option<bool>,
     },
     /// Configure a port
     SetPort {
@@ -452,10 +452,9 @@ async fn main() -> Result<()> {
             println!("{:#?}", config);
         }
         Commands::SetCli { ssh, telnet } => {
-            let config = CliConfig {
-                ssh_enable: ssh,
-                telnet_enable: telnet,
-            };
+            let mut config = client.get_cli_config().await?;
+            config.ssh_enable = ssh.unwrap_or(config.ssh_enable);
+            config.telnet_enable = telnet.unwrap_or(config.telnet_enable);
             client.patch_cli_config(&config).await?;
             println!("CLI configuration updated.");
         }
@@ -549,10 +548,8 @@ async fn main() -> Result<()> {
             println!("Port {} EEE configuration updated.", port);
         }
         Commands::SetIgmp { enable } => {
-            let config = trendnet_teg3102ws_config::IgmpConfig {
-                enable,
-                report_suppression: 5,
-            };
+            let mut config = client.get_igmp_config().await?;
+            config.enable = enable;
             client.patch_igmp_config(&config).await?;
             println!("IGMP configuration updated.");
         }
@@ -562,11 +559,13 @@ async fn main() -> Result<()> {
             println!("Multicast Filter configuration updated.");
         }
         Commands::SetDhcpSnooping { enable } => {
-            let config = trendnet_teg3102ws_config::DhcpSnoopingConfig {
-                enable,
-                mac_verify: false,
-                vlan: vec![trendnet_teg3102ws_config::DhcpSnoopingVlan { enable, vlan_id: 1 }],
-            };
+            let mut config = client.get_dhcp_snooping_config().await?;
+            config.enable = enable;
+            // Snooping only works on VLANs that it is enabled for.
+            match config.vlan.iter_mut().find(|vlan| vlan.vlan_id == 1) {
+                Some(vlan) => vlan.enable = enable,
+                None => config.vlan.push(DhcpSnoopingVlan { enable, vlan_id: 1 }),
+            }
             client.patch_dhcp_snooping_config(&config).await?;
             println!("DHCP Snooping configuration updated.");
         }
@@ -636,4 +635,30 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn arguments_are_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn set_cli_takes_values_as_documented() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["tool", "set-cli"], args].concat());
+        let cli = parse(&["--ssh", "true", "--telnet", "false"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::SetCli {
+                ssh: Some(true),
+                telnet: Some(false)
+            }
+        ));
+        assert!(parse(&["--telnet", "false"]).is_ok());
+        assert!(parse(&[]).is_err());
+    }
 }
