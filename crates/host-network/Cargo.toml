@@ -1,0 +1,35 @@
+[package]
+name = "host-network"
+description = "Monitors and configures this Linux computer's Ethernet and WiFi connections"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+connection-check = { path = "../connection-check" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+genetlink = { version = "0.3", default-features = false, features = ["tokio_socket"] }
+libc = "0.2"
+netlink-packet-core = "0.9"
+netlink-packet-generic = "0.5"
+nix = { version = "0.31", features = ["ioctl", "net", "socket", "uio"] }
+rtnetlink = { version = "0.24", default-features = false, features = ["tokio_socket"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = "0.6"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+wl-nl80211 = { version = "0.9", default-features = false, features = ["tokio_socket"] }
+zbus = { version = "6.5", default-features = false, features = ["proxy", "tokio"] }
+
+[dev-dependencies]
+zbus = { version = "6.5", default-features = false, features = ["bus-impl", "service"] }
+tempfile = "3.27"
+tokio = { version = "1.54", features = ["io-util", "process"] }
+
+[lints]
+workspace = true

@@ -4,6 +4,7 @@ members = [
   "crates/att-bgw320-config",
   "crates/connection-check",
   "crates/dev-runner",
+  "crates/host-network",
   "crates/meet-workload",
   "crates/nest-wifi-pro-ethernet",
   "crates/netgear-cm3000-config",

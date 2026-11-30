@@ -112,3 +112,11 @@ gateway-test-read:
 # Test the gateway library against the real gateway. Changes inert settings, and changes them back.
 gateway-test-write:
     cargo test --locked -p att-bgw320-config --test live -- --ignored --test-threads=1 --nocapture write_
+
+# Test the library for this computer's connections against the real NetworkManager, without changing anything.
+host-test-read:
+    cargo test --locked -p host-network --test live -- --ignored --test-threads=1 --nocapture read_
+
+# The same, with changes to an adapter that only exists for the test.
+host-test-write:
+    cargo test --locked -p host-network --test live -- --ignored --test-threads=1 --nocapture write_

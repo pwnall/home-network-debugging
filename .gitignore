@@ -8,14 +8,9 @@
 # Capability-bearing runner; installed by `just bless-dev-runner`.
 /.dev-bin/
 
-# Private network information.
-data/network.json
-data/*.jsonl
-data/gateway-*
+# Private network information, captures, and copies of vendors' software.
+/data/
 meet-workload-*.jsonl
-data/nest_backhaul.pcap
-data/nest_backhaul_large.pcap
-data/router_mode.pcap
 
 # Copyrighted data.
 docs/modem-manual/
