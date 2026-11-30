@@ -21,6 +21,7 @@ gw health                              # what is wrong, and what could be better
 gw broadband; gw fiber; gw lan         # one area in full
 gw devices; gw nat; gw logs --last 20; gw speed
 gw monitor --every 60 --log data/gateway-monitor.jsonl
+gw connection                          # when the gateway, IPv4, IPv6 and DNS go down and come back
 
 # Tests by the gateway itself.
 gw ping 8.8.8.8; gw trace 8.8.8.8; gw diagnose
@@ -121,17 +122,25 @@ administered MAC addresses (02:...).
 1.  Save the settings, and read `gw health`.
 2.  Tell the user what will be interrupted and for how long. Check with `gw monitor` that the connection
     is quiet. A steady upload with little download is cameras. A call has both.
-3.  Run the command in the background with its output in a file, so that it ends without the Internet.
-4.  Afterwards compare `gw settings diff` and `gw health` with step 1.
+3.  Put everything into a script that runs detached (`setsid nohup`) with its output in a file, and that does
+    not need the Internet. Run `gw connection` next to it. Use a copy of the tool, so that building does not
+    replace it.
+4.  Have the script check for **the effect that the change is meant to have**, and fall back by itself if it
+    does not come about: `gw settings restore` with the file from step 1, and another restart. That the
+    Internet works is not enough. A change to IP Passthrough once looked good, but the router had become
+    private.
+5.  Keep watching for 20 minutes. After a restart the gateway sets up its home side again, and what worked
+    before that may not work after it.
+6.  Compare `gw settings diff` and `gw health` with step 1.
 
 ### What was tested on the real gateway
 
 All of tiers 3 and 4, `speed-test`, `access-code change`, and `access-code reset` (the printed code, without
-the current one). A guarded change of `dosprotect` was kept, and another one was undone after SIGHUP. Neither
-interrupted the network.
+the current one). Guarded changes of `dosprotect`, `ippass` and `dhcpserver` were kept, and one was undone after
+SIGHUP. None interrupted the network by itself. `reset restart`.
 
-Not tested: `reset`, changes on other pages that `set` guards, a guard on a connection that really breaks,
-packet filter rules, port forwarding, Wi-Fi settings (the radios are off), IP allocation, MAC filters, remote
+Not tested: the other resets, changes on other pages that `set` guards, a guard on a connection that really
+breaks, packet filter rules, port forwarding, Wi-Fi settings (the radios are off), IP allocation, MAC filters, remote
 access. Uploading software is not possible on purpose.
 
 ### Recovery
@@ -171,8 +180,9 @@ access. Uploading software is not possible on purpose.
 *   **After AT&T updates the software**, `health` says so. Run tiers 2 and 3, and then change
     `TESTED_SOFTWARE`.
 
-Do not follow links on the gateway's pages. `crestart.ha`, `wrestart.ha` and `vrestart.ha` restart things on
-a plain `GET`. The library only requests pages from its list.
+Do not follow links on the gateway's pages. `restarting.ha`, `crestart.ha`, `wrestart.ha` and `vrestart.ha`
+restart things on a plain `GET`. The library only requests pages from its list, and where the gateway sends it
+after a reset was pressed.
 
 Ideas: typed commands for port forwarding and packet filters once somebody needs them, and long-term
 statistics from the monitor's log.

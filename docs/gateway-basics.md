@@ -21,8 +21,11 @@ Netgear CM3000 cable modem described in [`modem-basics.md`](modem-basics.md).
 
 ## Operating Mode
 
-*   **IP Passthrough** is on. The Nest router's WAN interface holds the public IPv4 address, so
-    there is no double NAT, even though the gateway's own LAN is `192.168.1.0/24`.
+*   **IP Passthrough** is on, and only for the Nest router's MAC address (`dhcps-fixed`). The Nest router's
+    WAN interface holds the public IPv4 address, so there is no double NAT, even though the gateway's own LAN
+    is `192.168.1.0/24`. Other devices on the gateway's ports get addresses in that network.
+*   **The gateway's DHCP lease is 10 minutes**, and has to stay short. A longer one can leave the Nest router
+    with a private address for hours after a restart. See [`gateway-analysis.md`](gateway-analysis.md).
 *   **IPv6** is native. The gateway delegates a `/64` prefix to the Nest router.
 *   **WiFi** is disabled on both bands. All WiFi comes from the Nest units.
 *   The Nest router uses the gateway (`192.168.1.254`) as its DNS server.

@@ -470,6 +470,18 @@ async fn new_codes_are_read_from_the_standard_input() {
 }
 
 #[tokio::test]
+async fn connections_are_watched_without_a_session() {
+    let tool = Tool::new().await;
+    let text = tool.ok(&["connection", "--seconds", "1"]).await;
+    assert!(text.contains("gateway: up"), "{text}");
+    // Only a TCP connection, which the fake gateway does not count.
+    assert!(tool.fake.state().requests.is_empty());
+    let line = tool.ok(&["--json", "connection", "--seconds", "1"]).await;
+    let json: serde_json::Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+    assert!(json["up"].is_boolean(), "{json}");
+}
+
+#[tokio::test]
 async fn monitors_log_each_reading() {
     let tool = Tool::new().await;
     tool.ok(&[

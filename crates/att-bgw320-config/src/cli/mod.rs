@@ -28,7 +28,7 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "gateway")]
     gateway_key: String,
 
-    /// Prints one JSON document instead of text, and one per line for `monitor`.
+    /// Prints one JSON document instead of text, and one per line for `monitor` and `connection`.
     #[arg(long, global = true)]
     json: bool,
 
@@ -80,6 +80,14 @@ enum Command {
     Speed,
     /// Takes readings repeatedly, and shows what happens in between.
     Monitor(MonitorArgs),
+
+    /// Watches the gateway, IPv4, IPv6 and DNS once a second, and shows when they go down and come back.
+    /// Needs no access code and no session.
+    Connection {
+        /// Stops after this many seconds.
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
 
     /// Lists the gateway's pages.
     Pages,
@@ -326,6 +334,10 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
     }
 
     let config = GatewayConfig::read(&cli.config, &cli.gateway_key)?;
+    if let Command::Connection { seconds } = &cli.command {
+        commands::connection(&config.ip, *seconds, cli.json).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let code = config.access_code.clone().map(AccessCode::new);
     let mut gateway = Gateway::new(&config.ip, code)?;
     if !cli.no_saved_session {

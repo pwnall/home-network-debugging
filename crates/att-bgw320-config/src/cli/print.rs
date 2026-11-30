@@ -751,6 +751,26 @@ fn clock() -> String {
     )
 }
 
+pub fn connection_change(name: &str, up: bool, lasted: Option<Duration>, as_json: bool) {
+    let seconds = lasted.map(|lasted| lasted.as_secs());
+    if as_json {
+        let unix_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        out!(
+            "{}",
+            json!({ "unix_time": unix_time, "name": name, "up": up, "after_seconds": seconds })
+        );
+        return;
+    }
+    let state = if up { "up" } else { "DOWN" };
+    match seconds {
+        Some(seconds) => out!("{}  {name}: {state} after {seconds} s", clock()),
+        None => out!("{}  {name}: {state}", clock()),
+    }
+}
+
 pub fn failure_json(message: &str) -> serde_json::Value {
     let unix_time = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -13,8 +13,8 @@ other pages.
 These can be read without the access code: `home`, `sysinfo`, `devices`, `broadbandstatistics`, `fiberstat`,
 `lanstatistics`, `voice`, `voicestat`, `firewall`, `logs`, `diag` and its details, and `sitemap`.
 
-**Pitfall:** `crestart.ha`, `wrestart.ha` and `vrestart.ha` restart the Internet connection, Wi-Fi and voice
-lines. The status page's Wi-Fi buttons open `wrestart.ha` with a plain `GET`. Do not crawl links.
+**Pitfall:** `restarting.ha` restarts the gateway, and `crestart.ha`, `wrestart.ha` and `vrestart.ha` restart
+the Internet connection, Wi-Fi and voice lines. The status page's Wi-Fi buttons open `wrestart.ha` with a plain `GET`. Do not crawl links.
 
 ## Sessions
 
@@ -72,6 +72,36 @@ leads to has the outcome in a box (`error-message`). Failures have an icon in it
 *   **Speed test** (`speed`): takes 27 seconds. The page also had results from 4 to 9 days apart, which
     AT&T may have started.
 
+## Restarts
+
+Pressing Restart on `reset` only sends the browser to `restarting.ha`. The gateway restarts when that page is
+requested. Three restarts went the same way:
+
+| Time | What happens |
+| :--- | :--- |
+| 0 s | `restarting.ha` announces 155 seconds. Everything is down within 5 seconds |
+| 100 s | The gateway's web pages are back |
+| 145 s | IPv4 is back |
+| 160 s or later | IPv6 is back, with interruptions |
+| 6.5 minutes | Two drops of everything, 12 seconds each, a minute apart. The gateway sets up its home side again, and the Nest router asks for an address again |
+| 9 to 16 minutes | IPv6 is stable |
+
+Settings survive. Counters start over.
+
+## IP Passthrough
+
+*   In `dhcps-fcfs` mode, the first device that asks gets the public address, with a lease of 10 minutes.
+*   In `dhcps-fixed` mode, only the device with the MAC address `passmac` gets it, with a lease of 30 days.
+*   **In `dhcps-fixed` mode, a device that asks while the gateway is still starting can get a private
+    address.** It is not known whether the other mode has this problem. After a restart in that mode, the
+    Nest router had the public address 14 minutes later. With the gateway's usual lease of a day, the Nest router kept 192.168.1.x after a restart in `dhcps-fixed` mode,
+    and would not have asked again for 12 hours. With a lease of 10 minutes (`dhcpserver`: `dhcpday=0
+    dhcpmin=10`) it asked again after 5, and got the public address. It was seen to get the public one, lose
+    it in the second drop, and get it back like this, which took 12 minutes after the web pages were back.
+*   The gateway's pages say that passthrough is on and show the public address, whether or not a device has
+    it. `devices` shows the truth, and `att-bgw320-config health` compares them. So does the Nest router:
+    `wan.localIpAddress` in `http://192.168.86.1/api/v1/status`.
+
 ## Values
 
 *   `broadbandstatistics` counters are 64 bits, and include IPv6 despite their heading. Byte counters of the
@@ -90,9 +120,8 @@ leads to has the outcome in a box (`error-message`). Failures have an icon in it
     packets to it were dropped, and no other counter shows errors. Port 1 can do 5 Gbps, but the Nest
     cannot.
 *   Received light is -24.0 dBm. Warnings start at -28.5 dBm.
-*   IP Passthrough is in `dhcps-fcfs` mode: the first device that asks gets the public address. Nothing else
-    is plugged into the gateway, so this works, but `dhcps-fixed` with the router's MAC address would be
-    safer. Not changed, as a mistake interrupts the Internet connection.
+*   IP Passthrough is in `dhcps-fixed` mode for the Nest router, and the ordinary lease is 10 minutes. Until
+    November 29 it was in `dhcps-fcfs` mode, with a lease of a day.
 *   SIP ALG, ESP ALG and Reflexive ACL are off, packet filters are off, and both radios are off. This is
     good for a gateway in front of a router.
 *   The log only has `Policy (filtersets, etc.)` entries: ICMPv6, and UDP from the home to private
@@ -100,5 +129,5 @@ leads to has the outcome in a box (`error-message`). Failures have an icon in it
 
 ## Not Studied
 
-Lockouts after wrong codes, resets, packet filter rules, port forwarding, IP allocation, public subnets,
+Lockouts after wrong codes, resets other than the restart, packet filter rules, port forwarding, IP allocation, public subnets,
 remote access, and everything about Wi-Fi.

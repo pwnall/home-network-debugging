@@ -7,10 +7,11 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use att_bgw320_config::actions::{NetworkTest, PingSummary, Prefer, Pressed, Reset, Step};
+use att_bgw320_config::guard::ConnectionCheck;
 use att_bgw320_config::health::judge;
 use att_bgw320_config::monitor::Interval;
 use att_bgw320_config::page::{Risk, button_risk};
@@ -27,6 +28,8 @@ use super::{
 /// A restart takes a few minutes.
 const RESTART_LIMIT: Duration = Duration::from_secs(15 * 60);
 const RESTART_POLL: Duration = Duration::from_secs(5);
+
+const CONNECTION_POLL: Duration = Duration::from_secs(1);
 
 /// A monitor keeps going when the gateway is away, and tries again at least this often.
 const MONITOR_RETRY: Duration = Duration::from_secs(10);
@@ -51,7 +54,7 @@ pub async fn run(session: Session, command: Command) -> Result<ExitCode> {
         Command::Logs { last } => print::logs(&gateway.logs().await?, last, json)?,
         Command::Speed => print::speed(&gateway.speed_history().await?, json)?,
         Command::Monitor(args) => monitor(&mut gateway, &args, json).await?,
-        Command::Pages => print::pages(json)?,
+        Command::Pages | Command::Connection { .. } => unreachable!("handled without a gateway"),
         Command::Show { page } => print::document(&gateway.read(page).await?, json)?,
         Command::Settings(command) => return settings(&mut gateway, command, json).await,
         Command::Set(args) => return set(&mut gateway, &args, json).await,
@@ -83,6 +86,49 @@ pub async fn run(session: Session, command: Command) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Shows when parts of the connection go down and come back.
+pub async fn connection(host: &str, seconds: Option<u64>, json: bool) -> Result<()> {
+    let (sender, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    for check in ConnectionCheck::defaults(host) {
+        let sender = sender.clone();
+        // One task per part, so that a slow one does not hide the others.
+        tokio::spawn(async move {
+            let mut known: Option<(bool, Instant)> = None;
+            let mut ticks = tokio::time::interval(CONNECTION_POLL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let began = Instant::now();
+                let up = check.works().await;
+                if known.is_some_and(|(before, _)| before == up) {
+                    continue;
+                }
+                let lasted = known.map(|(_, since)| began - since);
+                known = Some((up, began));
+                if sender.send((check.name.clone(), up, lasted)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let mut stop = std::pin::pin!(stop_signal()?);
+    let limit = async {
+        match seconds {
+            Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+            None => std::future::pending().await,
+        }
+    };
+    let mut limit = std::pin::pin!(limit);
+    loop {
+        let (name, up, lasted) = tokio::select! {
+            Some(change) = changes.recv() => change,
+            () = &mut limit => return Ok(()),
+            () = &mut stop => return Ok(()),
+        };
+        print::connection_change(&name, up, lasted, json);
+    }
 }
 
 /// Prints what a command did.

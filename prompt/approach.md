@@ -49,8 +49,10 @@ fix what cannot be reached any more. `crates/att-bgw320-config/README.md` has a 
 5. **Guard risky changes** with something that runs locally and undoes them when the connection fails, and
    that does not need the Internet. Run it in the background. Test that it survives what it is for: no
    connection, no terminal, nobody reading its output, and a device that answers with errors.
-6. **Learn limits by accident only once:** when a device does something unexpected, write it down in
+6. **Check the effect of a change, not only that the network still works**, and keep checking for as long as
+   the equipment needs to settle.
+7. **Learn limits by accident only once:** when a device does something unexpected, write it down in
    `docs/*-analysis.md`, and make the fake device do the same.
-7. **Ask the user** when a change is likely to need a rescue, and say what they would have to do. Missing
+8. **Ask the user** when a change is likely to need a rescue, and say what they would have to do. Missing
    out on an improvement is worse than asking for help now and then.
-8. **Keep captured data private.** It goes to `data/`, which is ignored by Git. Tests use made-up values.
+9. **Keep captured data private.** It goes to `data/`, which is ignored by Git. Tests use made-up values.

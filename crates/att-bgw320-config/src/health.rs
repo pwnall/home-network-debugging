@@ -24,6 +24,9 @@ const NOTABLE_DROPS: f64 = 1e-4;
 /// The smallest distance to an optical warning threshold, in dB, that is comfortable.
 const OPTICAL_MARGIN_DB: f64 = 2.0;
 
+/// The longest lease, in seconds, after which a router that got a private address asks again soon enough.
+const LONGEST_GOOD_LEASE: u64 = 3600;
+
 /// How important a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,6 +63,7 @@ pub struct Facts {
     pub nat: Option<NatTable>,
     pub speed: Option<Vec<SpeedResult>>,
     pub passthrough: Option<PageSettings>,
+    pub dhcp: Option<PageSettings>,
     pub firewall_advanced: Option<PageSettings>,
     pub wifi: Option<PageSettings>,
     /// Pages that could not be read, and why.
@@ -87,6 +91,7 @@ impl Gateway {
             facts.nat = keep(self.nat_table().await, &mut unread);
             facts.speed = keep(self.speed_history().await, &mut unread);
             facts.passthrough = keep(self.settings(Page::IpPassthrough).await, &mut unread);
+            facts.dhcp = keep(self.settings(Page::Dhcp).await, &mut unread);
             facts.firewall_advanced =
                 keep(self.settings(Page::FirewallAdvanced).await, &mut unread);
             facts.wifi = keep(self.settings(Page::WifiAdvanced).await, &mut unread);
@@ -465,6 +470,18 @@ fn judge_firewall(facts: &Facts, report: &mut Report) {
             },
         );
     }
+    if let Some(seconds) = facts.dhcp.as_ref().and_then(lease_seconds) {
+        report.check(
+            seconds <= LONGEST_GOOD_LEASE,
+            Severity::Notice,
+            "passthrough",
+            format!(
+                "the lease of ordinary addresses is {} minutes. A router that asks for an address while \
+                 the gateway is starting keeps a private one for about half of that",
+                seconds / 60
+            ),
+        );
+    }
     let Some(advanced) = &facts.firewall_advanced else {
         return;
     };
@@ -485,6 +502,14 @@ fn judge_firewall(facts: &Facts, report: &mut Report) {
             );
         }
     }
+}
+
+/// The lease of the addresses that the gateway hands out.
+fn lease_seconds(dhcp: &PageSettings) -> Option<u64> {
+    let value = |name: &str| dhcp.fields.get(name)?.value.parse::<u64>().ok();
+    let (days, hours) = (value("dhcpday")?, value("dhcphour")?);
+    let (minutes, seconds) = (value("dhcpmin")?, value("dhcpsec")?);
+    Some(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
 }
 
 #[cfg(test)]
@@ -649,6 +674,25 @@ mod tests {
         let first = worst(&facts("dhcps-fcfs")).unwrap();
         assert_eq!(first.severity, Severity::Notice);
         assert!(first.text.contains("dhcps-fixed"));
+    }
+
+    #[test]
+    fn long_leases_are_noticed() {
+        let facts = |days: &str, minutes: &str| Facts {
+            dhcp: Some(PageSettings::from_document(
+                Page::Dhcp,
+                &Document::parse(&format!(
+                    r#"<form action="/a"><input name="dhcpday" value="{days}"><input name="dhcphour"
+                    value="0"><input name="dhcpmin" value="{minutes}"><input name="dhcpsec" value="0">
+                    </form>"#
+                )),
+            )),
+            ..Facts::default()
+        };
+        let severity = |facts| worst(&facts).unwrap().severity;
+        assert_eq!(severity(facts("0", "10")), Severity::Good);
+        assert_eq!(severity(facts("1", "0")), Severity::Notice);
+        assert_eq!(worst(&facts("", "10")), None);
     }
 
     #[test]
