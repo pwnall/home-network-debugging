@@ -186,6 +186,8 @@ impl Switch {
     }
 
     async fn diagnose(&mut self, request: Request) -> Result<String> {
+        // Nothing is asked of a switch that is being written, so it has to be known which one this is.
+        self.identity().await?;
         let answer = self.send(&request).await?;
         let output = answer.text("ret").ok_or_else(|| Error::Answer {
             what: request.what,
@@ -243,9 +245,10 @@ impl Switch {
     ///
     /// # Errors
     ///
-    /// When the cable cannot be tested, or when the switch restarts.
+    /// When the cable cannot be tested, or when the switch restarts. When it must not be restarted now.
     pub async fn cable_test(&mut self, port: PortId, own_port: bool) -> Result<CableTest> {
         let _lock = self.begin_writing().await?;
+        self.check_next_start().await?;
         let number = self.check_cable_test(port, own_port).await?;
         let uptime = self.system().await?.uptime_s;
         let request = Request::cable_test(number);

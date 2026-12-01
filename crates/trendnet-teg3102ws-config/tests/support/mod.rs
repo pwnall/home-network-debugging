@@ -229,7 +229,7 @@ pub struct State {
     pub ignores_time: bool,
     /// Forgets the zone that comes with a new time. A guess.
     pub ignores_zone: bool,
-    /// Whether the clock starts over at a restart. A guess. Without that, it goes on.
+    /// Whether the clock starts over at a restart. The real one goes on from where it stopped, or from some time before.
     pub loses_clock_at_restart: bool,
     /// Whether a cable test makes the switch restart, like the real one did.
     pub cable_test_crashes: bool,
@@ -580,7 +580,7 @@ impl State {
             no_sessions_after_clock_jump: false,
             ignores_time: false,
             ignores_zone: false,
-            loses_clock_at_restart: true,
+            loses_clock_at_restart: false,
             cable_test_crashes: false,
             uptime_follows_clock: false,
             unauthorized_changes: 0,
@@ -699,6 +699,12 @@ impl State {
                 .unwrap();
             merge(interface, body.as_object().unwrap());
         }
+    }
+
+    /// As if so many seconds passed, in which the switch went on running.
+    pub fn let_pass(&mut self, seconds: u64) {
+        self.uptime_base += seconds;
+        self.clock.0 += seconds;
     }
 
     /// What was not saved is gone.

@@ -14,7 +14,7 @@ use trendnet_teg3102ws_config::clock::utc;
 use trendnet_teg3102ws_config::firmware::{
     Activated, ActivationPlan, Checks, FILE_LIMIT, FirmwareBackup, FirmwareMemory, FirmwareStatus,
     FirmwareVerification, Inspection, InstallOptions, InstallPlan, Installed, OtherSwitch,
-    PartitionId, Problem, WriteRecord,
+    PartitionId, Problem, Told, TrustPlan, Watched, WriteRecord,
 };
 use trendnet_teg3102ws_config::{Config, Identity, Mac, Store, Switch};
 
@@ -37,6 +37,9 @@ pub enum FirmwareCommand {
         /// Also compares it with what the switch runs, which is only read.
         #[arg(long)]
         with_switch: bool,
+        /// Takes the version that the switch already runs for one that is wanted.
+        #[arg(long, requires = "with_switch")]
+        same_version: bool,
     },
     /// Shows what runs, what is in both partitions, what this tool did, and what that means for an installation.
     Status,
@@ -57,11 +60,20 @@ pub enum FirmwareCommand {
         #[command(flatten)]
         consent: ConsentArgs,
     },
-    /// Waits for the end of a write whose run was ended, as with SIGKILL. Only reads. Needs --switch-key.
+    /// Waits for the end of a write whose run was ended, as with SIGKILL, or of one by somebody else, as far as the switch
+    /// tells. Only reads. Needs --switch-key.
     Watch,
     /// Chooses the partition for the next start. Does not restart. Needs --yes and --i-know.
     Activate {
         /// The partition: 1 or 2.
+        partition: PartitionId,
+        #[command(flatten)]
+        consent: ConsentArgs,
+    },
+    /// Takes your word for it that the active partition starts, where this tool cannot know. Sends nothing. Needs --yes and
+    /// --i-know.
+    Trust {
+        /// The partition: 1 or 2. It has to be the active one, and its version has to run.
         partition: PartitionId,
         #[command(flatten)]
         consent: ConsentArgs,
@@ -104,9 +116,9 @@ impl FirmwareCommand {
     /// Whether the user confirmed a change.
     pub const fn is_confirmed(&self) -> bool {
         match self {
-            Self::Install { consent, .. } | Self::Activate { consent, .. } => {
-                consent.is_confirmed()
-            }
+            Self::Install { consent, .. }
+            | Self::Activate { consent, .. }
+            | Self::Trust { consent, .. } => consent.is_confirmed(),
             Self::Check { .. } | Self::Status | Self::Watch | Self::Verify { .. } => false,
         }
     }
@@ -207,11 +219,13 @@ pub async fn run(session: &mut Session, command: FirmwareCommand) -> Result<Exit
         bail!("no switch was chosen");
     };
     match command {
-        FirmwareCommand::Check { file, .. } => {
+        FirmwareCommand::Check {
+            file, same_version, ..
+        } => {
             let inspection = file.inspect(fake)?;
             let status = switch.firmware_status().await?;
-            let more =
-                inspection.compare(status.version.as_deref(), status.hardware.as_deref(), false);
+            let (version, hardware) = (status.version.as_deref(), status.hardware.as_deref());
+            let more = inspection.compare(version, hardware, same_version);
             show_inspection(&inspection, &more, json)?;
             Ok(code(inspection.is_good() && more.is_empty()))
         }
@@ -246,18 +260,13 @@ pub async fn run(session: &mut Session, command: FirmwareCommand) -> Result<Exit
             let seen = switch
                 .watch_write(stop, |text| print::note!("{text}."))
                 .await?;
-            match seen {
-                Some(installed) => show_installed(&installed, None, json),
-                None => {
-                    let text = "No write of firmware is open.";
-                    let identity = switch.identity().await?;
-                    print::done(&identity, json, json!({ "watched": false }), text)?;
-                    Ok(ExitCode::SUCCESS)
-                }
-            }
+            show_watched(switch, &seen, json).await
         }
         FirmwareCommand::Activate { partition, consent } => {
             activate(switch, partition, &consent, json).await
+        }
+        FirmwareCommand::Trust { partition, consent } => {
+            trust(switch, partition, &consent, json).await
         }
         FirmwareCommand::Verify { settings } => {
             let saved = settings.as_deref().map(load_snapshot).transpose()?;
@@ -267,28 +276,44 @@ pub async fn run(session: &mut Session, command: FirmwareCommand) -> Result<Exit
     }
 }
 
-/// The other switches of the configuration.
-fn others(config: &Config, key: &str) -> Result<Vec<OtherSwitch>> {
+/// A switch of the configuration, as another one than this.
+fn other(config: &Config, key: &str) -> Result<OtherSwitch> {
     let directory =
         Store::default_directory().context("there is no home directory to remember things in")?;
-    let keys = config.switches().into_iter().filter(|other| other != key);
-    keys.map(|key| {
-        let store = Store::open(&directory, &key)?;
-        let mac = config.switch(&key)?.mac;
-        Ok(OtherSwitch { key, store, mac })
+    Ok(OtherSwitch {
+        key: key.to_owned(),
+        store: Store::open(&directory, key)?,
+        mac: config.switch(key)?.mac,
     })
-    .collect()
 }
 
-/// Refuses to restart a switch that nobody named, if another one waits for that.
+/// The other switches of the configuration.
+fn others(config: &Config, key: &str) -> Result<Vec<OtherSwitch>> {
+    let mut keys = config.switches();
+    keys.retain(|other| other != key);
+    keys.iter().map(|key| other(config, key)).collect()
+}
+
+/// Refuses to restart a switch that nobody named, if another one waits for that, or may.
 pub fn refuse_unnamed_restart(config: &Config, key: &str) -> Result<()> {
-    for other in others(config, key)? {
-        let waits = other.firmware()?.iter().any(FirmwareMemory::waits);
-        ensure!(
-            !waits,
-            "which switch is to be restarted? Nothing was done. Firmware was written to {0} or chosen there, and it did \
-             not restart since, as far as this tool knows. Say it with --switch-key {0}, or {key}",
-            other.key
+    let this = other(config, key).and_then(|this| Ok(this.known_mac()?));
+    let mut keys = config.switches();
+    keys.retain(|other| other != key);
+    for name in keys {
+        let waits = other(config, &name).and_then(|other| {
+            let memories = other.firmware(*this.as_ref().unwrap_or(&None))?;
+            Ok(memories.iter().any(FirmwareMemory::waits))
+        });
+        let why = match waits {
+            Ok(false) => continue,
+            Ok(true) => format!(
+                "Firmware was written to {name} or chosen there, and it did not restart since, as far as this tool knows"
+            ),
+            // That one is not what is to be restarted, so it only has to be said.
+            Err(error) => format!("It is not known whether {name} waits for that: {error:#}"),
+        };
+        bail!(
+            "which switch is to be restarted? Nothing was done. {why}. Say it with --switch-key {name}, or {key}"
         );
     }
     Ok(())
@@ -415,6 +440,24 @@ async fn activate(
     Ok(ExitCode::SUCCESS)
 }
 
+async fn trust(
+    switch: &mut Switch,
+    partition: PartitionId,
+    consent: &ConsentArgs,
+    json: bool,
+) -> Result<ExitCode> {
+    let is_confirmed = consent.is_confirmed();
+    let plan = match is_confirmed {
+        true => switch.trust(partition).await?,
+        false => switch.plan_trust(partition).await?,
+    };
+    show_trust(&plan, is_confirmed, json)?;
+    match is_confirmed {
+        true => Ok(ExitCode::SUCCESS),
+        false => Ok(not_confirmed(consent, plan.is_possible(), true)),
+    }
+}
+
 async fn verify(
     switch: &mut Switch,
     saved: Option<&trendnet_teg3102ws_config::Snapshot>,
@@ -527,7 +570,7 @@ fn write_line(record: &WriteRecord) -> String {
         .map_or_else(|| "THE END IS NOT KNOWN".to_owned(), ToString::to_string);
     format!(
         "{} UTC: wrote version {} to partition {}. {end}",
-        utc(record.when.unix_time),
+        utc(record.event.when.unix_time),
         record.version,
         record.partition
     )
@@ -539,12 +582,12 @@ fn show_status(status: &FirmwareStatus, json: bool) -> Result<()> {
     if json {
         return print::json(&json!({
             "firmware": status, "runs_from": runs_from.as_ref().ok(), "target": status.target(),
-            "why_not_known": runs_from.as_ref().err(), "obstacles": obstacles,
+            "why_not_known": runs_from.as_ref().err(), "obstacles": obstacles, "danger": status.danger(),
         }));
     }
     show_switch(status);
     let memory = &status.memory;
-    if !memory.has_no_records() || memory.started.is_some() {
+    if !memory.is_empty() {
         print::out!("This tool:");
     }
     for record in memory.written.iter().chain(&memory.writing) {
@@ -558,14 +601,25 @@ fn show_status(status: &FirmwareStatus, json: bool) -> Result<()> {
         };
         print::out!(
             "  {} UTC: chose partition {} for the next start{seen}",
-            utc(record.when.unix_time),
+            utc(record.event.when.unix_time),
             record.partition
         );
     }
-    if let Some(record) = &memory.started {
+    if let Some(record) = &memory.foreign {
+        print::out!(
+            "  {} UTC: saw that somebody else wrote firmware ({})",
+            utc(record.event.when.unix_time),
+            record.said
+        );
+    }
+    if let Some(record) = memory
+        .started
+        .as_ref()
+        .filter(|record| !record.event.restarted)
+    {
         print::out!(
             "  {} UTC: restarted the switch, and partition {} was active before and after that",
-            utc(record.when.unix_time),
+            utc(record.event.when.unix_time),
             record.partition
         );
     }
@@ -575,6 +629,20 @@ fn show_status(status: &FirmwareStatus, json: bool) -> Result<()> {
             utc(record.when.unix_time),
             record.version,
             record.partition
+        );
+    }
+    if let Some(image) = &memory.trusted {
+        print::out!(
+            "  takes partition {} for one that starts, with {}",
+            image.partition,
+            image.contents
+        );
+    }
+    if let Some(image) = &memory.failed {
+        print::out!(
+            "  saw that partition {} did not start, with {}",
+            image.partition,
+            image.contents
         );
     }
     if memory.writing.is_some() {
@@ -591,9 +659,13 @@ fn show_status(status: &FirmwareStatus, json: bool) -> Result<()> {
             }
         );
     }
-    match &runs_from {
-        Ok(partition) => print::out!("Partition {partition} runs, as far as can be told."),
-        Err(why) => print::out!("It cannot be told which partition runs: {why}."),
+    let danger = status.danger();
+    match (&danger, &runs_from) {
+        (Some(danger), _) => print::out!(
+            "DO NOT RESTART THE SWITCH, AND DO NOT PULL ITS PLUG: {danger}. Nothing can be installed."
+        ),
+        (None, Ok(partition)) => print::out!("Partition {partition} runs, as far as can be told."),
+        (None, Err(why)) => print::out!("It cannot be told which partition runs: {why}."),
     }
     for unread in &status.unread {
         print::out!("not read: {unread}");
@@ -602,6 +674,7 @@ fn show_status(status: &FirmwareStatus, json: bool) -> Result<()> {
         Some(partition) if obstacles.is_empty() => {
             print::out!("An installation would write partition {partition}.");
         }
+        _ if danger.is_some() => {}
         _ => show_problems("An installation is not possible now:", &obstacles),
     }
     print::out!("{WORTH}");
@@ -638,11 +711,15 @@ fn show_switch(status: &FirmwareStatus) {
             status.partitions.get(partition)
         );
     }
-    if let Some(upgrade) = &status.upgrade {
-        print::out!("writing: the switch says \"{upgrade}\"");
-    }
-    if let Some(upload) = &status.upload {
-        print::out!("uploads: the switch says \"{upload}\"");
+    show_told("writing", &status.upgrade);
+    show_told("uploads", &status.upload);
+}
+
+fn show_told(what: &str, told: &Told<impl std::fmt::Display>) {
+    match told {
+        Told::Says(said) => print::out!("{what}: the switch says \"{said}\""),
+        Told::DoesNotKnow => print::out!("{what}: the switch does not know this question"),
+        Told::DoesNotSay(why) => print::out!("{what}: the switch does not say: {why}"),
     }
 }
 
@@ -674,6 +751,38 @@ fn show_install_plan(plan: &InstallPlan, json: bool) -> Result<()> {
 /// A command for a switch, as a person can give it. The first switch is the default, so it has to be named.
 fn command(switch: &Identity, command: &str) -> String {
     format!("`{command} -s {}`", switch.key)
+}
+
+async fn show_watched(switch: &mut Switch, seen: &Watched, json: bool) -> Result<ExitCode> {
+    let text = match seen {
+        Watched::Ended(installed) => return show_installed(installed, None, json),
+        Watched::Nothing { said } => {
+            let said = said
+                .as_deref()
+                .map_or("does not know the question".to_owned(), |said| {
+                    format!("says \"{said}\"")
+                });
+            format!(
+                "This tool does not remember a write. Asked whether one goes on, the switch {said}."
+            )
+        }
+        Watched::OthersEnded { said } => format!(
+            "The switch does not say any more that it writes firmware. It says \"{said}\". This tool did not begin that, so \
+             what was written, and whether it is good, is not known."
+        ),
+        Watched::LeftOver { said } => format!(
+            "The switch said the same for so long that nothing can be going on: {said}. This is remembered until it says \
+             something else, or restarts, and does not keep it from being restarted any more."
+        ),
+    };
+    let is_ended = matches!(seen, Watched::OthersEnded { .. });
+    print::done(
+        &switch.identity().await?,
+        json,
+        json!({ "watched": seen }),
+        &text,
+    )?;
+    Ok(code(!is_ended))
 }
 
 fn show_installed(installed: &Installed, backup: Option<&Path>, json: bool) -> Result<ExitCode> {
@@ -763,6 +872,24 @@ fn show_activated(done: &Activated, json: bool) -> Result<()> {
     );
     let value = json!({ "activated": partition, "sent": done.sent, "partitions": done.partitions });
     print::done(&done.switch, json, value, &text)
+}
+
+fn show_trust(plan: &TrustPlan, is_done: bool, json: bool) -> Result<()> {
+    if json {
+        return print::json(&json!({ "trusted": is_done, "planned": plan }));
+    }
+    print::out!("switch: {}", plan.switch);
+    let verb = if is_done { "took" } else { "takes" };
+    print::out!(
+        "This {verb} partition {} for one that starts: {}.",
+        plan.partition,
+        plan.contents
+    );
+    for note in &plan.notes {
+        print::out!("note: {note}");
+    }
+    show_problems("THIS IS NOT POSSIBLE:", &plan.problems);
+    Ok(())
 }
 
 fn show_verification(found: &FirmwareVerification, json: bool) -> Result<()> {

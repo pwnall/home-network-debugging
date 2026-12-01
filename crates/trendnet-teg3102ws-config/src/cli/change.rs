@@ -681,6 +681,9 @@ async fn restart(switch: &mut Switch, yes: bool, json: bool) -> Result<ExitCode>
         }
     }
     if !yes {
+        if let Some(why) = switch.why_not_restart().await? {
+            bail!("the switch must not be restarted now, and --yes would not change that: {why}");
+        }
         let what = "This restarts the switch, which cuts off everything at its ports for a minute or two. What \
                     was not saved to flash is lost";
         return unconfirmed(switch, what, json).await;

@@ -3,6 +3,7 @@
 //! Nothing of this was seen on a real switch. It is from the code of the web page, and from reading the firmware, and
 //! what the page would not survive has a knob: `docs/switch-analysis.md` has the details.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -119,19 +120,24 @@ fn find(data: &[u8], text: &[u8]) -> Option<usize> {
 
 /// Makes everything that is remembered older, as if it had been longer ago.
 pub fn make_older(memory: &mut FirmwareMemory, seconds: u64) {
-    let older = |unix_time: &mut u64| *unix_time -= seconds;
-    for record in memory.writing.iter_mut().chain(&mut memory.written) {
-        older(&mut record.when.unix_time);
-    }
-    if let Some(record) = &mut memory.activated {
-        older(&mut record.when.unix_time);
+    let writes = memory.writing.iter_mut().chain(&mut memory.written);
+    let said = memory.foreign.iter_mut().chain(&mut memory.left_over);
+    let events = writes
+        .map(|record| &mut record.event)
+        .chain(memory.activated.iter_mut().map(|record| &mut record.event))
+        .chain(memory.started.iter_mut().map(|record| &mut record.event))
+        .chain(said.map(|record| &mut record.event));
+    for event in events {
+        for moment in [Some(&mut event.when), event.last_look.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            moment.unix_time -= seconds;
+        }
     }
     if let Some(record) = &mut memory.verified {
-        older(&mut record.when.unix_time);
-        older(&mut record.first_unix_time);
-    }
-    if let Some(record) = &mut memory.started {
-        older(&mut record.when.unix_time);
+        record.when.unix_time -= seconds;
+        record.first_unix_time -= seconds;
     }
 }
 
@@ -177,6 +183,8 @@ pub struct Firmware {
     /// Whether the connection of an upload ended before it was cancelled.
     pub ended_uncancelled: bool,
     write: Option<Write>,
+    /// Whether an upload deleted what the write reads.
+    spoiled: bool,
     pub finish: bool,
     pub status: String,
 
@@ -219,6 +227,8 @@ pub struct Firmware {
     /// What takes how long once, after a file was checked: a path, whose question has to come after one for the partitions
     /// if it is another one.
     pub slow_look: Option<(&'static str, Duration)>,
+    /// What it says first when it is asked whether firmware is being written.
+    pub says_first: VecDeque<String>,
     /// Answers the question whether firmware is being written with an HTTP status.
     pub upgrade_status_fails: Option<u16>,
     /// A partition that does not start, so that the other one does. What is active stays. A guess.
@@ -252,6 +262,7 @@ impl Firmware {
             cancelled: false,
             ended_uncancelled: false,
             write: None,
+            spoiled: false,
             finish: false,
             status: "None".to_owned(),
             write_time: Duration::from_millis(150),
@@ -273,6 +284,7 @@ impl Firmware {
             does_not_tell: false,
             active_moves_at_check: false,
             slow_look: None,
+            says_first: VecDeque::new(),
             upgrade_status_fails: None,
             does_not_start: None,
             looked: false,
@@ -358,11 +370,15 @@ impl Firmware {
 
     fn finish_write(&mut self, status: &str) {
         let write = self.write.take().unwrap();
-        let (file, _) = self.staged.take().unwrap_or_default();
+        let (mut file, _) = self.staged.take().unwrap_or_default();
         self.status = status.to_owned();
         self.finish = true;
         if self.keeps_old {
             return;
+        }
+        // Erased, and nothing is written to it.
+        if std::mem::take(&mut self.spoiled) {
+            file.clear();
         }
         for &partition in &write.partitions {
             // The file that was uploaded is what is shown from now on, whatever is in the flash.
@@ -400,8 +416,11 @@ impl Firmware {
     }
 
     /// What is asked about writes.
-    pub fn show_upgrade(&self) -> Value {
-        json!({ "upgradeFinish": self.finish, "upgradeStatus": self.status })
+    pub fn show_upgrade(&mut self) -> Value {
+        let first = self.says_first.pop_front();
+        let finish = self.finish && first.is_none();
+        let status = first.unwrap_or_else(|| self.status.clone());
+        json!({ "upgradeFinish": finish, "upgradeStatus": status })
     }
 
     /// What is asked about uploads.
@@ -421,8 +440,10 @@ impl Firmware {
 
     /// A file arrived.
     pub fn upload(&mut self, parts: Option<Vec<Part>>) -> Value {
+        // The file that it is written from is deleted by that.
         if self.is_writing() {
             self.harm.push("an upload during a write".to_owned());
+            self.spoiled = true;
         }
         // What the program in the switch looks for.
         let file = parts.filter(|parts| parts.len() == 1 && parts[0].name == "file");

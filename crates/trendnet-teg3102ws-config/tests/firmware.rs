@@ -12,8 +12,8 @@ use support::firmware::{Ends, Part, Shown, make_older};
 use support::made_up::{self, Firmware, KERNEL_CREATED};
 use support::{FakeSwitch, SWITCH_MAC, State};
 use trendnet_teg3102ws_config::firmware::{
-    Checks, FirmwareMemory, Inspection, InstallOptions, Installed, OtherSwitch, PartitionId,
-    ProblemKind, WriteEnd, WriteRecord,
+    Checks, FirmwareMemory, FirmwareVerification, Inspection, InstallOptions, Installed,
+    OtherSwitch, PartitionId, ProblemKind, Watched, WriteEnd, WriteRecord,
 };
 use trendnet_teg3102ws_config::{
     Change, Consent, Error, PortId, Result, Store, Switch, Timing, health,
@@ -60,11 +60,14 @@ impl Bench {
             options: InstallOptions::default(),
             fresh: FirmwareMemory::default(),
         };
+        // As on the real ones, somebody set the clock.
+        bench.fake.state().set_clock(now());
         set_up(&mut bench.fake.state());
         let mut client = bench.client();
         client.save_to_flash(false).await.unwrap();
         client.restart(|_| {}).await.unwrap();
         bench.let_pass(UP);
+        client.firmware_status().await.unwrap();
         bench.fake.state().received.clear();
         bench.fresh = bench.memory();
         bench
@@ -72,20 +75,64 @@ impl Bench {
 
     /// As if so many seconds passed. The switch goes on running.
     fn let_pass(&self, seconds: u64) {
-        self.fake.state().uptime_base += seconds;
+        self.fake.state().let_pass(seconds);
         self.change_memory(|memory| make_older(memory, seconds));
+    }
+
+    /// Somebody pulls the plug, and the switch is up for a while then.
+    fn pull_plug(&self) {
+        self.fake.state().power_cycle();
+        self.let_pass(600);
     }
 
     /// What somebody does who sets the switch's clock back, if the uptime goes along.
     fn set_clock_back(&self, seconds: u64) {
         let mut state = self.fake.state();
-        state.set_clock(now() - seconds);
-        state.uptime_follows_clock = true;
-        state.clock_moved = -seconds.cast_signed();
+        if !state.uptime_follows_clock {
+            state.uptime_follows_clock = true;
+            state.clock_moved = 0;
+        }
+        let clock = state.clock();
+        state.set_clock(clock - seconds);
+    }
+
+    /// Somebody else writes a partition with the web page, and that ends well, as far as the switch tells.
+    fn write_elsewhere(&self, partition: u8, version: &str) {
+        let mut state = self.fake.state();
+        state.firmware.put(partition, Shown::version(version));
+        state.firmware.finish = true;
+        state.firmware.status = "Upgrade Finish".to_owned();
+    }
+
+    /// Somebody else begins to write a partition with the web page.
+    fn begin_elsewhere(&self, partition: u8) {
+        let mut state = self.fake.state();
+        let firmware = &mut state.firmware;
+        firmware.upload(Some(vec![Part {
+            name: "file".to_owned(),
+            file_name: "x".to_owned(),
+            kind: "x".to_owned(),
+            contents: self.firmware.imag(),
+        }]));
+        firmware.check();
+        let page =
+            json!({"upgradePartition": partition, "upgradeImageChecked": true, "reboot": false});
+        firmware.patch(&page).unwrap();
+        // What the page does is none of this tool's faults.
+        firmware.harm.clear();
     }
 
     fn client(&self) -> Switch {
         self.fake.client_in(self.directory.path())
+    }
+
+    /// The same for a configuration that calls the switch something else.
+    fn client_called(&self, key: &str) -> Switch {
+        let login = Some(FakeSwitch::login());
+        Switch::with_timing(key, self.fake.route(), login, Timing::for_tests())
+            .unwrap()
+            .allow_changes()
+            .with_store(Store::open(self.directory.path(), key).unwrap())
     }
 
     fn with_timing(&self, change: impl FnOnce(&mut Timing)) -> Switch {
@@ -107,25 +154,51 @@ impl Bench {
     }
 
     fn memory(&self) -> FirmwareMemory {
-        let memory = self.store().load().unwrap();
-        memory.firmware_of(SWITCH_MAC.parse().unwrap())
+        let mac = SWITCH_MAC.parse().unwrap();
+        self.store().firmware_of(mac).unwrap()
     }
 
     fn change_memory(&self, change: impl FnOnce(&mut FirmwareMemory)) {
         let mac = SWITCH_MAC.parse().unwrap();
-        self.store()
-            .update(|memory| change(memory.firmware.entry(mac).or_default()))
-            .unwrap();
+        self.store().update_firmware(mac, change).unwrap();
     }
 
     /// Makes this tool remember a write that may go on, as if its run was killed.
     fn remember_writing(&self, record: WriteRecord) {
         self.store()
-            .update(|memory| {
-                let memory = memory.firmware.entry(record.mac).or_default();
-                memory.writing = Some(record);
-            })
+            .update_firmware(record.mac, |memory| memory.writing = Some(record.clone()))
             .unwrap();
+    }
+
+    /// Begins an installation whose end is not seen.
+    async fn install_without_an_end(&self) {
+        self.fake.state().firmware.ends = Ends::Never;
+        let error = self
+            .with_timing(|timing| timing.write_limit = Duration::from_millis(500))
+            .install(&self.file(), &self.options, |_| Ok(()), pending(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::FirmwareWriting { .. }), "{error}");
+    }
+
+    /// Installs another version than the one that is written otherwise.
+    async fn install_newer(&self) -> Result<Installed> {
+        let newer = inspect(&Firmware::version("1.00.18"));
+        let mut client = self.client();
+        client
+            .install(&newer, &self.options, |_| Ok(()), pending(), |_| {})
+            .await
+    }
+
+    /// Looks whether all is good after a start.
+    #[track_caller]
+    fn looks_good(&self) -> impl Future<Output = FirmwareVerification> {
+        let mut client = self.client();
+        async move {
+            let found = client.verify_firmware(None, &[]).await.unwrap();
+            assert!(found.is_good(), "{:?}", found.problems);
+            found
+        }
     }
 
     /// What must never have happened.
@@ -166,13 +239,22 @@ impl Bench {
 
     /// Waits until the switch writes.
     async fn until_writing(&self) {
+        self.until(true).await;
+    }
+
+    /// Waits until the switch does not write any more.
+    async fn until_not_writing(&self) {
+        self.until(false).await;
+    }
+
+    async fn until(&self, writing: bool) {
         for _ in 0..2000 {
-            if self.fake.state().firmware.is_writing() {
+            if self.fake.state().firmware.is_writing() == writing {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        panic!("nothing is written");
+        panic!("it did not become so: {writing}");
     }
 }
 
@@ -275,6 +357,8 @@ async fn firmware_goes_to_the_partition_that_does_not_run() {
     assert_eq!(written.end, Some(WriteEnd::Good));
     assert_eq!(written.mac.to_string(), SWITCH_MAC);
     assert_eq!(Some(written.sha256), bench.file().imag_sha256);
+    // What runs is what the next installation has to leave alone, whatever else is known.
+    assert_eq!(memory.trusted.unwrap().partition, PartitionId::One);
     // It said when it cannot be stopped any more, before it was so.
     let point = said
         .iter()
@@ -967,14 +1051,7 @@ async fn all_is_refused(bench: &Bench) {
 #[tokio::test]
 async fn an_end_that_is_not_seen_stays_open() {
     let bench = Bench::new().await;
-    bench.fake.state().firmware.ends = Ends::Never;
-    let error = bench
-        .with_timing(|timing| timing.write_limit = Duration::from_millis(500))
-        .install(&bench.file(), &bench.options, |_| Ok(()), pending(), |_| {})
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::FirmwareWriting { .. }), "{error}");
-    assert!(error.to_string().contains("do not pull its plug"));
+    bench.install_without_an_end().await;
     assert!(bench.memory().writing.is_some());
     all_is_refused(&bench).await;
     // Nobody but the user can make it forget that, and that does not help if it is the same switch.
@@ -985,47 +1062,89 @@ async fn an_end_that_is_not_seen_stays_open() {
     let error = client.watch_write(ready(()), |_| {}).await.unwrap_err();
     assert!(matches!(error, Error::FirmwareWriting { .. }), "{error}");
     bench.fake.state().firmware.ends = Ends::Finishes;
-    let seen = client
-        .watch_write(pending(), |_| {})
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(seen.written);
+    let seen = client.watch_write(pending(), |_| {}).await.unwrap();
+    assert!(matches!(seen, Watched::Ended(installed) if installed.written));
     assert_eq!(bench.end(), WriteEnd::Good);
     assert_eq!(bench.memory().writing, None);
     assert_eq!(bench.sent(), INSTALLING);
     client.save_to_flash(false).await.unwrap();
-    assert!(
-        client
-            .watch_write(pending(), |_| {})
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let seen = client.watch_write(pending(), |_| {}).await.unwrap();
+    assert!(matches!(seen, Watched::Nothing { said: Some(said) } if said.contains("Finish")));
 }
 
 #[tokio::test]
 async fn a_write_is_over_after_a_restart() {
+    // The clock goes on, or from what was stored some time ago, also before the last start, or is lost.
+    for clock in [None, Some(50_000), Some(UP + 50_000), Some(800_000_000)] {
+        let bench = Bench::new().await;
+        bench.install_without_an_end().await;
+        bench.let_pass(2 * 3600);
+        bench.pull_plug();
+        if let Some(behind) = clock {
+            let mut state = bench.fake.state();
+            let clock = state.clock();
+            state.set_clock(clock - behind);
+        }
+        // While it says that it is at it, that counts more.
+        bench.fake.state().firmware.status = "Image Writing".to_owned();
+        let error = bench.client().restart(|_| {}).await.unwrap_err();
+        assert!(matches!(error, Error::FirmwareWriting { .. }), "{error}");
+        bench.fake.state().firmware.status = "None".to_owned();
+        let status = bench.client().firmware_status().await.unwrap();
+        assert_eq!(status.memory.writing, None, "{clock:?}");
+        let ports = [PortId::Physical(1)].into();
+        bench.client().clear_counters(&ports).await.unwrap();
+        let written = bench.memory().written.unwrap();
+        assert_eq!(written.end, Some(WriteEnd::Restarted));
+        assert!(written.event.restarted);
+    }
+}
+
+/// A clock that goes on from where it was at the last start looks like one that was set back.
+#[tokio::test]
+async fn a_restart_that_cannot_be_noticed_can_be_told() {
     let bench = Bench::new().await;
-    bench.fake.state().firmware.ends = Ends::Never;
-    bench
-        .with_timing(|timing| timing.write_limit = Duration::from_millis(300))
-        .install(&bench.file(), &bench.options, |_| Ok(()), pending(), |_| {})
-        .await
-        .unwrap_err();
-    // Somebody pulled the plug.
-    bench.fake.state().power_cycle();
-    // While it says that it is at it, that counts more.
-    bench.fake.state().firmware.status = "Image Writing".to_owned();
-    let error = bench.client().restart(|_| {}).await.unwrap_err();
+    bench.install_without_an_end().await;
+    let mut client = bench.client();
+    let error = client.trust(PartitionId::One).await.unwrap_err();
+    assert!(
+        problems(&error).join("; ").contains("did not restart"),
+        "{error}"
+    );
+    bench.let_pass(2 * 3600);
+    let start = {
+        let state = bench.fake.state();
+        state.clock() - state.uptime_base
+    };
+    bench.pull_plug();
+    {
+        let mut state = bench.fake.state();
+        state.set_clock(start + 600);
+        state.firmware.harm.clear();
+    }
+    let error = client.restart(|_| {}).await.unwrap_err();
     assert!(matches!(error, Error::FirmwareWriting { .. }), "{error}");
-    bench.fake.state().firmware.status = "None".to_owned();
-    let ports = [PortId::Physical(1)].into();
-    bench.client().clear_counters(&ports).await.unwrap();
-    let written = bench.memory().written.unwrap();
-    assert_eq!(written.end, Some(WriteEnd::Restarted));
-    assert!(written.restarted);
+    // Only what did start.
+    let error = client.trust(PartitionId::Two).await.unwrap_err();
+    assert!(
+        problems(&error)[0].contains("not the active one"),
+        "{error}"
+    );
+    let plan = client.plan_trust(PartitionId::One).await.unwrap();
+    assert!(plan.is_possible(), "{:?}", plan.problems);
+    assert!(bench.memory().writing.is_some());
+    client.trust(PartitionId::One).await.unwrap();
     assert_eq!(bench.memory().writing, None);
+    // What was being written is not good.
+    assert_eq!(bench.end(), WriteEnd::Restarted);
+    client.activate(PartitionId::Two, |_| {}).await.unwrap_err();
+    bench.fake.state().firmware.ends = Ends::Finishes;
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    let found = bench.looks_good().await;
+    assert_eq!(found.way_back, None);
+    bench.install().await.unwrap();
+    bench.unharmed();
 }
 
 /// As when the run was killed between noting what it does and doing it.
@@ -1048,8 +1167,8 @@ async fn a_write_is_waited_for_whatever_the_clocks_say() {
     for (ago, uptime) in [(7200, UP), (0, UP - 7200), (7200, 2 * UP)] {
         let bench = Bench::new().await;
         let mut record = some_record();
-        record.when.unix_time = now() - ago;
-        record.when.uptime_s = uptime;
+        record.event.when.unix_time = now() - ago;
+        record.event.when.uptime_s = uptime;
         bench.remember_writing(record);
         let mut client = bench.with_timing(|timing| timing.write_limit = Duration::from_secs(60));
         let watch = client.watch_write(pending(), |_| {});
@@ -1067,8 +1186,9 @@ async fn a_clock_that_is_set_back_does_not_end_a_write() {
     // Of a run that was killed.
     let bench = Bench::new().await;
     let mut record = some_record();
-    record.when.unix_time = now();
-    record.when.uptime_s = UP;
+    record.event.when.unix_time = now();
+    record.event.when.uptime_s = UP;
+    record.event.when.own_start = bench.client().system().await.unwrap().own_start;
     bench.remember_writing(record);
     for back in [50_000, 99_000, 200_000] {
         bench.set_clock_back(back);
@@ -1131,8 +1251,8 @@ async fn a_write_only_blocks_its_own_switch() {
     assert_eq!(status.memory, bench.fresh);
     bench.install().await.unwrap();
     // And the other one's is still open.
-    let memory = bench.store().load().unwrap();
-    assert_eq!(memory.firmware_of(mac).writing, Some(record));
+    let memory = bench.store().firmware_of(mac).unwrap();
+    assert_eq!(memory.writing, Some(record));
 }
 
 /// Some hours ago, for a write of which this switch knows nothing.
@@ -1151,15 +1271,13 @@ async fn switches_are_updated_one_after_the_other() {
     let others = tempfile::tempdir().unwrap();
     let store = Store::open(others.path(), "switch2").unwrap();
     let mac = support::OTHER_SWITCH_MAC.parse().unwrap();
-    let begin = |store: &Store| {
+    let change = |writing: Option<WriteRecord>| {
         store
-            .update(|memory| {
-                let memory = memory.firmware.entry(mac).or_default();
-                memory.writing = Some(some_record());
-            })
+            .update_firmware(mac, |memory| memory.writing = writing)
             .unwrap();
     };
-    begin(&store);
+    let begin = || change(Some(some_record()));
+    begin();
     bench.options.others = vec![OtherSwitch {
         key: "switch2".to_owned(),
         store: store.clone(),
@@ -1169,13 +1287,11 @@ async fn switches_are_updated_one_after_the_other() {
     assert!(problems(&error)[0].contains("switch2"), "{error}");
     assert!(untouched(&bench.fake.state()));
     // Another run began with that one while the file was uploaded here.
-    let write = store.load().unwrap();
-    assert!(!write.firmware.is_empty());
-    store.update(|memory| memory.firmware.clear()).unwrap();
+    change(None);
     let error = bench
         .install_until(pending(), |said| {
             if said.contains("check the file") {
-                begin(&store);
+                begin();
             }
         })
         .await
@@ -1417,27 +1533,13 @@ async fn a_switch_that_says_that_it_writes_is_not_restarted() {
 async fn a_write_of_somebody_else_after_one_of_this_tool_is_noticed() {
     let bench = Bench::new().await;
     bench.install().await.unwrap();
-    {
-        // A page with the same file, which suggests the active partition.
-        let mut state = bench.fake.state();
-        let firmware = &mut state.firmware;
-        firmware.write_time = Duration::from_secs(60);
-        firmware.upload(Some(vec![Part {
-            name: "file".to_owned(),
-            file_name: "x".to_owned(),
-            kind: "x".to_owned(),
-            contents: bench.firmware.imag(),
-        }]));
-        firmware.check();
-        let page = json!({"upgradePartition": 1, "upgradeImageChecked": true, "reboot": false});
-        firmware.patch(&page).unwrap();
-        // What the page does is none of this tool's faults.
-        firmware.harm.clear();
-        assert_eq!(
-            firmware.show_upgrade(),
-            json!({"upgradeFinish": true, "upgradeStatus": "Image Erasing"})
-        );
-    }
+    // A page with the same file, which suggests the active partition.
+    bench.fake.state().firmware.write_time = Duration::from_secs(60);
+    bench.begin_elsewhere(1);
+    assert_eq!(
+        bench.fake.state().firmware.show_upgrade(),
+        json!({"upgradeFinish": true, "upgradeStatus": "Image Erasing"})
+    );
     let mut client = bench.client();
     let error = client.restart(|_| {}).await.unwrap_err();
     assert!(matches!(error, Error::FirmwareBusy { .. }), "{error}");
@@ -1446,6 +1548,7 @@ async fn a_write_of_somebody_else_after_one_of_this_tool_is_noticed() {
     let error = client.activate(PartitionId::Two, |_| {}).await.unwrap_err();
     assert!(problems(&error)[0].contains("is writing"), "{error}");
     assert_eq!(bench.sent(), INSTALLING);
+    assert!(bench.memory().foreign.is_some() && bench.memory().trusted.is_none());
     bench.unharmed();
 }
 
@@ -1527,6 +1630,7 @@ async fn nothing_is_installed_before_a_start_was_seen() {
 #[tokio::test]
 async fn versions_that_somebody_else_wrote_show_nothing_before_a_start() {
     let bench = Bench::new().await;
+    bench.change_memory(|memory| *memory = FirmwareMemory::default());
     bench.fake.state().firmware.active = 2;
     bench.fake.state().power_cycle();
     {
@@ -1545,6 +1649,7 @@ async fn versions_that_somebody_else_wrote_show_nothing_before_a_start() {
         "{:?}",
         found.notes
     );
+    assert_eq!(bench.memory().trusted, None);
     let newer = inspect(&Firmware::version("1.00.18"));
     let mut client = bench.client();
     let plan = client.plan_install(&newer, &bench.options).await.unwrap();
@@ -1552,30 +1657,35 @@ async fn versions_that_somebody_else_wrote_show_nothing_before_a_start() {
     assert_eq!(plan.partition, None);
 }
 
-/// Whoever installs with the web page does not have to do without this tool from then on.
+/// Whoever installs with the web page does not have to do without this tool from then on. But nothing shows what starts.
 #[tokio::test]
-async fn a_version_that_somebody_else_installed_is_got_used_to() {
+async fn what_somebody_else_installed_has_to_be_told_to_start() {
     let bench = Bench::new().await;
     let mut client = bench.client();
-    client.activate(PartitionId::One, |_| {}).await.unwrap();
-    client.activate(PartitionId::Two, |_| {}).await.unwrap();
-    client.activate(PartitionId::One, |_| {}).await.unwrap();
-    {
-        let mut state = bench.fake.state();
-        for partition in [1, 2] {
-            state.firmware.put(partition, Shown::version("1.00.17"));
-        }
-        state.power_cycle();
-        state.uptime_base = 2 * 3600;
+    for partition in [1, 2] {
+        bench.write_elsewhere(partition, "1.00.17");
     }
-    let newer = inspect(&Firmware::version("1.00.18"));
-    let plan = client.plan_install(&newer, &bench.options).await.unwrap();
-    assert!(!plan.is_possible());
+    bench.pull_plug();
+    bench.let_pass(2 * 3600);
+    bench.install_newer().await.unwrap_err();
     client.restart(|_| {}).await.unwrap();
     bench.let_pass(2 * 3600);
-    let plan = client.plan_install(&newer, &bench.options).await.unwrap();
-    assert!(plan.is_possible(), "{:?}", plan.problems);
-    assert_eq!(plan.partition, Some(PartitionId::Two));
+    let error = bench.install_newer().await.unwrap_err();
+    let problems = problems(&error).join("; ");
+    assert!(
+        problems.contains("`firmware trust 1 --yes --i-know -s switch`"),
+        "{problems}"
+    );
+    let found = bench.looks_good().await;
+    assert_eq!(found.runs_from, None);
+    client.trust(PartitionId::One).await.unwrap();
+    // That is not a start.
+    bench.install_newer().await.unwrap_err();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    let installed = bench.install_newer().await.unwrap();
+    assert_eq!(installed.partition, PartitionId::Two);
+    bench.unharmed();
 }
 
 /// The one that is active can have been chosen while the switch was down.
@@ -1607,7 +1717,7 @@ async fn a_choice_is_not_forgotten_because_a_clock_was_set() {
     for back in [50_000, 99_000, 200_000] {
         bench.set_clock_back(back);
         bench.install().await.unwrap_err();
-        assert!(!bench.memory().activated.unwrap().restarted, "{back}");
+        assert!(!bench.memory().activated.unwrap().event.restarted, "{back}");
     }
     bench.unharmed();
     // This computer's, which was an hour behind.
@@ -1619,7 +1729,7 @@ async fn a_choice_is_not_forgotten_because_a_clock_was_set() {
     bench.install().await.unwrap_err();
     bench.change_memory(|memory| make_older(memory, 3600));
     bench.install().await.unwrap_err();
-    assert!(!bench.memory().activated.unwrap().restarted);
+    assert!(!bench.memory().activated.unwrap().event.restarted);
     bench.unharmed();
 }
 
@@ -1639,7 +1749,7 @@ async fn a_restart_that_was_only_a_clock_is_not_a_start() {
         .await;
     let memory = bench.memory();
     assert_eq!(memory.started, None);
-    assert!(!memory.activated.unwrap().restarted);
+    assert!(!memory.activated.unwrap().event.restarted);
     bench.install().await.unwrap_err();
     bench.unharmed();
 }
@@ -1687,6 +1797,12 @@ async fn a_partition_that_did_not_start_is_not_taken_for_the_one_that_runs() {
         problems.contains("`firmware activate 1 -s switch`"),
         "{problems}"
     );
+    // There is a way that needs nobody's word.
+    let error = client.trust(PartitionId::Two).await.unwrap_err();
+    assert!(
+        error.to_string().contains("partition 1 is known to start"),
+        "{error}"
+    );
     bench.unharmed();
     // After going back, it is known again.
     client.activate(PartitionId::One, |_| {}).await.unwrap();
@@ -1710,7 +1826,7 @@ async fn a_new_version_that_did_not_start_is_noticed() {
     bench.let_pass(4 * 86400);
     let found = client.verify_firmware(None, &[]).await.unwrap();
     assert!(
-        found.problems[0].contains("could not start from that one"),
+        found.problems[0].contains("was to start before, with the same contents, and did not"),
         "{:?}",
         found.problems
     );
@@ -1749,7 +1865,8 @@ async fn a_switch_of_which_both_partitions_changed_is_not_restarted() {
     assert!(error.to_string().contains("DO NOT RESTART"), "{error}");
     assert!(bench.client().restart(|_| {}).await.is_err());
     // Somebody pulled the plug nevertheless, and something started.
-    bench.fake.state().power_cycle();
+    bench.let_pass(3600);
+    bench.pull_plug();
     bench.client().restart(|_| {}).await.unwrap();
 }
 
@@ -1972,4 +2089,917 @@ async fn without_a_memory_nothing_is_written() {
     let all = problems(&error).join("; ");
     assert!(all.contains("no memory"), "{all}");
     assert!(untouched(&bench.fake.state()));
+}
+
+/// The page suggests to write the active one, and the switch says success whatever was written. It may start the other one
+/// then, and still call this one active.
+#[tokio::test]
+async fn a_write_by_somebody_else_ends_trust() {
+    for (is_new, said) in [
+        (false, "Upgrade Finish"),
+        (true, "Upgrade Finish"),
+        (true, "None"),
+    ] {
+        let bench = Bench::new().await;
+        if is_new {
+            bench.change_memory(|memory| *memory = FirmwareMemory::default());
+        }
+        bench.write_elsewhere(1, "1.00.16");
+        {
+            let mut state = bench.fake.state();
+            state.firmware.status = said.to_owned();
+            state.firmware.does_not_start = Some(1);
+        }
+        let mut client = bench.client();
+        let found = client.verify_firmware(None, &[]).await.unwrap();
+        assert!(
+            found.problems[0].contains("somebody else wrote"),
+            "{found:?}"
+        );
+        assert_eq!((found.runs_from, bench.memory().verified), (None, None));
+        assert_eq!(bench.memory().trusted, None);
+        let error = bench.install().await.unwrap_err();
+        assert!(
+            problems(&error)[0].contains("somebody else wrote"),
+            "{error}"
+        );
+        // As that says.
+        client.restart(|_| {}).await.unwrap();
+        {
+            let state = bench.fake.state();
+            assert_eq!((state.firmware.active, state.firmware.running), (1, 2));
+        }
+        bench.let_pass(2 * 3600);
+        let found = bench.looks_good().await;
+        assert_eq!(found.runs_from, None);
+        let error = bench.install().await.unwrap_err();
+        assert!(
+            problems(&error)[0].contains("not known to start"),
+            "{error}"
+        );
+        // One more start shows nothing, either.
+        client.restart(|_| {}).await.unwrap();
+        bench.let_pass(2 * 3600);
+        bench.install().await.unwrap_err();
+        bench.unharmed();
+    }
+    // Also if it is seen by a restart only.
+    let bench = Bench::new().await;
+    bench.write_elsewhere(1, "1.00.16");
+    bench.fake.state().firmware.does_not_start = Some(1);
+    bench.client().restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.install().await.unwrap_err();
+    bench.unharmed();
+    // That an upload was checked is no write. Nor is what this tool wrote itself.
+    let bench = Bench::new().await;
+    bench.fake.state().firmware.status = "Firmware Check Fail".to_owned();
+    bench.client().restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.install().await.unwrap();
+    bench.client().restart(|_| {}).await.unwrap();
+    assert_eq!(bench.memory().foreign, None);
+    assert!(bench.memory().trusted.is_some());
+}
+
+/// The next start may be from the partition that it was about.
+#[tokio::test]
+async fn a_write_by_somebody_else_that_failed_comes_before_any_restart() {
+    for again in [false, true] {
+        let bench = Bench::new().await;
+        {
+            let mut state = bench.fake.state();
+            state.firmware.status = "Image Write Fail".to_owned();
+            state.firmware.does_not_start = Some(1);
+        }
+        let mut client = bench.client();
+        let error = client.restart(|_| {}).await.unwrap_err();
+        assert!(problems(&error)[0].contains("did not end well"), "{error}");
+        let found = client.verify_firmware(None, &[]).await.unwrap();
+        assert!(found.problems[0].contains("Do not restart"), "{found:?}");
+        assert_eq!(found.status.obstacles().len(), 1);
+        bench.install().await.unwrap_err();
+        // Other things go on.
+        client.save_to_flash(false).await.unwrap();
+        // Also once nothing is said any more.
+        bench.fake.state().firmware.status = "None".to_owned();
+        client.restart(|_| {}).await.unwrap_err();
+        // Either it is written again, or somebody knows which one it is.
+        if again {
+            bench.write_elsewhere(1, "1.00.16");
+            bench.fake.state().firmware.does_not_start = None;
+        } else {
+            client.activate(PartitionId::Two, |_| {}).await.unwrap();
+        }
+        client.restart(|_| {}).await.unwrap();
+        bench.let_pass(2 * 3600);
+        bench.install().await.unwrap_err();
+        bench.looks_good().await;
+        bench.unharmed();
+    }
+}
+
+/// The plug was pulled, and its clock went on from where it was at the last start.
+#[tokio::test]
+async fn a_start_after_a_write_by_somebody_else_can_be_told() {
+    let bench = Bench::new().await;
+    let mut client = bench.client();
+    bench.fake.state().firmware.status = "Image Write Fail".to_owned();
+    let error = client.restart(|_| {}).await.unwrap_err();
+    assert!(!error.to_string().contains("firmware trust"), "{error}");
+    let start = {
+        let state = bench.fake.state();
+        state.clock() - state.uptime_base
+    };
+    bench.pull_plug();
+    bench.fake.state().set_clock(start + 600);
+    let error = client.restart(|_| {}).await.unwrap_err();
+    assert!(error.to_string().contains("`firmware trust 1 "), "{error}");
+    client.trust(PartitionId::One).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.install().await.unwrap();
+    bench.unharmed();
+}
+
+/// A version that was only in the partition that started is the proof that it does.
+#[tokio::test]
+async fn trust_comes_back_with_a_start_that_shows_itself() {
+    let bench = Bench::new().await;
+    bench.write_elsewhere(2, "1.00.17");
+    let mut client = bench.client();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(4 * 86400);
+    let found = bench.looks_good().await;
+    assert_eq!(found.runs_from, Some(PartitionId::One));
+    assert_eq!(bench.memory().foreign, None);
+    let installed = bench.install().await.unwrap();
+    assert_eq!(installed.partition, PartitionId::Two);
+    bench.unharmed();
+}
+
+/// Trust in one that has another version now says nothing about the one that is active.
+#[tokio::test]
+async fn old_trust_does_not_make_new_trust() {
+    // Somebody else installed the new version in one that does not start, and then in the other one.
+    let bench = Bench::new().await;
+    {
+        let mut state = bench.fake.state();
+        state.firmware.put(2, Shown::version("1.00.17"));
+        state.firmware.active = 2;
+        state.firmware.does_not_start = Some(2);
+        state.power_cycle();
+        state.firmware.put(1, Shown::version("1.00.17"));
+        state.power_cycle();
+        assert_eq!(state.firmware.running, 1);
+    }
+    bench.let_pass(2 * 3600);
+    bench.client().restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.install_newer().await.unwrap_err();
+    bench.unharmed();
+    // The same with this tool, if nobody saw that the new version started.
+    let mut bench = Bench::new().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(600);
+    bench.pull_plug();
+    bench.looks_good().await;
+    bench.let_pass(4 * 86400);
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(4 * 86400);
+    bench.options.same_version = true;
+    bench.install().await.unwrap();
+    assert_eq!(bench.memory().trusted.unwrap().partition, PartitionId::Two);
+    bench.unharmed();
+    bench.fake.state().firmware.does_not_start = Some(1);
+    client.activate(PartitionId::One, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    assert_eq!(bench.fake.state().firmware.running, 2);
+    bench.let_pass(2 * 3600);
+    bench.install_newer().await.unwrap_err();
+    bench.unharmed();
+}
+
+/// What was active when this tool was first used need not have started.
+#[tokio::test]
+async fn a_choice_before_any_start_makes_no_trust() {
+    let bench = Bench::new().await;
+    bench.change_memory(|memory| *memory = FirmwareMemory::default());
+    {
+        let mut state = bench.fake.state();
+        state.firmware.active = 2;
+        state.firmware.does_not_start = Some(2);
+    }
+    let mut client = bench.client();
+    client.activate(PartitionId::One, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    let error = bench.install().await.unwrap_err();
+    // It does not send anybody to the other one.
+    let text = problems(&error).join("; ");
+    assert!(text.contains("`firmware trust 1 "), "{text}");
+    assert!(!text.contains("firmware activate"), "{text}");
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.install().await.unwrap_err();
+    bench.unharmed();
+}
+
+/// However long ago it is then, and however little after the one that this tool made.
+#[tokio::test]
+async fn another_start_stays_another_one() {
+    for (between, chosen) in [(0, false), (600, false), (180, true), (3000, true)] {
+        let bench = Bench::new().await;
+        bench.client().restart(|_| {}).await.unwrap();
+        // It takes some time before it answers.
+        bench.let_pass(82 + between);
+        {
+            let mut state = bench.fake.state();
+            if chosen {
+                state.firmware.active = 2;
+            } else {
+                state.firmware.does_not_start = Some(1);
+            }
+            state.power_cycle();
+            assert_eq!(state.firmware.running, 2);
+            state.firmware.active = 1;
+        }
+        for days in [1, 29, 70, 260] {
+            bench.let_pass(days * 86400);
+            let error = bench.install().await.unwrap_err();
+            let text = problems(&error).join("; ");
+            assert!(text.contains("did not make the last start"), "{text}");
+        }
+        bench.unharmed();
+    }
+    // Nobody looked for long, so that the clocks may be apart.
+    let bench = Bench::new().await;
+    bench.let_pass(400 * 86400);
+    bench.fake.state().let_pass(300);
+    bench.install().await.unwrap_err();
+    bench.client().restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.install().await.unwrap();
+    bench.unharmed();
+}
+
+/// What is remembered is about the switch, whatever it is called, and whatever becomes of what is remembered otherwise.
+#[tokio::test]
+async fn another_name_does_not_make_anything_forgotten() {
+    let key = "switch2";
+    // A partition that was not written well is not started.
+    let bench = Bench::new().await;
+    {
+        let mut state = bench.fake.state();
+        state.firmware.ends = Ends::FinishesAs("Image Write Fail");
+        state.firmware.moves_active = true;
+    }
+    bench.install().await.unwrap_err();
+    for mut client in [bench.client(), bench.client_called(key)] {
+        let error = client.restart(|_| {}).await.unwrap_err();
+        assert!(problems(&error)[0].contains("did not end well"), "{error}");
+        let error = client.activate(PartitionId::Two, |_| {}).await.unwrap_err();
+        assert!(problems(&error)[0].contains("did not end well"), "{error}");
+    }
+    // One that is not known to start is not trusted.
+    let bench = Bench::new().await;
+    bench.fake.state().firmware.does_not_start = Some(2);
+    let mut client = bench.client();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.install().await.unwrap_err();
+    let mut other = bench.client_called(key);
+    other.save_unverified_to_flash(false).await.unwrap();
+    other.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    let file = bench.file();
+    other
+        .install(&file, &bench.options, |_| Ok(()), pending(), |_| {})
+        .await
+        .unwrap_err();
+    bench.unharmed();
+    // An open write is one, also after a crash of this computer that damaged the other file, and what was done about it.
+    let bench = Bench::new().await;
+    bench.install_without_an_end().await;
+    std::fs::write(bench.store().path(), "").unwrap();
+    let ports = [PortId::Physical(1)].into();
+    let error = bench.client().clear_counters(&ports).await.unwrap_err();
+    assert!(matches!(error, Error::Damaged { .. }), "{error}");
+    bench.client().forget_mac().unwrap();
+    for mut client in [bench.client(), bench.client_called(key)] {
+        let error = client.clear_counters(&ports).await.unwrap_err();
+        assert!(matches!(error, Error::FirmwareWriting { .. }), "{error}");
+    }
+    assert!(bench.memory().writing.is_some());
+}
+
+/// It may have had an open write in it.
+#[tokio::test]
+async fn a_firmware_memory_that_is_damaged_stops_everything_until_somebody_says_what_starts() {
+    let bench = Bench::new().await;
+    let path = bench.store().firmware_path(SWITCH_MAC.parse().unwrap());
+    std::fs::write(&path, "").unwrap();
+    let mut client = bench.client();
+    let change = Change::parse("system", &["systemContact=x"]).unwrap();
+    let plan = client.plan(&change, Consent::default()).await.unwrap();
+    for error in [
+        client.restart(|_| {}).await.map(drop),
+        client.save_to_flash(false).await.map(drop),
+        client.apply(&plan, pending(), |_| {}).await.map(drop),
+        client.activate(PartitionId::Two, |_| {}).await.map(drop),
+        client.ping("192.0.2.1").await.map(drop),
+        bench.install().await.map(drop),
+        client
+            .forget_mac()
+            .and(bench.client().restart(|_| {}).await.map(drop)),
+    ] {
+        let error = error.unwrap_err();
+        assert!(matches!(error, Error::FirmwareDamaged { .. }), "{error}");
+        assert!(error.to_string().contains("firmware trust"), "{error}");
+    }
+    assert!(untouched(&bench.fake.state()));
+    client.system().await.unwrap();
+    bench.fake.state().firmware.status = "Image Writing".to_owned();
+    client.trust(PartitionId::One).await.unwrap_err();
+    bench.fake.state().firmware.status = "None".to_owned();
+    client.trust(PartitionId::One).await.unwrap();
+    client.save_to_flash(false).await.unwrap();
+    bench.install().await.unwrap_err();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.install().await.unwrap();
+    bench.unharmed();
+}
+
+/// There has to be a way on after the worst that is survived, also if nothing shows the start.
+#[tokio::test]
+async fn a_switch_that_started_after_all_can_be_restarted() {
+    let bench = Bench::new().await;
+    bench.fake.state().firmware.writes_both = true;
+    bench.install().await.unwrap_err();
+    let mut client = bench.client();
+    // Not before it did.
+    let error = client.trust(PartitionId::One).await.unwrap_err();
+    assert!(problems(&error)[0].contains("did not restart"), "{error}");
+    let why = client.why_not_restart().await.unwrap().unwrap();
+    assert!(!why.contains("firmware trust"), "{why}");
+    let start = {
+        let state = bench.fake.state();
+        state.clock() - state.uptime_base
+    };
+    bench.fake.state().firmware.writes_both = false;
+    // Somebody wrote both with the web page, and pulled the plug. Its clock went back to where it was at the last start.
+    for partition in [1, 2] {
+        bench.write_elsewhere(partition, "1.00.17");
+    }
+    bench.let_pass(3600);
+    bench.pull_plug();
+    bench.fake.state().set_clock(start + 600);
+    let why = client.why_not_restart().await.unwrap().unwrap();
+    assert!(
+        why.contains("`firmware trust 1 --yes --i-know -s switch`"),
+        "{why}"
+    );
+    client.restart(|_| {}).await.unwrap_err();
+    client.trust(PartitionId::One).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.looks_good().await;
+    client.save_to_flash(false).await.unwrap();
+    let installed = bench.install_newer().await.unwrap();
+    assert_eq!(installed.partition, PartitionId::Two);
+    // The power cut counts as a start if its clock shows it.
+    let bench = Bench::new().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    bench.let_pass(3600);
+    bench.pull_plug();
+    bench.looks_good().await;
+    client.save_to_flash(false).await.unwrap();
+}
+
+/// The only proof that there is, if it speaks against one.
+#[tokio::test]
+async fn a_partition_that_did_not_start_is_remembered() {
+    let bench = Bench::new().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    bench.fake.state().firmware.does_not_start = Some(2);
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    // Not once more.
+    let error = client.restart(|_| {}).await.unwrap_err();
+    assert!(problems(&error)[0].contains("and did not"), "{error}");
+    assert!(
+        problems(&error)[0].contains("firmware activate 1"),
+        "{error}"
+    );
+    client.activate(PartitionId::One, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    let found = bench.looks_good().await;
+    assert_eq!(
+        (found.runs_from, found.way_back),
+        (Some(PartitionId::One), None)
+    );
+    let error = client.activate(PartitionId::Two, |_| {}).await.unwrap_err();
+    assert!(problems(&error)[0].contains("and did not"), "{error}");
+    // It can be written again at once, as it is no way back, and that is something else.
+    bench.install().await.unwrap();
+    bench.fake.state().firmware.does_not_start = None;
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    let found = bench.looks_good().await;
+    assert_eq!(found.runs_from, Some(PartitionId::Two));
+    bench.unharmed();
+}
+
+/// A run can stand still for longer than the switch was up, as with a computer that sleeps.
+#[tokio::test]
+async fn a_start_during_a_long_pause_is_noticed() {
+    for before_check in [false, true] {
+        let bench = Bench::new().await;
+        // Restarted by this tool some time ago.
+        bench.client().restart(|_| {}).await.unwrap();
+        bench.let_pass(4000);
+        let pause = || {
+            {
+                let mut state = bench.fake.state();
+                state.firmware.does_not_start = Some(1);
+                state.power_cycle();
+            }
+            bench.let_pass(5000);
+        };
+        let error = bench
+            .client()
+            .install(
+                &bench.file(),
+                &bench.options,
+                |_| {
+                    if !before_check {
+                        pause();
+                    }
+                    Ok(())
+                },
+                pending(),
+                |said| {
+                    if before_check && said.contains("check the file") {
+                        pause();
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::FirmwareNotWritten { .. }), "{error}");
+        let uploads = bench.fake.state().firmware.uploads.len();
+        assert_eq!(uploads, usize::from(before_check));
+        bench.unharmed();
+        assert_eq!(bench.memory().writing, None);
+    }
+}
+
+/// An upload deletes what a write reads, and the partition that is written then has nothing.
+#[tokio::test]
+async fn nothing_is_uploaded_while_somebody_else_writes() {
+    let bench = Bench::new().await;
+    bench.fake.state().firmware.write_time = Duration::from_secs(60);
+    let begin = |_: &_| {
+        bench.begin_elsewhere(1);
+        // It is not held any more, so nothing is said about uploads.
+        bench.fake.state().firmware.hold = Duration::ZERO;
+        Ok(())
+    };
+    let error = bench
+        .client()
+        .install(&bench.file(), &bench.options, begin, pending(), |_| {})
+        .await
+        .unwrap_err();
+    let Error::FirmwareNotWritten { left, .. } = &error else {
+        panic!("{error}");
+    };
+    assert!(left.contains("SOMEBODY ELSE IS WRITING"), "{left}");
+    assert!(left.contains("Do not restart"), "{left}");
+    // Nothing is cancelled, either.
+    assert_eq!(bench.sent(), INSTALLING[..1]);
+    bench.unharmed();
+    bench.fake.state().firmware.write_time = Duration::ZERO;
+    bench.until_not_writing().await;
+    let shown = bench.fake.state().firmware.shown[0].clone();
+    assert_eq!(shown.version, "IMG-1.00.17");
+    // While it is uploading something, or holds it.
+    let bench = Bench::new().await;
+    let upload = |_: &_| {
+        bench.fake.state().firmware.uploading = Some(5);
+        Ok(())
+    };
+    let error = bench
+        .client()
+        .install(&bench.file(), &bench.options, upload, pending(), |_| {})
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("is being uploaded"), "{error}");
+    assert_eq!(bench.sent(), INSTALLING[..1]);
+    // After the upload, it is still not told anything.
+    let bench = Bench::new().await;
+    bench.fake.state().firmware.write_time = Duration::from_secs(60);
+    let error = bench
+        .install_until(pending(), |said| {
+            if said.contains("check the file") {
+                bench.begin_elsewhere(1);
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("SOMEBODY ELSE IS WRITING"),
+        "{error}"
+    );
+    assert!(!bench.sent().iter().any(|line| line.contains("cancel")));
+}
+
+/// Before that, all was good with another choice.
+#[tokio::test]
+async fn a_look_that_began_before_a_choice_does_not_count() {
+    let bench = Bench::new().await;
+    bench.install().await.unwrap();
+    bench.client().restart(|_| {}).await.unwrap();
+    let (mut verifier, mut activator) = (bench.client(), bench.client());
+    let (found, activated) = tokio::join!(
+        verifier.verify_firmware(None, &[]),
+        activator.activate(PartitionId::Two, |_| {})
+    );
+    activated.unwrap();
+    let found = found.unwrap();
+    assert!(!found.is_good());
+    assert!(found.problems[0].contains("while this looked"), "{found:?}");
+    assert_eq!(bench.memory().verified, None);
+    let mut client = bench.client();
+    client.restart(|_| {}).await.unwrap();
+    bench
+        .fake
+        .state()
+        .set("/system/settings", "", "systemContact", json!("lost"));
+    let error = client.save_to_flash(false).await.unwrap_err();
+    assert!(matches!(error, Error::FirmwareUnverified { .. }), "{error}");
+}
+
+/// With the web page, or another computer.
+#[tokio::test]
+async fn the_end_of_a_write_by_somebody_else_is_waited_for() {
+    let bench = Bench::new().await;
+    bench.fake.state().firmware.write_time = Duration::from_secs(60);
+    bench.begin_elsewhere(2);
+    let mut client = bench.client();
+    let error = client.watch_write(ready(()), |_| {}).await.unwrap_err();
+    assert!(matches!(error, Error::FirmwareBusy { .. }), "{error}");
+    let mut said = Vec::new();
+    let seen = client
+        .watch_write(pending(), |text| {
+            said.push(text.to_owned());
+            bench.fake.state().firmware.write_time = Duration::ZERO;
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&seen, Watched::OthersEnded { said } if said.contains("Upgrade Finish")),
+        "{seen:?}"
+    );
+    assert!(said[0].contains("is writing firmware"), "{said:?}");
+    assert!(!bench.fake.state().firmware.is_writing());
+    // What it was is not known.
+    assert!(bench.memory().foreign.is_some() && bench.memory().trusted.is_none());
+    let seen = client.watch_write(pending(), |_| {}).await.unwrap();
+    assert!(matches!(seen, Watched::Nothing { .. }));
+    // It does not say so for a moment, between two parts of it.
+    let bench = Bench::new().await;
+    {
+        let mut state = bench.fake.state();
+        state.firmware.status = "Upgrade Finish".to_owned();
+        state.firmware.finish = true;
+        let says = ["Image Erasing", "None", "None", "Image Writing", "None"];
+        state.firmware.says_first = says.map(str::to_owned).into();
+    }
+    let seen = bench.client().watch_write(pending(), |_| {}).await.unwrap();
+    assert!(
+        matches!(&seen, Watched::OthersEnded { said } if said.contains("Upgrade Finish")),
+        "{seen:?}"
+    );
+    // A switch that does not answer for a while may be at it.
+    let bench = Bench::new().await;
+    bench.fake.state().firmware.status = "Image Writing".to_owned();
+    let mut client = bench.with_timing(|timing| timing.write_limit = Duration::from_millis(300));
+    let silent = tokio::sync::Notify::new();
+    let watch = client.watch_write(pending(), |said| {
+        if said.contains("Image Writing") {
+            bench.fake.state().failing_reads = u32::MAX;
+            silent.notify_one();
+        }
+    });
+    let silence = async {
+        silent.notified().await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let mut state = bench.fake.state();
+        state.failing_reads = 0;
+        state.firmware.status = "None".to_owned();
+    };
+    let (seen, ()) = tokio::join!(watch, silence);
+    assert!(matches!(seen.unwrap(), Watched::OthersEnded { .. }));
+}
+
+/// What is left of an upload may never go away, and neither does what a switch says that has other words.
+#[tokio::test]
+async fn what_the_switch_says_for_ever_means_nothing() {
+    for said in ["Firmware Check", "Downloading", "Idle", ""] {
+        let bench = Bench::new().await;
+        bench.fake.state().firmware.status = said.to_owned();
+        let mut client = bench.client();
+        for error in [
+            client.restart(|_| {}).await.map(drop),
+            client.save_to_flash(false).await.map(drop),
+            client.activate(PartitionId::Two, |_| {}).await.map(drop),
+        ] {
+            let error = error.unwrap_err();
+            let told = match &error {
+                Error::FirmwareBusy { .. } => {
+                    error.to_string().contains("`firmware watch -s switch`")
+                }
+                other => problems(other)[0].contains("is writing firmware"),
+            };
+            assert!(told, "{error}");
+        }
+        assert!(untouched(&bench.fake.state()));
+        let mut watcher = bench.with_timing(|timing| {
+            timing.write_limit = Duration::from_millis(300);
+        });
+        let seen = watcher.watch_write(pending(), |_| {}).await.unwrap();
+        assert!(matches!(seen, Watched::LeftOver { .. }), "{seen:?}");
+        // At once from then on.
+        let seen = client.watch_write(pending(), |_| {}).await.unwrap();
+        assert!(matches!(seen, Watched::LeftOver { .. }), "{seen:?}");
+        client.save_to_flash(false).await.unwrap();
+        client.activate(PartitionId::Two, |_| {}).await.unwrap();
+        // But not for something else that it says, or after that.
+        bench.fake.state().firmware.status = "Image Writing".to_owned();
+        client.restart(|_| {}).await.unwrap_err();
+        bench.fake.state().firmware.status = said.to_owned();
+        client.restart(|_| {}).await.unwrap_err();
+        watcher.watch_write(pending(), |_| {}).await.unwrap();
+        client.restart(|_| {}).await.unwrap();
+        bench.unharmed();
+        // A restart ends that as well.
+        bench.let_pass(600);
+        bench.fake.state().firmware.status = said.to_owned();
+        client.restart(|_| {}).await.unwrap_err();
+    }
+    // One that fails to answer the question, as new firmware may.
+    let bench = Bench::new().await;
+    bench.fake.state().firmware.upgrade_status_fails = Some(500);
+    let mut client = bench.with_timing(|timing| timing.write_limit = Duration::from_millis(500));
+    client.restart(|_| {}).await.unwrap_err();
+    let seen = client.watch_write(pending(), |_| {}).await.unwrap();
+    assert!(matches!(seen, Watched::LeftOver { .. }), "{seen:?}");
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+}
+
+/// What the switch has after an upload that was only tried has to be told.
+#[tokio::test]
+async fn a_trial_that_leaves_something_is_a_failure() {
+    let mut bench = Bench::new().await;
+    bench.options.upload_only = true;
+    bench.fake.state().firmware.keeps_files = true;
+    let error = bench.install().await.unwrap_err();
+    let Error::FirmwareNotWritten { left, .. } = &error else {
+        panic!("{error}");
+    };
+    assert!(left.contains("MAY STILL HAVE THE FILE"), "{left}");
+    // The way on that it names is one.
+    let bench = Bench::new().await;
+    let error = bench
+        .install_until(pending(), |said| {
+            if said.contains("having the switch check") {
+                bench.fake.state().firmware.status = "Firmware Check".to_owned();
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("`firmware watch -s switch`"),
+        "{error}"
+    );
+    assert!(
+        bench
+            .sent()
+            .last()
+            .unwrap()
+            .contains("cancel_upgrade_prepare")
+    );
+    let mut client = bench.with_timing(|timing| timing.write_limit = Duration::from_millis(300));
+    client.restart(|_| {}).await.unwrap_err();
+    client.watch_write(pending(), |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(2 * 3600);
+    bench.install().await.unwrap();
+    bench.unharmed();
+}
+
+/// Somebody looks again, and did not see what was said before.
+#[tokio::test]
+async fn nothing_advises_what_may_be_the_end() {
+    type Knob = fn(&mut State);
+    let knobs: [(&str, Knob); 3] = [
+        ("neither", |s| s.firmware.writes_both = true),
+        ("does not say which partition", |s| s.firmware.active = 0),
+        ("did not end well", |s| {
+            s.firmware.ends = Ends::FinishesAs("None");
+            s.firmware.moves_active = true;
+        }),
+    ];
+    for (index, (text, knob)) in knobs.into_iter().enumerate() {
+        let bench = Bench::new().await;
+        if index != 1 {
+            knob(&mut bench.fake.state());
+        }
+        bench.install().await.ok();
+        if index == 1 {
+            knob(&mut bench.fake.state());
+        }
+        let mut client = bench.client();
+        let refusal = client.restart(|_| {}).await.unwrap_err();
+        assert!(problems(&refusal)[0].contains(text), "{refusal}");
+        let found = client.verify_firmware(None, &[]).await.unwrap();
+        assert!(!found.is_good());
+        let plan = client
+            .plan_install(&bench.file(), &bench.options)
+            .await
+            .unwrap();
+        let facts = client.facts(&[]).await.unwrap();
+        let findings = health::judge(&facts);
+        let told = findings
+            .iter()
+            .filter(|finding| finding.area == "firmware")
+            .filter(|finding| finding.severity != health::Severity::Good)
+            .map(|finding| (finding.severity, finding.text.clone()));
+        let [(severity, finding)] = &told.collect::<Vec<_>>()[..] else {
+            panic!("{findings:?}");
+        };
+        assert_eq!(*severity, health::Severity::Problem);
+        assert!(finding.contains(text), "{finding}");
+        let obstacles = found.status.obstacles();
+        assert_eq!(obstacles.len(), 1, "{obstacles:?}");
+        for said in [
+            obstacles[0].text.clone(),
+            found.problems.join("; "),
+            plan.problems
+                .iter()
+                .map(ToString::to_string)
+                .collect::<String>(),
+            finding.clone(),
+            client.why_not_restart().await.unwrap().unwrap(),
+        ] {
+            assert!(said.contains(text), "{said}");
+            for advice in [
+                "`restart --yes",
+                "Restart it first",
+                "Restart the switch first",
+            ] {
+                assert!(!said.contains(advice), "{said}");
+            }
+        }
+        // Where there is a way back, it is one that works.
+        assert_eq!(found.way_back.is_some(), index == 2, "{found:?}");
+        if let Some(way_back) = found.way_back {
+            client.activate(way_back, |_| {}).await.unwrap();
+            client.restart(|_| {}).await.unwrap();
+        }
+    }
+}
+
+/// New firmware may answer otherwise than the one that the tool was written for, and has to be left then.
+#[tokio::test]
+async fn the_way_back_is_one() {
+    type Knob = fn(&mut State);
+    let knobs: [Knob; 4] = [
+        |s| {
+            s.firmware.upgrade_status_fails = Some(404);
+            s.firmware.does_not_tell = true;
+        },
+        |s| s.firmware.does_not_tell = true,
+        |s| {
+            s.odd_names
+                .insert("/system/firmware/upgrade_status".to_owned());
+        },
+        |_| {},
+    ];
+    for (index, knob) in knobs.into_iter().enumerate() {
+        let bench = Bench::new().await;
+        let mut client = bench.client();
+        bench.install().await.unwrap();
+        client.activate(PartitionId::Two, |_| {}).await.unwrap();
+        client.restart(|_| {}).await.unwrap();
+        knob(&mut bench.fake.state());
+        let found = bench.looks_good().await;
+        assert_eq!(found.way_back, Some(PartitionId::One), "{index}");
+        let warned = found
+            .notes
+            .iter()
+            .any(|note| note.contains("does not know"));
+        assert_eq!(warned, index < 3, "{:?}", found.notes);
+        client.save_to_flash(false).await.unwrap();
+        // Nothing more is installed by it.
+        bench.let_pass(4 * 86400);
+        assert_eq!(bench.install_newer().await.is_err(), index < 3);
+        if index == 3 {
+            continue;
+        }
+        client.activate(PartitionId::One, |_| {}).await.unwrap();
+        client.restart(|_| {}).await.unwrap();
+        assert_eq!(bench.fake.state().firmware.version, "v1.00.16");
+        bench.unharmed();
+    }
+    // If there is none, all is not good.
+    let bench = Bench::new().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.fake.state().firmware.upgrade_status_fails = Some(500);
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert!(!found.is_good());
+    assert_eq!((found.way_back, bench.memory().verified), (None, None));
+}
+
+/// The only thing that is known to crash the switch.
+#[tokio::test]
+async fn a_cable_test_is_a_restart() {
+    let bench = Bench::new().await;
+    bench.fake.state().cable_test_crashes = true;
+    let mut client = bench.client();
+    let port = PortId::Physical(3);
+    bench.fake.state().firmware.status = "Image Writing".to_owned();
+    let error = client.cable_test(port, false).await.unwrap_err();
+    assert!(matches!(error, Error::FirmwareBusy { .. }), "{error}");
+    assert!(untouched(&bench.fake.state()));
+    bench.fake.state().firmware.status = "None".to_owned();
+    let error = client.cable_test(port, false).await.unwrap_err();
+    assert!(matches!(error, Error::Restarted { .. }), "{error}");
+    let bench = Bench::new().await;
+    bench.fake.state().firmware.writes_both = true;
+    bench.install().await.unwrap_err();
+    bench.fake.state().cable_test_crashes = true;
+    let error = bench.client().cable_test(port, false).await.unwrap_err();
+    assert!(problems(&error)[0].contains("neither"), "{error}");
+    assert_eq!(bench.sent(), INSTALLING);
+}
+
+/// Everything that has nothing to do with firmware, on a switch about whose firmware a lot is remembered.
+#[tokio::test]
+async fn ordinary_commands_go_on_working() {
+    let bench = Bench::new().await;
+    let mut client = bench.client();
+    let change = async |client: &mut Switch, contact: &str| {
+        let set = format!("systemContact={contact}");
+        let change = Change::parse("system", &[&set]).unwrap();
+        let plan = client.plan(&change, Consent::default()).await.unwrap();
+        client.apply(&plan, pending(), |_| {}).await.unwrap();
+        client.save_to_flash(false).await.unwrap();
+        let ports = [PortId::Physical(1)].into();
+        client.clear_counters(&ports).await.unwrap();
+        client.ping("192.0.2.1").await.unwrap();
+        client.backup().await.unwrap();
+        let facts = client.facts(&[]).await.unwrap();
+        assert!(facts.unread.is_empty(), "{:?}", facts.unread);
+        assert_eq!(facts.no_restart, None);
+    };
+    change(&mut client, "a").await;
+    bench.install().await.unwrap();
+    change(&mut client, "b").await;
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    change(&mut client, "c").await;
+    client.restart(|_| {}).await.unwrap();
+    bench.looks_good().await;
+    change(&mut client, "d").await;
+    client.restart(|_| {}).await.unwrap();
+    // The next one, with what was before known to be good.
+    bench.let_pass(4 * 86400);
+    bench.looks_good().await;
+    let installed = bench.install_newer().await.unwrap();
+    assert_eq!(installed.partition, PartitionId::One);
+    change(&mut client, "e").await;
+    bench.unharmed();
+    // After somebody else's, and one that nobody saw start.
+    bench.write_elsewhere(1, "1.00.18");
+    bench.let_pass(3600);
+    bench.pull_plug();
+    let error = client.save_to_flash(false).await.unwrap_err();
+    assert!(matches!(error, Error::FirmwareUnverified { .. }), "{error}");
+    bench.looks_good().await;
+    change(&mut client, "f").await;
+    client.restart(|_| {}).await.unwrap();
 }

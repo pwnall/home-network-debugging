@@ -21,17 +21,17 @@ mod zip;
 #[path = "../../tests/support/made_up.rs"]
 mod made_up;
 
-pub use activate::{Activated, ActivationPlan, FirmwareVerification};
+pub use activate::{Activated, ActivationPlan, FirmwareVerification, TrustPlan};
 pub(crate) use image::MAGIC;
 pub use image::{Contents, FILE_LIMIT, Header, Kernel, Member, Model};
 pub use inspect::{Checks, Inspection, ReleaseHistory};
-pub use install::{FirmwareBackup, InstallOptions, InstallPlan, Installed, OtherSwitch};
+pub use install::{FirmwareBackup, InstallOptions, InstallPlan, Installed, OtherSwitch, Watched};
 pub use memory::{
-    ActivationRecord, FirmwareMemory, Moment, StartRecord, TrustedPartition, VerificationRecord,
-    WriteEnd, WriteRecord,
+    ActivationRecord, Event, FirmwareMemory, Image, Moment, SaidRecord, StartRecord,
+    VerificationRecord, WriteEnd, WriteRecord,
 };
 pub use partition::{NotAPartition, Partition, PartitionId, Partitions};
 pub use problem::{Problem, ProblemKind};
 pub(crate) use state::command_for;
-pub use state::{FirmwareStatus, UpgradeStatus, UploadStatus};
+pub use state::{FirmwareStatus, Told, UpgradeStatus, UploadStatus};
 pub use version::{NotAVersion, Version};

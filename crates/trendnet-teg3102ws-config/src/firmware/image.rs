@@ -120,19 +120,16 @@ const SCRIPTS: [(&str, &str); 4] = [
 /// What lines of scripts have that are about the boot loader (`mtd0`) or its variables (`mtd1`).
 const BOOT_WORDS: [&str; 6] = ["mtd0", "mtd1", "mtdblock", "u-boot", "uboot", "fw_set"];
 
-/// The SHA-256 of the lines of that kind in the scripts of version 1.00.16.
-const BOOT_LINES: [&str; 11] = [
-    "f257f768266e48ae1a96ce7fd153df9e22a5b5f809fbc93dd4683530d26d1feb",
-    "a02adb20d7a66532f146e2501adc681a2fa552eaa3b581dba83bdd89d24692be",
-    "efbb9f2454741be6224f3969125a0c0f4505c66022957f0c46d6abb63f6b13a0",
-    "e91c0ac5ce19b8c4fd804b549d6eb395b1c8839a792263ad9a883840dd53c4f8",
-    "2727ed41954c29f6a018c03286a1cc2a94d8d84118e7d61f7a2988748632f338",
-    "f0c925c1ac816983bdb589b89a2f3638adaaa8b86baffd56709b90ed619cd5f7",
-    "250ae3967271f0b3385dbb023d5483d0f959d8899cc85b2336f3764b6272889d",
-    "be85a74eb03b0fbd2e3241cfd1d35271e7f2f646b82234a6afab2a6255419aa3",
-    "9c0eaf3627bc0cdcee0ac6a59063558c1df5f22daafb5b9298bde7676a70b4f3",
-    "e77bd5f1d7ea4c66d2cae187460825d9ae8aa7ac21af258f9cadd4fd9df4db7e",
-    "6a79b4a41a3bbec61eeed061d7f7b4ce6018926c01cf93d8f5ec5b443bc85ac9",
+/// The first and the last line of what a script does with a boot loader in the file. The conditions are in between.
+const BOOT_BEGIN: &str = "boot_name=";
+const BOOT_END: &str = "fi";
+
+/// The SHA-256 of that, in three of the scripts of version 1.00.16. It is the same in all versions that TRENDnet offers for
+/// this model. The fourth script has nothing about boot loaders, and neither has the rest of these.
+const BOOT_BLOCKS: [&str; 3] = [
+    "d902428fd9fbbd69f54590cca2a878144d6ca8f6421e2cf94f207da94413912d",
+    "832ca406b32666094006f87fc0f4737ec7ca888fe60c09401842827818c47d57",
+    "196be2a9b2e0e94654b702ffaf3ec46d78205a8c2bf24006dfeb25ebf5823cd3",
 ];
 
 /// What boot loaders have in them.
@@ -140,6 +137,9 @@ const BOOT_CONTENTS: [&[u8]; 3] = [b"U-Boot", b"bootcmd", b"bootdelay"];
 
 /// The largest script or list, in bytes. Those of version 1.00.16 have less than a tenth of that.
 const TEXT_LIMIT: usize = 48 * 1024;
+
+/// The most files in the archive. Version 1.00.16 has seven.
+const MOST_MEMBERS: usize = 100;
 
 /// The header of the file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -255,22 +255,47 @@ fn name_at(data: &[u8], at: usize) -> Option<String> {
 /// Whether this is plain text, of a size that a script or a list can have.
 fn is_text(contents: &[u8]) -> bool {
     let plain = |byte: &u8| matches!(byte, b' '..=b'~' | b'\n' | b'\r' | b'\t');
-    contents.len() <= TEXT_LIMIT && contents.iter().all(plain)
+    contents.len() <= TEXT_LIMIT
+        && contents.iter().all(plain)
+        // On a terminal, what comes after a single carriage return hides what is in front of it.
+        && contents
+            .iter()
+            .zip(contents.iter().skip(1).chain(b" "))
+            .all(|(&byte, &next)| byte != b'\r' || next == b'\n')
 }
 
-/// The numbers of the lines of a script that are about the boot loader, and that no script of version 1.00.16 has.
-fn new_boot_lines(script: &[u8]) -> Vec<usize> {
+/// The numbers of the lines of a script that are about the boot loader, other than in a block that is as in version 1.00.16,
+/// with its conditions.
+fn new_boot_lines(script: &[u8], blocks: &[&str]) -> Vec<usize> {
     let text = String::from_utf8_lossy(script);
-    let is_new = |line: &str| {
+    let lines: Vec<_> = text.split('\n').collect();
+    let is_about_it = |line: &str| {
         let lower = line.to_ascii_lowercase();
         BOOT_WORDS.iter().any(|word| lower.contains(word))
-            && !BOOT_LINES.contains(&sha256(line.trim().as_bytes()).as_str())
     };
-    let lines = text.split('\n').enumerate();
-    lines
-        .filter(|(_, line)| is_new(line))
-        .map(|(index, _)| index + 1)
-        .collect()
+    let mut new = Vec::new();
+    let mut at = 0;
+    while let Some(line) = lines.get(at) {
+        if let Some(length) = known_block(&lines[at..], blocks) {
+            at += length;
+            continue;
+        }
+        at += 1;
+        if is_about_it(line) {
+            new.push(at);
+        }
+    }
+    new
+}
+
+/// The number of lines of the known block that a script goes on with, if it does.
+fn known_block(lines: &[&str], blocks: &[&str]) -> Option<usize> {
+    if !lines.first()?.starts_with(BOOT_BEGIN) {
+        return None;
+    }
+    let length = lines.iter().position(|line| *line == BOOT_END)? + 1;
+    let digest = sha256(lines[..length].join("\n").as_bytes());
+    blocks.contains(&digest.as_str()).then_some(length)
 }
 
 struct Reader<'a> {
@@ -333,10 +358,12 @@ impl Reader<'_> {
             named == kernel,
             "the header of the file and the kernel in it have different versions",
         );
-        if let Some(models) = members.get(MODELS) {
+        // What is no text was told, and can be anything.
+        let text = |name| members.get(name).filter(|contents| is_text(contents));
+        if let Some(models) = text(MODELS) {
             self.read_models(models);
         }
-        if let Some(information) = members.get(INFORMATION) {
+        if let Some(information) = text(INFORMATION) {
             self.read_information(information);
         }
     }
@@ -387,7 +414,11 @@ impl Reader<'_> {
     /// Lists and judges the files in the archive. Returns the contents of those that have a known name.
     fn read_members<'a>(&mut self, archive: &tar::Archive<'a>) -> BTreeMap<String, &'a [u8]> {
         let mut members = BTreeMap::new();
-        for entry in &archive.entries {
+        self.damage(
+            archive.entries.len() <= MOST_MEMBERS,
+            format!("there are {} files in the file", archive.entries.len()),
+        );
+        for entry in archive.entries.iter().take(MOST_MEMBERS) {
             let path = String::from_utf8_lossy(entry.name).into_owned();
             let shown = one_line(&path);
             self.damage(
@@ -468,15 +499,17 @@ impl Reader<'_> {
         if name == KERNEL {
             return None;
         }
-        // What is not text can be anything, and looking at it does not help.
-        if !is_text(contents) {
+        // What is not text can be anything, and looking at it does not help. The scripts of version 1.00.16 have no
+        // carriage returns.
+        let is_list = [MODELS, INFORMATION].contains(&name);
+        if !is_text(contents) || (!is_list && contents.contains(&b'\r')) {
             self.problem(
                 ProblemKind::UnknownMember,
                 format!("{shown} in the file is not a plain text, or too long for one"),
             );
             return Some(false);
         }
-        if [MODELS, INFORMATION].contains(&name) {
+        if is_list {
             return None;
         }
         let digest = sha256(contents);
@@ -490,13 +523,14 @@ impl Reader<'_> {
             );
             return Some(false);
         }
-        let lines = new_boot_lines(contents);
+        let lines = new_boot_lines(contents, &BOOT_BLOCKS);
         if !lines.is_empty() {
             let lines: Vec<_> = lines.iter().map(ToString::to_string).collect();
             self.problem(
                 ProblemKind::BootLoader,
                 format!(
-                    "{shown} in the file has something about the boot loader that version 1.00.16 does not have (line {})",
+                    "{shown} in the file has something about the boot loader that version 1.00.16 does not have, or not \
+                     under the same conditions (line {})",
                     lines.join(", ")
                 ),
             );
@@ -1094,8 +1128,80 @@ mod tests {
             }
         }
         for line in ["flash_eraseall /dev/mtd8", "echo boot", "fw_printenv"] {
-            assert!(new_boot_lines(line.as_bytes()).is_empty(), "{line}");
+            assert!(new_boot_lines(line.as_bytes(), &[]).is_empty(), "{line}");
         }
+    }
+
+    /// The same lines without what they depend on erase the boot loader of any switch.
+    #[test]
+    fn what_is_known_about_the_boot_loader_has_to_be_as_it_was() {
+        let block = "boot_name=./made-up_u-boot.bin\nif test -f ${boot_name}\nthen\n    if made up; then\n        \
+                     erase /dev/mtd0\n    fi\nfi";
+        let digest = sha256(block.as_bytes());
+        let lines = |script: String| new_boot_lines(script.as_bytes(), &[&digest]);
+        for good in [
+            format!("#!/bin/sh\n{block}\necho 0\n"),
+            block.to_owned(),
+            format!("{block}\n{block}"),
+        ] {
+            assert!(lines(good).is_empty());
+        }
+        let line = "        erase /dev/mtd0";
+        for (bad, numbers) in [
+            (format!("#!/bin/sh\n{line}\necho 0\n"), &[2][..]),
+            (format!("{block}\n{line}"), &[8]),
+            // Another condition, or none.
+            (block.replace("if made up", "if true"), &[1, 5]),
+            (block.replace("if test -f ${boot_name}\n", "\n"), &[1, 5]),
+            // It goes on, or has no end.
+            (format!("{block} \n"), &[1, 5]),
+            (block.replace("\nfi", ""), &[1, 5]),
+        ] {
+            assert_eq!(lines(bad.clone()), numbers, "{bad}");
+        }
+    }
+
+    /// On a terminal, they hide what is in front of them.
+    #[test]
+    fn scripts_have_no_carriage_returns() {
+        for script in [
+            &b"#!/bin/sh\nflash_eraseall /dev/mtd8; :\r# Looks for the model in the list.\necho 0\n"[..],
+            b"#!/bin/sh\r\necho 0\r\n",
+            b"#!/bin/sh\necho 0\r",
+        ] {
+            let mut firmware = Firmware::default();
+            firmware.member_mut("iss_imagecheck.sh").contents = script.to_vec();
+            only_problem(&firmware, ProblemKind::UnknownMember, "iss_imagecheck.sh");
+        }
+        // In the list, they are at the ends of lines.
+        for list in [&b"\rTEG-9999WS x"[..], b" x\r"] {
+            let mut firmware = Firmware::default();
+            let member = firmware.member_mut("supportlist.txt");
+            member.contents.extend_from_slice(list);
+            let (_, problems) = read_accepting(&firmware.imag(), &firmware.accepted());
+            assert_eq!(problems[0].kind, ProblemKind::UnknownMember, "{problems:?}");
+        }
+    }
+
+    /// A small .zip can have a large file, and what is said about it has to stay readable.
+    #[test]
+    fn little_is_kept_of_what_is_no_list() {
+        for name in ["supportlist.txt", "firmware_information.txt"] {
+            let mut firmware = Firmware::default();
+            firmware.member_mut(name).contents = b"a\n".repeat(1 << 20);
+            let (contents, problems) = read_accepting(&firmware.imag(), &firmware.accepted());
+            assert_eq!(problems[0].kind, ProblemKind::UnknownMember);
+            let text = format!("{contents:?}{problems:?}");
+            assert!(text.len() < 10_000, "{}", text.len());
+        }
+        let mut firmware = Firmware::default();
+        for number in 0..5000 {
+            let name = format!("more{number}.bin");
+            firmware.members.push(MadeUp::new(&name, b"\0"));
+        }
+        let (contents, problems) = read_accepting(&firmware.imag(), &firmware.accepted());
+        assert!(problems[0].text.contains("5007 files"), "{}", problems[0]);
+        assert!(contents.members.len() <= 100 && problems.len() <= 200);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::time::{Instant, sleep};
 
+use crate::age::Since;
 use crate::api::{Effect, Job, MODEL_FILE, Request, Upload};
 use crate::area::Area;
 use crate::error::{Error, Result};
@@ -303,7 +304,7 @@ pub(crate) enum JobResult {
 
 struct Token {
     value: String,
-    issued: Instant,
+    issued: Since,
     /// `None` if it never expires.
     lifetime: Option<Duration>,
 }
@@ -1488,7 +1489,7 @@ fn new_token(contents: &Value) -> Option<Token> {
     };
     Some(Token {
         value,
-        issued: Instant::now(),
+        issued: Since::now(),
         lifetime,
     })
 }

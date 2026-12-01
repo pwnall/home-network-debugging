@@ -19,6 +19,9 @@ const IMAG: &str = ".imag";
 /// The file in the .zip that says what it is for.
 const HISTORY: &str = "release history";
 
+/// What else there is in them.
+const PROCEDURE: &str = "firmware upgrade procedure.pdf";
+
 /// The largest text that is read.
 const TEXT_LIMIT: usize = 256 * 1024;
 
@@ -233,16 +236,45 @@ impl Inspection {
         }
         let name = entry.name.rsplit(['/', '\\']).next().unwrap_or_default();
         self.imag = Some(one_line(name));
-        let history = entries.iter().find(|entry| {
+        let is_history = |entry: &zip::Entry| {
             let name = entry.name.to_ascii_lowercase();
             name.contains(HISTORY) && name.ends_with(".txt")
-        });
+        };
+        for other in &entries {
+            let name = other.name.to_ascii_lowercase();
+            if other != entry && !is_history(other) && name != PROCEDURE {
+                self.tell_other(&other.name);
+            }
+        }
+        let history = entries.iter().find(|entry| is_history(entry));
         match history.map(|entry| entry.unpack(data, TEXT_LIMIT)) {
             Some(Ok(text)) => {
                 self.history = Some(ReleaseHistory::parse(&String::from_utf8_lossy(&text)));
             }
             Some(Err(why)) => self.problem(ProblemKind::Damage, why),
             None => {}
+        }
+    }
+
+    /// Tells of a file in the .zip that TRENDnet's did not have before. It may be about something that has to come first.
+    fn tell_other(&mut self, name: &str) {
+        let lower = name.to_ascii_lowercase();
+        let shown = one_line(name);
+        if ["boot", "loader", ".bin"]
+            .iter()
+            .any(|word| lower.contains(word))
+        {
+            self.problem(
+                ProblemKind::BootLoader,
+                format!(
+                    "the .zip also has {shown}, which looks like a boot loader, or like something about one. This tool \
+                     does not install any"
+                ),
+            );
+        } else {
+            self.notes.push(format!(
+                "the .zip also has {shown}, which others of TRENDnet's do not have. Read it first"
+            ));
         }
     }
 
@@ -559,6 +591,46 @@ mod tests {
         assert_eq!(kinds(&inspection.problems), [ProblemKind::Damage]);
         for junk in [&b""[..], b"x", b"PK\x03\x04", &[0; 100]] {
             assert!(!Inspection::of("x", junk, &Checks::default()).is_good());
+        }
+    }
+
+    /// It can be a notice, or something that has to be installed first.
+    #[test]
+    fn what_else_is_in_a_package_is_told() {
+        let firmware = Firmware::default();
+        let (name, imag, history) = (firmware.file_name(), firmware.imag(), firmware.history());
+        let look = |other: &str| {
+            let data = zip(
+                &[
+                    (&name, &imag[..]),
+                    ("TRENDnet Firmware Release History.txt", history.as_bytes()),
+                    (other, b"made up"),
+                ],
+                true,
+            );
+            Inspection::of("x.zip", &data, &checks(&firmware, &data))
+        };
+        let usual = look("Firmware Upgrade Procedure.pdf");
+        assert!(
+            usual.is_good() && usual.notes.is_empty(),
+            "{:?}",
+            usual.notes
+        );
+        let notice = look("READ ME FIRST.txt");
+        assert!(notice.is_good(), "{:?}", notice.problems);
+        assert!(
+            notice.notes[0].contains("READ ME FIRST.txt"),
+            "{:?}",
+            notice.notes
+        );
+        for other in [
+            "930X_u-boot_rescue.bin",
+            "READ ME - new boot loader.txt",
+            "x/Loader",
+        ] {
+            let found = look(other);
+            assert_eq!(kinds(&found.problems), [ProblemKind::BootLoader], "{other}");
+            assert!(found.problems[0].text.contains(other));
         }
     }
 

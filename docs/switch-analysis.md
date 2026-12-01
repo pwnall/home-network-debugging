@@ -223,6 +223,11 @@ The answers are `{"cgi_res": {"errCode": 0, "message": "..."}}`. In the order of
 | `POST /api/system/reboot` with `{"factoryReset": false}` | Restarts |
 
 - The numbers of partitions are numbers, and not texts *(page)*.
+- **An upload deletes `/tmp/upgrade`** once it arrived, which is where a write reads its file from. The program that takes
+  it refuses that while another upload goes on, or for 12 seconds after a check (`/tmp/Firmware_uploading.txt` and
+  `/tmp/Firmware_holding.txt`), but does not look whether something is being written *(firmware)*. A write waits for 20
+  seconds between erasing and writing. So an upload at that time leaves an empty partition, and the one that the page
+  suggests is the one that runs.
 - The page extends the session before the `PATCH`, and while it waits. It has no time limit for the `PATCH` *(page)*.
 - `upgradeStatus` is `None` while nothing goes on *(page)*. Other texts are `Downloading`, `Download Fail`, `Firmware
   Check`, `Firmware Check Fail`, `Image Erasing`, `Image Writing`, `Image Write Fail`, `Upgrade Success` and `Upgrade
@@ -252,7 +257,9 @@ The answers are `{"cgi_res": {"errCode": 0, "message": "..."}}`. In the order of
   With a second write since the start, it is true while the text says `Image Erasing`. So only the text counts.
 - **The switch may not hold a file for longer than 12 seconds** after `image_check`, while `upgradeImageChecked` says
   that it was checked *(firmware)*. What is written after that may be another upload's.
-- **The uptime may go along with the clock** when somebody sets that (see `clock`). A lower one is not a restart.
+- **The uptime may go along with the clock** when somebody sets that (see `clock`). A lower one is not a restart. But the
+  time of the start by the switch's own clock, which is the clock less the uptime, stays the same then, and does not
+  after a restart.
 - **A lost answer to the `PATCH` is not a failure.** The page takes it for one, and stops looking *(page)*. A second
   one would erase what the first one writes. While it writes, the main program may not answer for a minute, and its
   watchdog is off *(firmware)*.

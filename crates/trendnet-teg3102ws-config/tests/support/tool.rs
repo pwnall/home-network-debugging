@@ -3,6 +3,8 @@
 //! It runs in a directory of its own, with its own configuration and memory, so that no test can find the real ones.
 //! `--fake` makes it refuse addresses that are not this computer's.
 
+use std::ffi::OsStr;
+use std::fmt::Debug;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 
@@ -52,7 +54,7 @@ impl Tool {
         self.dir.path().join(name)
     }
 
-    pub fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[impl AsRef<OsStr>]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_trendnet-teg3102ws-config"));
         command
             .arg("--fake")
@@ -67,12 +69,12 @@ impl Tool {
         command
     }
 
-    pub async fn run(&self, args: &[&str]) -> Output {
+    pub async fn run(&self, args: &[impl AsRef<OsStr>]) -> Output {
         self.command(args).output().await.unwrap()
     }
 
     /// Runs a command that has to succeed. Returns its output.
-    pub async fn ok(&self, args: &[&str]) -> String {
+    pub async fn ok(&self, args: &[impl AsRef<OsStr> + Debug]) -> String {
         let output = self.run(args).await;
         assert!(output.status.success(), "{args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap()

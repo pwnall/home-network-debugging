@@ -76,6 +76,9 @@ const CHANGING: &[&[&str]] = &[
     &["firmware", "activate", "2"],
     &["firmware", "activate", "2", "--yes"],
     &["firmware", "activate", "2", "--i-know"],
+    &["firmware", "trust", "1"],
+    &["firmware", "trust", "1", "--yes"],
+    &["firmware", "trust", "1", "--i-know"],
 ];
 
 /// The test for what once went wrong: a command that was only meant to be tried out changed the live switch.
@@ -114,6 +117,8 @@ async fn nothing_is_changed_without_yes() {
         &["clock", "set", "--dry-run", "--json"],
         &["firmware", "activate", "2", "--dry-run"],
         &["firmware", "activate", "2", "--dry-run", "--json"],
+        &["firmware", "trust", "1", "--dry-run"],
+        &["firmware", "trust", "1", "--dry-run", "--json"],
     ] {
         tool.ok(args).await;
     }

@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::area::Area;
 use crate::client::Switch;
 use crate::error::{Error, Result};
-use crate::firmware::{WriteRecord, command_for};
+use crate::firmware::{FirmwareMemory, WriteRecord, command_for};
 use crate::flash::Unfinished;
 use crate::mac::Mac;
 use crate::port::PortId;
@@ -97,6 +97,10 @@ pub struct Facts {
     pub writing: Option<WriteRecord>,
     /// Whether the run that writes it is still there.
     pub writer_is_there: bool,
+    /// Why the switch must not be restarted.
+    pub no_restart: Option<String>,
+    /// What the switch said about a write by somebody else since the last start.
+    pub foreign_write: Option<String>,
     /// Whether this tool remembers what it changed.
     pub remembers: bool,
     /// The Ethernet addresses of this project's switches.
@@ -166,6 +170,8 @@ impl Switch {
             unfinished: None,
             writing: None,
             writer_is_there: false,
+            no_restart: None,
+            foreign_write: None,
             remembers: false,
             switches: switches.iter().copied().chain(system.mac).collect(),
             system: Some(system),
@@ -181,6 +187,15 @@ impl Switch {
                 facts.writing = keep("memory", self.writing().await, &mut unread).flatten();
                 facts.writer_is_there =
                     facts.writing.is_some() && matches!(self.lock_writer(), Err(Error::Busy));
+                if facts.writing.is_none() {
+                    let refusal = self.why_not_restart().await;
+                    facts.no_restart = keep("firmware", refusal, &mut unread).flatten();
+                    let memory = keep("memory", self.firmware_memory(None).await, &mut unread);
+                    let foreign = memory
+                        .as_ref()
+                        .and_then(FirmwareMemory::foreign_since_start);
+                    facts.foreign_write = foreign.map(|foreign| foreign.said.clone());
+                }
             }
         }
         facts.unread = unread;
@@ -344,6 +359,21 @@ fn judge_system(facts: &Facts, report: &mut Report) {
             )
         };
         report.add(severity, "firmware", text);
+    }
+    if let Some(why) = &facts.no_restart {
+        let text = format!(
+            "do not restart the switch, and do not pull its plug: {why}. See {}",
+            command_for(&facts.key, "firmware status")
+        );
+        report.add(Severity::Problem, "firmware", text);
+    }
+    if let Some(said) = &facts.foreign_write {
+        let text = format!(
+            "somebody else wrote firmware since the last start ({said}), so it is not known what the next one is from. See \
+             {}",
+            command_for(&facts.key, "firmware status")
+        );
+        report.add(Severity::Notice, "firmware", text);
     }
     if let Some(unfinished) = &facts.unfinished {
         let count = unfinished.changes.len();
@@ -1256,6 +1286,20 @@ mod tests {
                 |facts| {
                     facts.writing = Some(writing());
                     facts.writer_is_there = true;
+                },
+            ),
+            (
+                Problem,
+                "do not restart the switch, and do not pull its plug: x",
+                |facts| {
+                    facts.no_restart = Some("x".to_owned());
+                },
+            ),
+            (
+                Notice,
+                "somebody else wrote firmware since the last start (x)",
+                |facts| {
+                    facts.foreign_write = Some("x".to_owned());
                 },
             ),
             (Problem, "in the middle of 1 changes", |facts| {

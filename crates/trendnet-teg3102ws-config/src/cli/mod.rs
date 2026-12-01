@@ -678,6 +678,7 @@ mod tests {
             "flash backup data/switch-flash.bin --yes",
             "firmware check fw.zip --sha1 643CF5346C276044C36A3A4EF059B41D232C605D",
             "firmware check fw.imag --with-switch --json --accept 00 --accept 11",
+            "firmware check fw.zip --with-switch --same-version",
             "firmware status",
             "firmware install fw.zip --sha1 00 --dry-run",
             "firmware install fw.zip --sha1 00 --upload-only --same-version --yes --i-know",
@@ -685,6 +686,8 @@ mod tests {
             "firmware watch",
             "firmware activate 2 --yes --i-know",
             "firmware activate 1 --dry-run",
+            "firmware trust 1 --yes --i-know",
+            "firmware trust 2 --dry-run",
             "firmware verify --settings data/x/settings.json",
             "ping 192.168.10.2",
             "trace 192.168.10.2",
@@ -743,6 +746,7 @@ mod tests {
             "clock --yes",
             "clock show --yes",
             "firmware",
+            "firmware check fw.zip --same-version",
             "firmware install",
             "firmware install fw.zip --yes --dry-run",
             "firmware install fw.zip --partition 1 --yes --i-know",
@@ -750,6 +754,8 @@ mod tests {
             "firmware activate 0 --yes --i-know",
             "firmware activate 3 --yes --i-know",
             "firmware activate both --yes --i-know",
+            "firmware trust",
+            "firmware trust 0 --yes --i-know",
             "firmware upload fw.zip",
             "firmware watch --yes",
         ] {
@@ -835,6 +841,10 @@ mod tests {
             ("firmware activate 1 --yes", false),
             ("firmware activate 1 --i-know", false),
             ("firmware activate 1 --yes --i-know", true),
+            ("firmware trust 1", false),
+            ("firmware trust 1 --yes", false),
+            ("firmware trust 1 --i-know", false),
+            ("firmware trust 1 --yes --i-know", true),
         ] {
             let words: Vec<_> = line.split(' ').collect();
             let cli = parse(&words).unwrap();

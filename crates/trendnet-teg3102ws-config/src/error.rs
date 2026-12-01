@@ -440,13 +440,15 @@ pub enum Error {
         minutes: u64,
     },
 
-    /// The switch says that somebody is writing firmware.
+    /// Somebody else may be writing firmware, as far as the switch tells.
     #[error(
-        "the switch says that firmware is being written ({status}), so nothing was done. Wait for the end"
+        "{why}. So nothing was sent. `firmware watch -s {switch}` waits for the end, and finds out whether there is one"
     )]
     FirmwareBusy {
-        /// What it says.
-        status: String,
+        /// What the configuration calls the switch.
+        switch: String,
+        /// What it says, or why it does not say anything.
+        why: String,
     },
 
     /// The switch started with other firmware, or may have, and nobody found the settings to be good since.
@@ -480,6 +482,16 @@ pub enum Error {
          one, and move the file away or use --new-switch (`Switch::forget_mac`)"
     )]
     Damaged {
+        /// The file.
+        path: String,
+    },
+
+    /// The file in which this tool remembers what it did to the firmware of a switch is damaged.
+    #[error(
+        "the file {path} is damaged, so it is not known what was done to the firmware of this switch, nor whether some is \
+         being written. Nothing is changed or restarted until somebody says which partition starts (`firmware trust`)"
+    )]
+    FirmwareDamaged {
         /// The file.
         path: String,
     },

@@ -694,7 +694,7 @@ impl Switch {
     /// written.
     pub(crate) async fn begin_writing(&mut self) -> Result<WriterLock> {
         let (lock, _) = self.lock_and_recognize().await?;
-        self.settle_write(Some(&lock)).await?;
+        self.firmware_memory(Some(&lock)).await?;
         self.refuse_while_writing()?;
         Ok(lock)
     }

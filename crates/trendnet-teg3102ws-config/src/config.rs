@@ -202,12 +202,12 @@ impl Config {
             .collect()
     }
 
-    /// The names of the switches in the file.
+    /// The names of the switches in the file. They have an address.
     #[must_use]
     pub fn switches(&self) -> Vec<String> {
         self.root
             .iter()
-            .filter(|(name, value)| name.starts_with("switch") && value.is_object())
+            .filter(|(name, value)| name.starts_with("switch") && value.get("ip").is_some())
             .map(|(name, _)| name.clone())
             .collect()
     }

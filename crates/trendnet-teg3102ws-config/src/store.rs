@@ -6,8 +6,8 @@
 //! * What was changed and not saved to flash, as far as this tool knows, and what was saved last.
 //! * What the switch's uptime has to do with the time since it started, if setting the clock changed that.
 //! * What a run is changing right now, so that the next one can tell if it ended in the middle.
-//! * What was done to the firmware, and whether some may still be being written. That is stored under the Ethernet
-//!   address of the switch, and stays when the rest is forgotten.
+//! * What was done to the firmware, and whether some may still be being written. That has a file of its own for each
+//!   Ethernet address, and stays when the rest is forgotten, or when the switch is called something else.
 //! * A lock, so that only one program at a time changes a switch, and one for firmware, which only one switch gets at a
 //!   time.
 //!
@@ -23,6 +23,7 @@ use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,6 +37,10 @@ pub(crate) const UPTIME_TOLERANCE: u64 = 60;
 
 /// Clocks drift apart by up to a second in so many.
 const DRIFT: u64 = 10_000;
+
+/// What the names of the files about firmware begin and end with. The Ethernet address is in between.
+const FIRMWARE: &str = "firmware.";
+const JSON: &str = ".json";
 
 /// What is remembered about one switch.
 #[derive(Debug, Clone)]
@@ -74,20 +79,6 @@ pub struct Memory {
     /// The uptime, if it went along with the clock when this tool set it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uptime: Option<MovedUptime>,
-    /// What was done to the firmware of the switches that were called this, by their Ethernet addresses.
-    #[serde(
-        rename = "firmware_by_address",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub firmware: BTreeMap<Mac, FirmwareMemory>,
-}
-
-impl Memory {
-    /// What was done to the firmware of a switch.
-    #[must_use]
-    pub fn firmware_of(&self, mac: Mac) -> FirmwareMemory {
-        self.firmware.get(&mac).cloned().unwrap_or_default()
-    }
 }
 
 /// An uptime that went along with the clock, and so is not the time since the last restart.
@@ -309,22 +300,9 @@ impl Store {
     ///
     /// When the file cannot be read, or does not make sense. Then it is not known which switch this has to be.
     pub fn load(&self) -> Result<Memory> {
-        match fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str::<Value>(&text)
-                .ok()
-                .filter(Value::is_object)
-                .and_then(|value| serde_json::from_value(value).ok())
-                .ok_or_else(|| self.damaged()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Memory::default()),
-            Err(error) if error.kind() == ErrorKind::InvalidData => Err(self.damaged()),
-            Err(source) => Err(failed(&self.path, source)),
-        }
-    }
-
-    fn damaged(&self) -> Error {
-        Error::Damaged {
+        read(&self.path)?.ok_or_else(|| Error::Damaged {
             path: self.path.display().to_string(),
-        }
+        })
     }
 
     /// Changes the memory. A file that is damaged stays as it is.
@@ -334,25 +312,68 @@ impl Store {
     /// When it cannot be read or written.
     pub fn update(&self, change: impl FnOnce(&mut Memory)) -> Result<()> {
         // Otherwise the changes of two programs could get lost.
-        let guard = self.open_file("memory-lock")?;
-        guard.lock().map_err(|source| failed(&self.path, source))?;
+        let _guard = lock_memory(&self.path)?;
         let mut memory = self.load()?;
         change(&mut memory);
-        self.write(&memory)
+        write(&self.path, &memory)
     }
 
-    /// The same, and it is on the disk afterwards, whatever becomes of this computer.
-    pub(crate) fn update_safely(&self, change: impl FnOnce(&mut Memory)) -> Result<()> {
-        self.update(change)?;
-        let synced = File::open(&self.path).and_then(|file| file.sync_all());
-        synced.map_err(|source| failed(&self.path, source))?;
-        // So is its new name. Not all systems can do that with directories.
-        if let Some(directory) = self.path.parent() {
-            File::open(directory)
-                .and_then(|directory| directory.sync_all())
-                .ok();
-        }
-        Ok(())
+    /// Where the memory of the firmware of a switch is stored, whatever the switch is called.
+    #[must_use]
+    pub fn firmware_path(&self, mac: Mac) -> PathBuf {
+        // No switch is called this, as there is no dot in the names of their files.
+        let digits = mac.to_string().replace(':', "");
+        let name = format!("{FIRMWARE}{digits}{JSON}");
+        self.path.with_file_name(name)
+    }
+
+    /// What was done to the firmware of a switch.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, or does not make sense. Then it is not known what was done, and what may go on.
+    pub fn firmware_of(&self, mac: Mac) -> Result<FirmwareMemory> {
+        let path = self.firmware_path(mac);
+        read(&path)?.ok_or_else(|| Error::FirmwareDamaged {
+            path: path.display().to_string(),
+        })
+    }
+
+    /// The same of all switches that this user has firmware memories of.
+    pub(crate) fn all_firmware(&self) -> Result<BTreeMap<Mac, FirmwareMemory>> {
+        let directory = self.path.parent().unwrap_or(Path::new(""));
+        let files = fs::read_dir(directory).map_err(|source| failed(directory, source))?;
+        let macs = files.flatten().filter_map(|file| {
+            let name = file.file_name();
+            mac_of_digits(name.to_str()?.strip_prefix(FIRMWARE)?.strip_suffix(JSON)?)
+        });
+        macs.map(|mac| Ok((mac, self.firmware_of(mac)?))).collect()
+    }
+
+    /// Changes what is remembered about the firmware of a switch. It is on the disk afterwards, whatever becomes of this
+    /// computer. A file that is damaged stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read or written.
+    pub fn update_firmware<T>(
+        &self,
+        mac: Mac,
+        change: impl FnOnce(&mut FirmwareMemory) -> T,
+    ) -> Result<T> {
+        let path = self.firmware_path(mac);
+        let _guard = lock_memory(&path)?;
+        let mut memory = self.firmware_of(mac)?;
+        let result = change(&mut memory);
+        write(&path, &memory)?;
+        Ok(result)
+    }
+
+    /// Forgets what is remembered about the firmware of a switch, also if the file is damaged.
+    pub(crate) fn replace_firmware(&self, mac: Mac, memory: &FirmwareMemory) -> Result<()> {
+        let path = self.firmware_path(mac);
+        let _guard = lock_memory(&path)?;
+        write(&path, memory)
     }
 
     /// Forgets about the switch, also if the file is damaged.
@@ -361,30 +382,16 @@ impl Store {
     ///
     /// When the file cannot be written.
     pub fn forget_switch(&self) -> Result<()> {
-        let guard = self.open_file("memory-lock")?;
-        guard.lock().map_err(|source| failed(&self.path, source))?;
+        let _guard = lock_memory(&self.path)?;
         let memory = self.load().unwrap_or_default();
-        self.write(&Memory {
+        let kept = Memory {
             rejected: memory.rejected,
             doubted: memory.doubted,
             locked_until: memory.locked_until,
-            // It names its switch, which may be this one.
-            firmware: memory.firmware,
             // Everything else is about the other switch.
             ..Memory::default()
-        })
-    }
-
-    fn write(&self, memory: &Memory) -> Result<()> {
-        let text = serde_json::to_string_pretty(memory)
-            .map_err(|error| failed(&self.path, std::io::Error::other(error)))?;
-        // In two steps, so that the file is always whole.
-        let temporary = self.path.with_extension("new");
-        let written = private(OpenOptions::new().write(true).create(true).truncate(true))
-            .open(&temporary)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-            .and_then(|()| fs::rename(&temporary, &self.path));
-        written.map_err(|source| failed(&self.path, source))
+        };
+        write(&self.path, &kept)
     }
 
     /// Gets the right to change the switch.
@@ -393,7 +400,7 @@ impl Store {
     ///
     /// When another program has it.
     pub fn lock_writer(&self) -> Result<WriterLock> {
-        let file = self.open_file("lock")?;
+        let file = open_private(&self.path.with_extension("lock"))?;
         match file.try_lock() {
             Ok(()) => Ok(WriterLock {
                 file: Some(file),
@@ -427,10 +434,55 @@ impl Store {
             Err(TryLockError::Error(source)) => Err(failed(&path, source)),
         }
     }
+}
 
-    fn open_file(&self, extension: &str) -> Result<File> {
-        open_private(&self.path.with_extension(extension))
+/// The Ethernet address whose digits these are.
+fn mac_of_digits(digits: &str) -> Option<Mac> {
+    let digits: Vec<_> = digits.chars().collect();
+    let pairs: Vec<String> = digits.chunks(2).map(|pair| pair.iter().collect()).collect();
+    pairs.join(":").parse().ok()
+}
+
+/// Reads a file. A file that is missing counts as empty. `None` if it does not make sense.
+fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<Option<T>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(serde_json::from_str::<Value>(&text)
+            .ok()
+            .filter(Value::is_object)
+            .and_then(|value| serde_json::from_value(value).ok())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Some(T::default())),
+        Err(error) if error.kind() == ErrorKind::InvalidData => Ok(None),
+        Err(source) => Err(failed(path, source)),
     }
+}
+
+/// Writes a file in two steps, so that it is always whole, also after a crash of this computer.
+fn write<T: Serialize>(path: &Path, memory: &T) -> Result<()> {
+    let text = serde_json::to_string_pretty(memory)
+        .map_err(|error| failed(path, std::io::Error::other(error)))?;
+    let temporary = path.with_extension("new");
+    let written = private(OpenOptions::new().write(true).create(true).truncate(true))
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, path));
+    written.map_err(|source| failed(path, source))?;
+    // So is its new name. Not all systems can do that with directories.
+    if let Some(directory) = path.parent() {
+        File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .ok();
+    }
+    Ok(())
+}
+
+/// Keeps other programs from changing a file until this is dropped.
+fn lock_memory(path: &Path) -> Result<File> {
+    let guard = open_private(&path.with_extension("memory-lock"))?;
+    guard.lock().map_err(|source| failed(path, source))?;
+    Ok(guard)
 }
 
 fn open_private(path: &Path) -> Result<File> {
@@ -494,7 +546,7 @@ fn failed(path: &Path, source: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::firmware::{Partition, PartitionId, TrustedPartition};
+    use crate::firmware::{Image, Partition, PartitionId};
 
     fn store(directory: &tempfile::TempDir, key: &str) -> Store {
         Store::open(&directory.path().join("sub"), key).unwrap()
@@ -556,26 +608,48 @@ mod tests {
         assert_eq!(store.load().unwrap(), left);
     }
 
-    /// It may be the same switch after all.
+    /// It may be the same switch after all, under another name, or after the file about the name was damaged.
     #[test]
-    fn forgetting_the_switch_does_not_forget_what_was_done_to_its_firmware() {
+    fn what_was_done_to_firmware_belongs_to_the_switch() {
         let directory = tempfile::tempdir().unwrap();
         let store = store(&directory, "switch");
         let (one, other) = (Mac::new([2, 0, 0, 0, 0, 1]), Mac::new([2, 0, 0, 0, 0, 2]));
         let done = FirmwareMemory {
-            trusted: Some(TrustedPartition {
+            trusted: Some(Image {
                 partition: PartitionId::One,
                 contents: Partition::default(),
             }),
             ..FirmwareMemory::default()
         };
         store
-            .update(|memory| drop(memory.firmware.insert(one, done.clone())))
+            .update_firmware(one, |memory| *memory = done.clone())
             .unwrap();
+        fs::write(store.path(), "").unwrap();
         store.forget_switch().unwrap();
-        let left = store.load().unwrap();
-        assert_eq!(left.firmware_of(one), done);
-        assert!(left.firmware_of(other).is_empty());
+        for key in ["switch", "switch2", "firmware"] {
+            let store = self::store(&directory, key);
+            assert_eq!(store.firmware_of(one).unwrap(), done);
+            assert!(store.firmware_of(other).unwrap().is_empty());
+            assert_eq!(store.all_firmware().unwrap(), [(one, done.clone())].into());
+            assert_ne!(store.path(), store.firmware_path(one));
+        }
+        let path = store.firmware_path(one);
+        assert!(path.ends_with("sub/firmware.020000000001.json"), "{path:?}");
+        // What is not known is not nothing.
+        for junk in [&b"{"[..], b"", b"[]", b"{\"writing\": 5}"] {
+            fs::write(&path, junk).unwrap();
+            for error in [
+                store.firmware_of(one).map(drop),
+                store.update_firmware(one, |memory| *memory = FirmwareMemory::default()),
+                store.all_firmware().map(drop),
+            ] {
+                assert!(matches!(error, Err(Error::FirmwareDamaged { .. })));
+            }
+            assert_eq!(fs::read(&path).unwrap(), junk);
+        }
+        assert!(store.firmware_of(other).unwrap().is_empty());
+        store.replace_firmware(one, &done).unwrap();
+        assert_eq!(store.firmware_of(one).unwrap(), done);
     }
 
     #[test]

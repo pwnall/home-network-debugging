@@ -3,6 +3,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::clock::parse_time;
 use crate::json::Lenient;
 use crate::mac::Mac;
 use crate::port::PortId;
@@ -26,6 +27,8 @@ pub struct SystemInfo {
     pub uptime_s: Option<u64>,
     /// The switch's clock, as it shows it.
     pub clock: Option<String>,
+    /// When the switch started by that clock, as it stands now, in seconds since 1970.
+    pub own_start: Option<u64>,
     /// The number of ports.
     pub ports: Option<u64>,
     /// How many of the ports are for fiber. They are the last ones.
@@ -42,14 +45,20 @@ impl SystemInfo {
     /// Reads the `status` area.
     #[must_use]
     pub fn parse(value: &Value) -> Self {
+        let uptime = value.number("upTime");
+        let clock = value.text("systemDateTime");
+        let shown = clock.as_deref().and_then(parse_clock);
         Self {
             model: value.text("modelName"),
             name: value.text("deviceName"),
             firmware: value.text("firmwareVersion"),
             hardware: value.text("hardwareVersion"),
             mac: value.mac("macAddr"),
-            uptime_s: value.number("upTime"),
-            clock: value.text("systemDateTime"),
+            uptime_s: uptime,
+            own_start: shown
+                .zip(uptime)
+                .and_then(|(shown, uptime)| shown.checked_sub(uptime)),
+            clock,
             ports: value.number("totalPorts"),
             fiber: value.number("fiberPortCount"),
             celsius: value.real("temperature"),
@@ -87,6 +96,20 @@ impl SystemInfo {
         let number = u64::from(port.physical()?);
         Some(number <= ports && number > ports.saturating_sub(fiber))
     }
+}
+
+/// Reads a time like `Mon Nov 30 2026 12:00:00 (UTC +00:00 )`. Returns seconds since 1970.
+fn parse_clock(text: &str) -> Option<u64> {
+    let words: Vec<_> = text.split_whitespace().collect();
+    let [_, month, day, year, time, _, zone, ..] = words[..] else {
+        return None;
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.iter().position(|known| *known == month)? + 1;
+    let zone = zone.trim_end_matches(')');
+    parse_time(&format!("{year}-{month:02}-{day:0>2}T{time}{zone}"))
 }
 
 /// The CPU and memory load.
@@ -180,6 +203,42 @@ mod tests {
         let text = serde_json::to_string(&info).unwrap();
         assert!(!text.contains("made-up"), "{text}");
         assert_eq!(SystemInfo::parse(&json!(null)), SystemInfo::default());
+    }
+
+    #[test]
+    fn the_start_is_told_by_the_own_clock() {
+        let started = |clock: &str, uptime: u64| {
+            SystemInfo::parse(&json!({"systemDateTime": clock, "upTime": uptime})).own_start
+        };
+        let noon = 1_796_040_000;
+        for clock in [
+            "Mon Nov 30 2026 12:00:00 (UTC +00:00 )",
+            "Mon Nov 30 2026 13:00:00 (UTC +01:00 )",
+            "Mon Nov 30 2026 08:30:00 (UTC -03:30)",
+        ] {
+            assert_eq!(started(clock, 100), Some(noon - 100), "{clock}");
+        }
+        let year_2000 = 946_684_800;
+        assert_eq!(
+            started("Sat Jan 1 2000 00:01:40 (UTC +00:00 )", 40),
+            Some(year_2000 + 60)
+        );
+        assert_eq!(
+            started("Sat Jan 01 2000 00:01:40 (UTC +00:00 )", 40),
+            Some(year_2000 + 60)
+        );
+        for odd in [
+            "",
+            "Sat Jan 1 2000",
+            "Mon Nov 31 2026 12:00:00 (UTC +00:00 )",
+            "a b c d e f g",
+        ] {
+            assert_eq!(started(odd, 0), None, "{odd}");
+        }
+        assert_eq!(
+            started("Sat Jan 1 2000 00:00:00 (UTC +00:00 )", u64::MAX),
+            None
+        );
     }
 
     #[test]

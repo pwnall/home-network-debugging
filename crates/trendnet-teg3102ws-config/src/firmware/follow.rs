@@ -29,7 +29,7 @@ use crate::settings::Stop;
 pub(super) const LOOKS: u32 = 3;
 
 /// How many looks there are at least before it is too late for an end.
-const LEAST_LOOKS: u32 = 10;
+pub(super) const LEAST_LOOKS: u32 = 10;
 
 /// What to say when told to stop.
 const STAYS: &str =

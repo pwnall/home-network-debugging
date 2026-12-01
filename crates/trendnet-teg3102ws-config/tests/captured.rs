@@ -157,6 +157,8 @@ async fn the_status_is_understood() {
         assert_eq!(system.model.as_deref(), Some("TEG-3102WS"), "{switch}");
         assert!(system.mac.is_some(), "{switch}");
         assert!(system.uptime_s.is_some(), "{switch}");
+        // Restarts are noticed by it.
+        assert!(system.own_start.is_some(), "{switch}");
         let fiber = [PortId::Physical(9), PortId::Physical(10)];
         assert_eq!(system.fiber_ports(), fiber, "{switch}");
         let load = Load::parse(value(&answers, Area::Load).unwrap());
@@ -237,6 +239,31 @@ fn scripts_that_are_nearly_the_same_have_nothing_new(zip: &[u8]) {
     assert_eq!(problems("\n"), [ProblemKind::ChangedMember; 4]);
     let boot_loader = problems("\ncat x > /dev/mtd0\n");
     assert!(boot_loader.contains(&ProblemKind::BootLoader));
+    // A line that is there, without what it depends on, and a block with another condition.
+    let name = "iss_nand_imageupgrade_with_rescue.sh";
+    let (_, script) = scripts.iter().find(|(found, _)| found == name).unwrap();
+    let script = String::from_utf8(script.clone()).unwrap();
+    let mut lines = script.lines();
+    let erase = lines
+        .find(|line| line.trim().starts_with("mtd_debug erase /dev/mtd0"))
+        .unwrap();
+    for changed in [
+        format!("#!/bin/sh\nboot_filesize_bank=917504\n{erase}\necho 0\n"),
+        script.replace("-gt", "-ge"),
+        script.replace("if test -f ${boot_name}", "if true"),
+        format!("{script}\n{erase}\n"),
+    ] {
+        let mut firmware = Firmware::default();
+        firmware.member_mut(name).contents = changed.into_bytes();
+        let data = firmware.package();
+        let checks = Checks {
+            accepted: firmware.accepted(),
+            ..Checks::for_tests()
+        };
+        let file = Inspection::of("x.zip", &data, &checks);
+        let kinds: Vec<_> = file.problems.iter().map(|problem| problem.kind).collect();
+        assert_eq!(kinds, [ProblemKind::BootLoader]);
+    }
 }
 
 /// TRENDnet's files are copyrighted, so they are not in the repository.
