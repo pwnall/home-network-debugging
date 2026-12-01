@@ -236,16 +236,49 @@ impl Switch {
         }
     }
 
-    /// Tests the cable at a port. It is not known how much this disturbs the link.
+    /// Tests the cable at a port.
+    ///
+    /// **This can crash the switch.** The only time that it was tried on a real one, at a port without a cable and with
+    /// firmware v1.00.16, the switch restarted about half a minute later.
     ///
     /// # Errors
     ///
-    /// When the cable cannot be tested.
+    /// When the cable cannot be tested, or when the switch restarts.
     pub async fn cable_test(&mut self, port: PortId, own_port: bool) -> Result<CableTest> {
         let _lock = self.begin_writing().await?;
         let number = self.check_cable_test(port, own_port).await?;
+        let uptime = self.system().await?.uptime_s;
         let request = Request::cable_test(number);
-        let answer = self.send(&request).await?;
+        match self.run_cable_test(port, &request).await {
+            Err(error) if !error.is_about_login() => {
+                Err(match self.uptime_went_back(uptime).await {
+                    true => Error::Restarted { what: request.what },
+                    false => error,
+                })
+            }
+            result => result,
+        }
+    }
+
+    /// Whether the switch restarted since it had an uptime. Waits for one that is still doing so.
+    async fn uptime_went_back(&mut self, before: Option<u64>) -> bool {
+        let deadline = Instant::now() + self.timing().patience;
+        loop {
+            match self.system().await {
+                Ok(system) => {
+                    let mut both = before.zip(system.uptime_s).into_iter();
+                    return both.any(|(before, now)| now < before);
+                }
+                Err(error) if error.is_temporary() && Instant::now() < deadline => {
+                    sleep(self.timing().restart_poll).await;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    async fn run_cable_test(&mut self, port: PortId, request: &Request) -> Result<CableTest> {
+        let answer = self.send(request).await?;
         let limit = self.timing().cable_test_limit;
         let result = self
             .wait_for_job(&request.what, &answer, Job::ErrorsAreFinal, limit)
@@ -255,8 +288,8 @@ impl Switch {
             // Without a file, the result may be in the answer.
             JobResult::Open => answer,
         };
-        CableTest::parse(port, &result).ok_or(Error::TimedOut {
-            what: request.what,
+        CableTest::parse(port, &result).ok_or_else(|| Error::TimedOut {
+            what: request.what.clone(),
             seconds: limit.as_secs(),
         })
     }

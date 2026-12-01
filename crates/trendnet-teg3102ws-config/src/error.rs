@@ -316,6 +316,13 @@ pub enum Error {
         outcome: Aftermath,
     },
 
+    /// The switch restarted in the middle of something, without having been told to.
+    #[error("the switch restarted during {what}. What was not saved to flash is lost")]
+    Restarted {
+        /// What was going on.
+        what: String,
+    },
+
     /// The switch accepted a change, and did not tell that it made it. It may still do so.
     #[error("the switch did not say that the change to {what} is done. {outcome}")]
     JobOpen {

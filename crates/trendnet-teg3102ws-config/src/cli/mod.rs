@@ -169,13 +169,17 @@ enum Command {
         /// An IPv4 address, or a full name.
         host: String,
     },
-    /// Tests the cable at a port. May disturb its link. Needs --yes.
+    /// Tests the cable at a port. Can crash the switch, which cuts off everything at its ports for a minute. Needs --yes
+    /// and --i-know.
     CableTest {
         /// The port.
         port: PortId,
         /// Confirms the disturbance.
         #[arg(long)]
         yes: bool,
+        /// Confirms that the switch may restart.
+        #[arg(long)]
+        i_know: bool,
         /// Confirms that this computer may be cut off for a moment.
         #[arg(long)]
         force_own_port: bool,
@@ -640,7 +644,7 @@ mod tests {
             "flash backup data/switch-flash.bin --yes",
             "ping 192.168.10.2",
             "trace 192.168.10.2",
-            "cable-test 3 --yes",
+            "cable-test 3 --yes --i-know",
             "clear-counters 1-4 --yes",
             "clear-counters --yes",
             "restart --yes",

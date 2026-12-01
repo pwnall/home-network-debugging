@@ -214,6 +214,8 @@ pub struct State {
     pub ignores_zone: bool,
     /// Whether the clock starts over at a restart. A guess. Without that, it goes on.
     pub loses_clock_at_restart: bool,
+    /// Whether a cable test makes the switch restart, like the real one did.
+    pub cable_test_crashes: bool,
     /// Whether the uptime goes along with the clock when it is set. A guess.
     pub uptime_follows_clock: bool,
     /// Makes this many changes, ends all sessions, and answers as if there had not been one. A guess.
@@ -560,6 +562,7 @@ impl State {
             ignores_time: false,
             ignores_zone: false,
             loses_clock_at_restart: true,
+            cable_test_crashes: false,
             uptime_follows_clock: false,
             unauthorized_changes: 0,
             login_answers: VecDeque::new(),
@@ -1043,7 +1046,12 @@ impl State {
                 )
             }
             path if path.starts_with("/ports/cablediag_extended/") => {
-                self.start_job("/tmp/cable.json", Outcome::Cable)
+                let answer = self.start_job("/tmp/cable.json", Outcome::Cable);
+                if self.cable_test_crashes {
+                    self.power_cycle();
+                    self.down_looks = self.restart_looks;
+                }
+                answer
             }
             path if self.running.contains_key(path) => {
                 Self::ok(json!({ key_of(path): self.running[path] }))

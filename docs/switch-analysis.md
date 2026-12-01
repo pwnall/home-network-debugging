@@ -101,6 +101,9 @@ How long jobs can take is not known.
 - That the switch leaves alone what a request for a port does not have is only known for the two cases in which the page
   leaves something out: isolation, and the settings for untagged frames *(page)*. Compare the rest of the area after each
   change.
+- **The cable test crashed a switch** *(measured, v1.00.16)*: `GET /ports/cablediag_extended/1`, which is what the web
+  page sends, for a port without a cable. The links of that switch went down 32 seconds later, and the log says `System
+  Warm Start`. It was tried once, on the second switch. Do not use it on the web page either.
 - **Some `GET`s act:** the cable test, the backup, and probably `/diagnostic/connection_diag` and `/immortal`. Never try
   out all `GET`s of the list.
 - **`POST /api/system/reboot` with `{"factoryReset": true}` ERASES THE SWITCH.** A restart is the same request with

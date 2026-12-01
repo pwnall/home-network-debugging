@@ -73,11 +73,15 @@ pub async fn run(session: &mut Session, command: Command) -> Result<ExitCode> {
         Command::CableTest {
             port,
             yes,
+            i_know,
             force_own_port,
         } => {
             switch.check_cable_test(port, force_own_port).await?;
-            if !yes {
-                let what = format!("This tests the cable at port {port}, and may disturb its link");
+            if !yes || !i_know {
+                let what = format!(
+                    "This tests the cable at port {port}. The only time that this was tried, the switch crashed, \
+                     and everything at its ports was cut off for a minute. It needs --i-know, too"
+                );
                 return unconfirmed(switch, &what, json).await;
             }
             let test = switch.cable_test(port, force_own_port).await?;

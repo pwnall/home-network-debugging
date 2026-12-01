@@ -432,6 +432,26 @@ async fn failed_cable_tests_are_errors() {
     assert!(matches!(error, Error::TimedOut { .. }), "{error}");
 }
 
+/// A real switch did that.
+#[tokio::test]
+async fn a_cable_test_that_crashes_the_switch_is_noticed() {
+    let fake = FakeSwitch::start().await;
+    fake.state().cable_test_crashes = true;
+    let mut switch = fake.client();
+    let error = switch.cable_test(port(3), false).await.unwrap_err();
+    assert!(matches!(error, Error::Restarted { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("restarted during the cable test"),
+        "{error}"
+    );
+    assert_eq!(
+        fake.state().change_lines(),
+        ["GET /api/ports/cablediag_extended/3"]
+    );
+}
+
 #[tokio::test]
 async fn counters_are_cleared_port_by_port() {
     let fake = FakeSwitch::start().await;
