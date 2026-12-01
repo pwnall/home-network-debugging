@@ -690,12 +690,12 @@ impl Switch {
         }
     }
 
-    /// Gets the right to change the switch, after making sure that it is the right one.
+    /// Gets the right to change the switch, after making sure that it is the right one, and that no firmware is being
+    /// written.
     pub(crate) async fn begin_writing(&mut self) -> Result<WriterLock> {
-        let mut lock = self.lock_writer()?;
-        if let Some(mac) = self.recognize().await?.mac {
-            lock.hold_for(mac, self.route().address())?;
-        }
+        let (lock, _) = self.lock_and_recognize().await?;
+        self.settle_write(Some(&lock)).await?;
+        self.refuse_while_writing()?;
         Ok(lock)
     }
 

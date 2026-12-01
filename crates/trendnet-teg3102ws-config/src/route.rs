@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::mac::Mac;
@@ -126,6 +127,20 @@ impl Route {
             .ok()
     }
 
+    /// Why a transfer that must not break off should not go this way. `None` if it is a wired adapter with a link.
+    #[must_use]
+    pub fn not_wired(&self) -> Option<String> {
+        if self.ip().is_loopback() {
+            // A fake switch. A real one cannot be there.
+            return None;
+        }
+        let Some(interface) = &self.interface else {
+            return Some("no network adapter was chosen. --interface chooses one".to_owned());
+        };
+        let why = not_wired(&Path::new("/sys/class/net").join(interface))?;
+        Some(format!("{interface} {why}"))
+    }
+
     /// What to say when the switch cannot be reached.
     pub(crate) fn hint(&self) -> String {
         match (&self.interface, self.local) {
@@ -138,6 +153,27 @@ impl Route {
                           --interface chooses one"
                 .to_owned(),
         }
+    }
+}
+
+/// What is wrong with a network adapter, from what Linux tells about it in a directory.
+fn not_wired(directory: &Path) -> Option<&'static str> {
+    let read = |name: &str| std::fs::read_to_string(directory.join(name)).ok();
+    let is = |name: &str, value: &str| read(name).is_some_and(|text| text.trim() == value);
+    let Some(events) = read("uevent") else {
+        return Some("is not there, or this system does not tell about it");
+    };
+    let wireless = ["wireless", "phy80211"]
+        .iter()
+        .any(|name| directory.join(name).exists());
+    if wireless || events.contains("DEVTYPE=wlan") {
+        Some("is wireless")
+    } else if !is("type", "1") || events.contains("DEVTYPE=") {
+        Some("is not a plain Ethernet adapter")
+    } else if !is("carrier", "1") {
+        Some("has no link")
+    } else {
+        None
     }
 }
 
@@ -203,6 +239,46 @@ mod tests {
         for name in ["", "..", "../x", "a b", "a-name-that-is-too-long"] {
             assert!(route.clone().via(name, None).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn wired_adapters_are_told_apart() {
+        let adapter = |files: &[(&str, &str)]| {
+            let directory = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                std::fs::write(directory.path().join(name), text).unwrap();
+            }
+            not_wired(directory.path())
+        };
+        let events = ("uevent", "INTERFACE=eth7\nIFINDEX=7\n");
+        let ethernet = ("type", "1\n");
+        let link = ("carrier", "1\n");
+        assert_eq!(adapter(&[events, ethernet, link]), None);
+        for (files, why) in [
+            (&[][..], "not there"),
+            (&[ethernet, link], "not there"),
+            (&[events, ethernet, link, ("wireless", "")], "wireless"),
+            (&[events, ethernet, link, ("phy80211", "")], "wireless"),
+            (&[("uevent", "DEVTYPE=wlan\n"), ethernet, link], "wireless"),
+            (&[("uevent", "DEVTYPE=bridge\n"), ethernet, link], "plain"),
+            (&[events, ("type", "65534"), link], "plain"),
+            (&[events, link], "plain"),
+            (&[events, ethernet, ("carrier", "0")], "no link"),
+            (&[events, ethernet], "no link"),
+        ] {
+            let found = adapter(files).unwrap();
+            assert!(found.contains(why), "{files:?}: {found}");
+        }
+        let route = Route::new("192.0.2.1").unwrap();
+        assert!(route.not_wired().unwrap().contains("--interface"));
+        let odd = route.via("no-such-one", None).unwrap();
+        assert!(
+            odd.not_wired()
+                .unwrap()
+                .contains("no-such-one is not there")
+        );
+        let fake = Route::new("127.0.0.1").unwrap().via("lo", None).unwrap();
+        assert_eq!(fake.not_wired(), None);
     }
 
     #[cfg(target_os = "linux")]

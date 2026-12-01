@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::area::Area;
 use crate::client::Switch;
 use crate::error::{Error, Result};
+use crate::firmware::{WriteRecord, command_for};
 use crate::flash::Unfinished;
 use crate::mac::Mac;
 use crate::port::PortId;
@@ -92,6 +93,10 @@ pub struct Facts {
     pub unsaved: Option<Unsaved>,
     /// What a run is changing, or was when it ended in the middle.
     pub unfinished: Option<Unfinished>,
+    /// Firmware that is being written, or may be.
+    pub writing: Option<WriteRecord>,
+    /// Whether the run that writes it is still there.
+    pub writer_is_there: bool,
     /// Whether this tool remembers what it changed.
     pub remembers: bool,
     /// The Ethernet addresses of this project's switches.
@@ -159,6 +164,8 @@ impl Switch {
             default_password: self.has_default_password(),
             unsaved: None,
             unfinished: None,
+            writing: None,
+            writer_is_there: false,
             remembers: false,
             switches: switches.iter().copied().chain(system.mac).collect(),
             system: Some(system),
@@ -171,6 +178,9 @@ impl Switch {
             // A damaged memory is told once.
             if facts.remembers {
                 facts.unfinished = keep("memory", self.unfinished().await, &mut unread).flatten();
+                facts.writing = keep("memory", self.writing().await, &mut unread).flatten();
+                facts.writer_is_there =
+                    facts.writing.is_some() && matches!(self.lock_writer(), Err(Error::Busy));
             }
         }
         facts.unread = unread;
@@ -312,6 +322,28 @@ fn judge_system(facts: &Facts, report: &mut Report) {
                 "the CPU is only idle for {idle:.0}% of the time. Turn off what inspects packets"
             ),
         );
+    }
+    if let Some(writing) = &facts.writing {
+        let (severity, text) = if facts.writer_is_there {
+            (
+                Severity::Notice,
+                format!(
+                    "another run writes firmware to partition {}",
+                    writing.partition
+                ),
+            )
+        } else {
+            (
+                Severity::Problem,
+                format!(
+                    "firmware may be being written to partition {}, and nobody sees the end. Do not restart the \
+                     switch, and do not pull its plug. {} waits for the end",
+                    writing.partition,
+                    command_for(&facts.key, "firmware watch")
+                ),
+            )
+        };
+        report.add(severity, "firmware", text);
     }
     if let Some(unfinished) = &facts.unfinished {
         let count = unfinished.changes.len();
@@ -1068,6 +1100,13 @@ mod tests {
             changes.others.insert("something".to_owned());
             changes
         }
+        fn writing() -> WriteRecord {
+            let record = json!({
+                "mac": "02:00:00:00:00:01", "partition": 2, "version": "1.00.17", "sha256": "", "unix_time": 1,
+                "uptime_s": 1, "before": {}, "expected": {},
+            });
+            serde_json::from_value(record).unwrap()
+        }
         fn turn_on(facts: &mut Facts, area: Area) {
             let on = json!({"enable": true});
             facts.settings.insert(area, AreaSettings::new(area, &on));
@@ -1208,6 +1247,17 @@ mod tests {
             (Notice, "`clock set` sets it", |facts| {
                 system(facts).clock = Some("Sat Jan 1 2000".to_owned());
             }),
+            (Problem, "`firmware watch -s switch` waits", |facts| {
+                facts.writing = Some(writing());
+            }),
+            (
+                Notice,
+                "another run writes firmware to partition 2",
+                |facts| {
+                    facts.writing = Some(writing());
+                    facts.writer_is_there = true;
+                },
+            ),
             (Problem, "in the middle of 1 changes", |facts| {
                 facts.unfinished = Some(Unfinished {
                     changes: changes(),

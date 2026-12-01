@@ -11,6 +11,7 @@
 //!   old settings back if something goes wrong. [`Switch::apply_guarded`] also undoes changes that do harm.
 //!   [`settings`] explains how the switch takes changes.
 //! * [`flash`] saves to the switch's flash, which is a step of its own.
+//! * [`firmware`] looks at files with firmware, and installs them. Nothing of it was tried on a real switch.
 //! * [`clock`] reads and sets the clock.
 //! * [`actions`] restarts the switch, runs tests, and changes its password and address.
 //!
@@ -41,6 +42,7 @@ pub mod client;
 pub mod clock;
 pub mod config;
 pub mod error;
+pub mod firmware;
 pub mod flash;
 pub mod guard;
 pub mod health;
@@ -52,6 +54,7 @@ pub mod route;
 pub mod settings;
 pub mod status;
 pub mod store;
+mod tar;
 
 pub use area::{Area, Risk};
 pub use client::{Identity, Login, Password, Switch, Timing};

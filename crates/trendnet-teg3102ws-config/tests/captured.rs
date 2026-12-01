@@ -10,8 +10,12 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 use support::FakeSwitch;
+use support::made_up::Firmware;
 use trendnet_teg3102ws_config::area::{HIDDEN, Use, is_secret};
 use trendnet_teg3102ws_config::clock::parse_time;
+use trendnet_teg3102ws_config::firmware::{
+    Checks, Inspection, PartitionId, Partitions, ProblemKind, Version,
+};
 use trendnet_teg3102ws_config::settings::AreaSettings;
 use trendnet_teg3102ws_config::status::{
     Counters, Load, LogEntry, LoopState, MacEntry, PortStatus, SpanningTree, StpPort, SystemInfo,
@@ -166,6 +170,123 @@ async fn the_status_is_understood() {
 }
 
 /// Setting the clock relies on these.
+#[tokio::test]
+async fn partitions_are_understood() {
+    for (switch, answers) in captures().await {
+        let partitions = Partitions::parse(value(&answers, Area::Firmware).unwrap());
+        assert!(partitions.active.is_some(), "{switch}");
+        for partition in PartitionId::ALL {
+            let shown = partitions.get(partition);
+            assert!(shown.parsed_version().is_some(), "{switch}: {shown}");
+            assert!(shown.size.unwrap() > 0, "{switch}: {shown}");
+            let created = shown.created.as_deref().unwrap();
+            assert!(created.contains('/') && created.contains('_'), "{shown}");
+        }
+        let status = SystemInfo::parse(value(&answers, Area::Status).unwrap());
+        let running = Version::parse(status.firmware.as_deref().unwrap());
+        assert_eq!(
+            running,
+            partitions.get(partitions.active.unwrap()).parsed_version(),
+            "{switch}"
+        );
+        // What `firmware install` insists on.
+        let board = value(&answers, Area::Board).unwrap();
+        assert_eq!(board["flashType"], "NOR16_NAND128", "{switch}");
+        assert_eq!(board["fwPartitionNo"], 2, "{switch}");
+        assert_eq!(status.hardware.as_deref(), Some("v1.0R"), "{switch}");
+    }
+}
+
+/// The scripts in a file of TRENDnet, with their names.
+fn scripts(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let number = |at: usize| usize::from(u16::from_le_bytes([zip[at], zip[at + 1]]));
+    let packed = &zip[30 + number(26) + number(28)..];
+    let imag = miniz_oxide::inflate::decompress_to_vec(packed).unwrap();
+    let mut scripts = Vec::new();
+    let mut rest = &imag[64..];
+    while rest[0] != 0 {
+        let text = |range: std::ops::Range<usize>| {
+            let text = std::str::from_utf8(&rest[range]).unwrap();
+            text.trim_end_matches('\0').to_owned()
+        };
+        let size = usize::from_str_radix(&text(124..136), 8).unwrap();
+        let name = text(0..100).strip_prefix("image/").unwrap().to_owned();
+        if name.ends_with(".sh") {
+            scripts.push((name, rest[512..512 + size].to_vec()));
+        }
+        rest = &rest[512 + size.next_multiple_of(512)..];
+    }
+    scripts
+}
+
+/// They have to be read, but there is nothing about the boot loader in them that was not there before.
+fn scripts_that_are_nearly_the_same_have_nothing_new(zip: &[u8]) {
+    let scripts = scripts(zip);
+    assert_eq!(scripts.len(), 4);
+    let problems = |more: &str| {
+        let mut firmware = Firmware::default();
+        for (name, contents) in &scripts {
+            firmware.member_mut(name).contents = [contents, more.as_bytes()].concat();
+        }
+        let data = firmware.package();
+        let file = Inspection::of("x.zip", &data, &Checks::for_tests());
+        let kinds = file.problems.iter().map(|problem| problem.kind);
+        kinds.collect::<Vec<_>>()
+    };
+    assert_eq!(problems(""), []);
+    assert_eq!(problems("\n"), [ProblemKind::ChangedMember; 4]);
+    let boot_loader = problems("\ncat x > /dev/mtd0\n");
+    assert!(boot_loader.contains(&ProblemKind::BootLoader));
+}
+
+/// TRENDnet's files are copyrighted, so they are not in the repository.
+#[test]
+fn files_of_trendnet_are_understood() {
+    let directory = std::env::var_os("SWITCH_FIRMWARE").map_or_else(
+        || {
+            PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/switch-firmware"
+            ))
+        },
+        PathBuf::from,
+    );
+    let mut files = 0;
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // The one that the tool was written for. Others may have something to look at.
+        if !name.ends_with("v1.00.16.zip") {
+            continue;
+        }
+        files += 1;
+        let data = std::fs::read(entry.path()).unwrap();
+        let checks = Checks {
+            sha1: Some("643CF5346C276044C36A3A4EF059B41D232C605D".to_owned()),
+            ..Checks::default()
+        };
+        let file = Inspection::of(&name, &data, &checks);
+        assert!(file.is_good(), "{:?}", file.problems);
+        assert!(file.notes.is_empty(), "{:?}", file.notes);
+        // What both switches showed for it.
+        let kernel = file.contents.kernel.clone().unwrap();
+        assert_eq!(
+            (kernel.name.as_str(), kernel.size, kernel.created.as_str()),
+            ("IMG-1.00.16", 20_754_097, "2026/4/8_11:36")
+        );
+        assert!(
+            file.contents
+                .members
+                .iter()
+                .all(|member| member.known != Some(false))
+        );
+        assert_eq!(file.compare(Some("v1.00.16"), Some("v1.0R"), true), []);
+        scripts_that_are_nearly_the_same_have_nothing_new(&data);
+    }
+    if files == 0 {
+        eprintln!("There is no file of TRENDnet, so only made-up ones are tested.");
+    }
+}
+
 #[tokio::test]
 async fn the_clock_is_understood() {
     for (switch, answers) in captures().await {

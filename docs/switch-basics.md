@@ -3,7 +3,8 @@
 ## Model
 - **Name:** TRENDnet TEG-3102WS (10-Port Multi-Gig Web Smart Switch)
 - **Ports:** 8 x 2.5GBASE-T, 2 x 10G SFP+. No PoE, no fan.
-- **Firmware:** v1.00.16
+- **Firmware:** v1.00.16, the newest one (November 2026). See [`switch-analysis.md`](switch-analysis.md#firmware) before
+  installing another one.
 
 ## Manuals
 - **User's Guide:** [Download PDF](https://www.trendnet.com/download_manager/default.asp?iFile=43001)

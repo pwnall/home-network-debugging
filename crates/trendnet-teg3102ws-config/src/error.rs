@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::area::Area;
+use crate::firmware::PartitionId;
 use crate::json::one_line;
 use crate::mac::Mac;
 use crate::port::PortId;
@@ -408,6 +409,64 @@ pub enum Error {
         changes: Vec<String>,
     },
 
+    /// Something speaks against writing or choosing firmware. Nothing was sent.
+    #[error("refused, and nothing was sent: {}", .problems.join("; "))]
+    FirmwareRefused {
+        /// What speaks against it.
+        problems: Vec<String>,
+    },
+
+    /// Something went wrong before the switch was told to write firmware.
+    #[error("no firmware was written: {why}. {left}")]
+    FirmwareNotWritten {
+        /// What went wrong.
+        why: String,
+        /// What is left of the attempt.
+        left: String,
+    },
+
+    /// Firmware may be being written, so nothing else was done.
+    #[error(
+        "firmware may be being written to partition {partition}, since {minutes} minutes, and the end was not seen. \
+         Nothing else is done until then. Do not restart the switch, and do not pull its plug. `firmware watch -s \
+         {switch}` waits for the end. If there is none for hours, see the README"
+    )]
+    FirmwareWriting {
+        /// What the configuration calls the switch.
+        switch: String,
+        /// The partition.
+        partition: PartitionId,
+        /// For how long.
+        minutes: u64,
+    },
+
+    /// The switch says that somebody is writing firmware.
+    #[error(
+        "the switch says that firmware is being written ({status}), so nothing was done. Wait for the end"
+    )]
+    FirmwareBusy {
+        /// What it says.
+        status: String,
+    },
+
+    /// The switch started with other firmware, or may have, and nobody found the settings to be good since.
+    #[error(
+        "the switch may have started with other firmware, and `firmware verify -s {switch}` did not find all to be good \
+         since then, so nothing was saved. Both partitions use the same settings, and what is saved now is what is left \
+         if some got lost. `flash save --unverified -s {switch}` saves nevertheless"
+    )]
+    FirmwareUnverified {
+        /// What the configuration calls the switch.
+        switch: String,
+    },
+
+    /// Firmware was not written or chosen like it should be.
+    #[error("{what}")]
+    FirmwareWrite {
+        /// What is wrong, and what to do.
+        what: String,
+    },
+
     /// The switch said that it saved, and the flash did not change.
     #[error(
         "the switch says that it saved its settings, but the contents of the flash did not change, although there \
@@ -640,6 +699,9 @@ fn meaning(code: i64) -> Option<&'static str> {
         8 => "too many entries in one request",
         311 => "the address and the mask have to be set together",
         303 | 325 => "the address or the mask is not valid",
+        604 => "the file could not be checked",
+        605 => "the upgrade failed",
+        615 => "the partition is destroyed",
         700 => "the request to restart had no value",
         801 | 802 | 805 | 856 => "no such port",
         814 | 858 => "the port does not have this speed",
@@ -653,6 +715,11 @@ fn meaning(code: i64) -> Option<&'static str> {
         2603 => "wrong password",
         2606 => "too many wrong passwords. Wait five minutes",
         2607 => "the login failed",
+        4300 => "the partition to write is missing",
+        4304 => "the check of the file failed",
+        4305 => "the upgrade failed",
+        4307 => "there is no such partition to write",
+        4308..=4310 => "there is no such partition to start from",
         2711 | 2713 => "the spanning tree module does not answer",
         2712 | 2714 | 6001 | 6003 => "spanning tree is turned off",
         2715 => "spanning tree is in MSTP mode",

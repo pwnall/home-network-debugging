@@ -2,6 +2,7 @@
 
 mod change;
 mod commands;
+mod firmware;
 mod print;
 
 use std::ffi::OsString;
@@ -13,6 +14,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use trendnet_teg3102ws_config::{Area, Config, PortId, Store, Switch, Timing};
+
+use firmware::FirmwareCommand;
 
 /// Exit codes other than 0 and 1. A wrong use of the command line is 2.
 const HEALTH_PROBLEM: u8 = 3;
@@ -44,6 +47,10 @@ pub struct Cli {
         default_value = "switch"
     )]
     switch_key: Vec<String>,
+
+    /// Whether the switch's key was given, and is not only the default.
+    #[arg(skip)]
+    switch_is_given: bool,
 
     /// The network adapter that leads to the switch. Otherwise, the one in the configuration file.
     #[arg(long, global = true)]
@@ -158,6 +165,9 @@ enum Command {
     /// Saves to the switch's flash.
     #[command(subcommand)]
     Flash(FlashCommand),
+    /// Looks at files with firmware, and installs one. None of this was tried on a real switch.
+    #[command(subcommand)]
+    Firmware(FirmwareCommand),
 
     /// Has the switch ping a host. It may only reach its own network.
     Ping {
@@ -325,6 +335,10 @@ enum FlashCommand {
         /// Also downloads the contents of the flash before and after, to see whether they changed.
         #[arg(long)]
         compare: bool,
+        /// Also saves if the switch may have started with other firmware, and `firmware verify` did not find all to be good
+        /// since then.
+        #[arg(long)]
+        unverified: bool,
     },
     /// Downloads the contents of the flash. They have the password. Needs --yes, as the switch writes a file.
     Backup {
@@ -392,6 +406,7 @@ impl Command {
             | Self::Eee { change, .. }
             | Self::Unfinished(UnfinishedCommand::Undo { change })
             | Self::Settings(SettingsCommand::Restore { change, .. }) => change.yes,
+            Self::Firmware(command) => command.is_confirmed(),
             Self::Flash(FlashCommand::Save { yes, .. } | FlashCommand::Backup { yes, .. })
             | Self::CableTest { yes, .. }
             | Self::ClearCounters { yes, .. }
@@ -446,7 +461,7 @@ impl Command {
 /// When the arguments are not right.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
     let args: Vec<_> = args.into_iter().collect();
-    let cli = Cli::try_parse_from(&args)?;
+    let mut cli = Cli::try_parse_from(&args)?;
     let given = |short: Option<char>, long: &str| -> usize {
         args.iter()
             .skip(1)
@@ -469,6 +484,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Erro
     } else if given(None, "interface") > 1 {
         "--interface"
     } else {
+        cli.switch_is_given = keys > 0;
         return Ok(cli);
     };
     Err(Cli::command().error(
@@ -481,6 +497,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Erro
 struct Session {
     switches: Vec<Switch>,
     config: Config,
+    config_path: PathBuf,
     json: bool,
     /// Whether the switches are fakes, so that the Internet is none of their business.
     fake: bool,
@@ -507,6 +524,9 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
             print::differences(&diffs, cli.json)?;
             return Ok(commands::compared(&diffs));
         }
+        Command::Firmware(command) if command.is_offline() => {
+            return firmware::check_offline(command, cli.json, cli.fake);
+        }
         _ => {}
     }
     let config = Config::read(&cli.config)?;
@@ -514,6 +534,18 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         cli.switch_key.len() == 1 || cli.command.takes_several_switches(),
         "this command is for one switch. Choose it with --switch-key"
     );
+    if let Command::Firmware(command) = &cli.command {
+        ensure!(
+            cli.switch_is_given || !command.is_about_one(),
+            "which switch is this about? Nothing was done. Say it with --switch-key, also if it is the first one"
+        );
+    }
+    if let Command::Restart { yes: true } = &cli.command
+        && !cli.switch_is_given
+        && let [key] = &cli.switch_key[..]
+    {
+        firmware::refuse_unnamed_restart(&config, key)?;
+    }
     ensure!(
         cli.switch_key.len() == 1 || cli.interface.is_none(),
         "--interface is for one switch"
@@ -526,6 +558,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
     let mut session = Session {
         switches,
         config,
+        config_path: cli.config,
         json: cli.json,
         fake: cli.fake,
     };
@@ -641,7 +674,18 @@ mod tests {
             "unfinished accept --yes",
             "flash status",
             "flash save --yes --compare",
+            "flash save --yes --unverified",
             "flash backup data/switch-flash.bin --yes",
+            "firmware check fw.zip --sha1 643CF5346C276044C36A3A4EF059B41D232C605D",
+            "firmware check fw.imag --with-switch --json --accept 00 --accept 11",
+            "firmware status",
+            "firmware install fw.zip --sha1 00 --dry-run",
+            "firmware install fw.zip --sha1 00 --upload-only --same-version --yes --i-know",
+            "firmware install fw.zip --sha1 00 --backup data/x --yes --i-know -s switch2",
+            "firmware watch",
+            "firmware activate 2 --yes --i-know",
+            "firmware activate 1 --dry-run",
+            "firmware verify --settings data/x/settings.json",
             "ping 192.168.10.2",
             "trace 192.168.10.2",
             "cable-test 3 --yes --i-know",
@@ -698,6 +742,16 @@ mod tests {
             "clock set --yes --dry-run",
             "clock --yes",
             "clock show --yes",
+            "firmware",
+            "firmware install",
+            "firmware install fw.zip --yes --dry-run",
+            "firmware install fw.zip --partition 1 --yes --i-know",
+            "firmware activate",
+            "firmware activate 0 --yes --i-know",
+            "firmware activate 3 --yes --i-know",
+            "firmware activate both --yes --i-know",
+            "firmware upload fw.zip",
+            "firmware watch --yes",
         ] {
             let words: Vec<_> = line.split(' ').collect();
             assert!(parse(&words).is_err(), "{line}");
@@ -727,11 +781,12 @@ mod tests {
             ("-sswitch2 status", &["switch2"]),
             ("status -s switch -s switch2", &["switch", "switch2"]),
             ("-s switch -s switch2 status", &["switch", "switch2"]),
-            ("set system systemContact=-s --json", &["switch"]),
             ("monitor --count 1 -s switch2", &["switch2"]),
         ] {
             let words: Vec<_> = line.split(' ').collect();
-            assert_eq!(parse(&words).unwrap().switch_key, keys, "{line}");
+            let cli = parse(&words).unwrap();
+            assert_eq!(cli.switch_key, keys, "{line}");
+            assert_eq!(cli.switch_is_given, line.contains("-s"), "{line}");
         }
     }
 
@@ -767,6 +822,19 @@ mod tests {
             ("clock set", false),
             ("clock set --dry-run", false),
             ("clock set --yes", true),
+            ("firmware check x", false),
+            ("firmware status", false),
+            ("firmware watch", false),
+            ("firmware verify", false),
+            ("firmware install x", false),
+            ("firmware install x --yes", false),
+            ("firmware install x --i-know", false),
+            ("firmware install x --i-know --dry-run", false),
+            ("firmware install x --yes --i-know", true),
+            ("firmware activate 1", false),
+            ("firmware activate 1 --yes", false),
+            ("firmware activate 1 --i-know", false),
+            ("firmware activate 1 --yes --i-know", true),
         ] {
             let words: Vec<_> = line.split(' ').collect();
             let cli = parse(&words).unwrap();

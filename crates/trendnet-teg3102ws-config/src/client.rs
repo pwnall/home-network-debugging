@@ -17,14 +17,14 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::time::{Instant, sleep};
 
-use crate::api::{Effect, Job, MODEL_FILE, Request};
+use crate::api::{Effect, Job, MODEL_FILE, Request, Upload};
 use crate::area::Area;
 use crate::error::{Error, Result};
 use crate::json::{Lenient, one_line};
 use crate::mac::Mac;
 use crate::port::PortId;
 use crate::route::Route;
-use crate::settings::Presence;
+use crate::settings::{Presence, Stop};
 use crate::store::{Doubted, Store};
 
 /// The model that this library is for.
@@ -140,6 +140,25 @@ pub struct Timing {
     pub cable_test_limit: Duration,
     /// For the switch to answer at a new address.
     pub move_limit: Duration,
+    /// For the upload of a file with firmware.
+    pub upload_limit: Duration,
+    /// For the switch to notice that an upload is over, and to forget about a file.
+    pub cancel_limit: Duration,
+    /// From when the switch checked a file until it is told to write it. It holds the file for 12 seconds only, as far as
+    /// its scripts tell.
+    pub hold_limit: Duration,
+    /// For the connection with which it is told that. Together, they have to be less than these 12 seconds.
+    pub hold_connect: Duration,
+    /// Between looks at firmware that is being written.
+    pub write_poll: Duration,
+    /// The shortest time in which firmware can be written. The switch waits for 20 seconds after erasing.
+    pub write_least: Duration,
+    /// For firmware to be written.
+    pub write_limit: Duration,
+    /// For the answer to the request to write, after the switch says that it is done.
+    pub write_late: Duration,
+    /// For the first start with other firmware.
+    pub first_start_limit: Duration,
 }
 
 impl Default for Timing {
@@ -170,6 +189,15 @@ impl Default for Timing {
             undo_limit: seconds(15 * 60),
             cable_test_limit: seconds(120),
             move_limit: seconds(90),
+            upload_limit: seconds(15 * 60),
+            cancel_limit: seconds(30),
+            hold_limit: seconds(8),
+            hold_connect: seconds(3),
+            write_poll: seconds(2),
+            write_least: seconds(20),
+            write_limit: seconds(45 * 60),
+            write_late: seconds(60),
+            first_start_limit: seconds(15 * 60),
         }
     }
 }
@@ -204,6 +232,15 @@ impl Timing {
             undo_limit: millis(10_000),
             cable_test_limit: millis(2000),
             move_limit: millis(2000),
+            upload_limit: millis(5000),
+            cancel_limit: millis(500),
+            hold_limit: millis(5000),
+            hold_connect: millis(2000),
+            write_poll: millis(10),
+            write_least: millis(50),
+            write_limit: millis(4000),
+            write_late: millis(100),
+            first_start_limit: millis(6000),
         }
     }
 }
@@ -335,10 +372,87 @@ impl fmt::Debug for Switch {
     }
 }
 
+/// What is needed to send a request at once.
+pub(crate) struct Ready {
+    /// Gives up early if there is no connection.
+    http: reqwest::Client,
+    token: String,
+}
+
+/// What became of a file that was sent.
+#[derive(Debug)]
+pub(crate) enum Sent {
+    /// The switch took it.
+    Taken,
+    /// It was time to stop. The switch was told to forget about it.
+    Stopped,
+}
+
+/// A request, as it goes out.
+#[derive(Clone)]
+struct Exchange<'a> {
+    /// Another HTTP client than the usual one.
+    http: Option<&'a reqwest::Client>,
+    method: Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    body: Option<&'a Value>,
+    upload: Option<&'a Upload>,
+    token: Option<&'a str>,
+    /// What it is, for messages.
+    what: &'a str,
+    /// How long the answer can take. `None` if that is the usual time.
+    patience: Option<Duration>,
+    /// What the answer's envelope is called.
+    envelope: &'static str,
+}
+
+impl<'a> Exchange<'a> {
+    fn get(path: &'a str, what: &'a str) -> Self {
+        Self {
+            http: None,
+            method: Method::GET,
+            path,
+            query: None,
+            body: None,
+            upload: None,
+            token: None,
+            what,
+            patience: None,
+            envelope: "restful_res",
+        }
+    }
+
+    fn of(request: &'a Request) -> Self {
+        Self {
+            method: request.method.clone(),
+            query: request.query,
+            body: request.body.as_ref(),
+            upload: request.upload.as_ref(),
+            patience: request.patience,
+            envelope: if request.is_cgi() {
+                "cgi_res"
+            } else {
+                "restful_res"
+            },
+            ..Self::get(&request.path, &request.what)
+        }
+    }
+
+    fn with_token(self, token: &'a str) -> Self {
+        Self {
+            token: Some(token),
+            ..self
+        }
+    }
+}
+
 /// An HTTP answer.
 struct Reply {
     status: u16,
     body: Vec<u8>,
+    /// What its envelope is called.
+    envelope: &'static str,
 }
 
 impl Reply {
@@ -373,7 +487,7 @@ impl Reply {
         };
         let parsed = serde_json::from_slice::<Value>(&self.body).ok();
         let contents = parsed
-            .and_then(|mut value| value.get_mut("restful_res").map(Value::take))
+            .and_then(|mut value| value.get_mut(self.envelope).map(Value::take))
             .filter(Value::is_object);
         let Some(contents) = contents else {
             return Err(if self.success() {
@@ -422,27 +536,7 @@ impl Switch {
         login: Option<Login>,
         timing: Timing,
     ) -> Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            // The switch is on the local network.
-            .no_proxy()
-            // The API has no redirects, and a login would be repeated at the new address.
-            .redirect(Policy::none())
-            // The switch can close an idle connection at the same moment as a request goes out. It would not be
-            // clear then whether the request arrived.
-            .pool_max_idle_per_host(0)
-            .connect_timeout(timing.connect)
-            .timeout(timing.answer);
-        #[cfg(target_os = "linux")]
-        if let Some(interface) = route.interface() {
-            builder = builder.interface(interface);
-        }
-        if let Some((ip, _)) = route.local() {
-            builder = builder.local_address(std::net::IpAddr::from(ip));
-        }
-        let what = "setting up the HTTP client";
-        let http = builder
-            .build()
-            .map_err(|source| http_error(what, &route, source))?;
+        let http = http_client(&route, timing.connect, timing.answer)?;
         let base = Url::parse(&format!("http://{}/", route.address())).map_err(|error| {
             Error::Address {
                 host: route.to_string(),
@@ -569,6 +663,11 @@ impl Switch {
         other.changes_allowed = self.changes_allowed;
         other.expected_mac = self.known_mac()?;
         Ok(other)
+    }
+
+    /// The switch that this client recognized.
+    pub(crate) fn recognized_mac(&self) -> Option<Mac> {
+        self.recognized
     }
 
     /// The Ethernet address that the switch has to have, if one is known.
@@ -756,22 +855,36 @@ impl Switch {
         let token = self.ready_token().await?;
         let path = format!("/api{}", area.path());
         let reply = self
-            .exchange(Method::GET, &path, None, Some(&token), area.name(), None)
+            .exchange(Exchange::get(&path, area.name()).with_token(&token))
             .await?;
         let mut value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
         crate::area::hide_secrets(&mut value);
         Ok((reply.status, value))
     }
 
-    /// Reads something. Tries again if the connection fails.
     async fn get(&mut self, path: &str, what: &str) -> Result<Value> {
+        self.ask(&Exchange::get(path, what)).await
+    }
+
+    /// Sends a request that only reads, but is not about an area.
+    pub(crate) async fn ask_about(&mut self, request: &Request) -> Result<Value> {
+        request.check()?;
+        if request.effect != Effect::Look {
+            return Err(Error::Forbidding {
+                what: format!("{}, as if it would only read", request.what),
+            });
+        }
+        self.ask(&Exchange::of(request)).await
+    }
+
+    /// Reads something. Tries again if the connection fails.
+    async fn ask(&mut self, exchange: &Exchange<'_>) -> Result<Value> {
+        let what = exchange.what;
         let mut attempt = 1;
         let mut logged_in_again = false;
         loop {
             let token = self.ready_token().await?;
-            let reply = self
-                .exchange(Method::GET, path, None, Some(&token), what, None)
-                .await;
+            let reply = self.exchange(exchange.clone().with_token(&token)).await;
             // Reading once more does no harm, if this is how the switch says that the session ended.
             let unauthorized = reply.as_ref().is_ok_and(|reply| reply.status == 401);
             match reply.and_then(|reply| reply.open(what)) {
@@ -797,12 +910,7 @@ impl Switch {
     /// nothing else, as nothing was done then. What is worse when it is done twice is not sent again even then.
     pub(crate) async fn send(&mut self, request: &Request) -> Result<Value, Failure> {
         request.check()?;
-        if request.effect == Effect::Change && !self.changes_allowed {
-            return Err(Error::ReadOnly {
-                what: request.what.clone(),
-            }
-            .into());
-        }
+        self.allow(request)?;
         let mut sent = false;
         loop {
             let token = match self.token_for(request).await {
@@ -812,14 +920,7 @@ impl Switch {
             let again = sent || request.once;
             sent = true;
             let reply = self
-                .exchange(
-                    request.method.clone(),
-                    &request.path,
-                    request.body.as_ref(),
-                    Some(&token),
-                    &request.what,
-                    request.patience,
-                )
+                .exchange(Exchange::of(request).with_token(&token))
                 .await;
             let result = reply.and_then(|reply| {
                 if reply.status == 401 {
@@ -838,6 +939,114 @@ impl Switch {
                 Ok(contents) => return Ok(contents),
             }
         }
+    }
+
+    /// Gets what is needed to send a request at once later. This can take long, and may log in.
+    pub(crate) async fn get_ready(&mut self, request: &Request) -> Result<Ready> {
+        request.check()?;
+        self.allow(request)?;
+        let http = http_client(
+            &self.route,
+            self.timing.hold_connect.min(self.timing.connect),
+            self.timing.answer,
+        )?;
+        let token = self.token_for(request).await?;
+        Ok(Ready { http, token })
+    }
+
+    /// Sends a request once, and does nothing before that.
+    pub(crate) async fn send_ready(
+        &mut self,
+        request: &Request,
+        ready: &Ready,
+    ) -> Result<Value, Failure> {
+        request.check()?;
+        self.allow(request)?;
+        let exchange = Exchange {
+            http: Some(&ready.http),
+            ..Exchange::of(request).with_token(&ready.token)
+        };
+        let reply = self.exchange(exchange).await;
+        let result = reply.and_then(|reply| {
+            if reply.status == 401 {
+                self.token = None;
+            }
+            reply.open(&request.what)
+        });
+        result.map_err(|error| {
+            if matches!(error, Error::SessionExpired { .. }) {
+                self.token = None;
+            }
+            // Without a connection, nothing can have arrived.
+            let sent = !matches!(&error, Error::Http { source, .. } if source.is_connect());
+            Failure { error, sent }
+        })
+    }
+
+    /// Refuses requests that this client may not send, or not now.
+    fn allow(&self, request: &Request) -> Result<()> {
+        if request.effect == Effect::Change && !self.changes_allowed {
+            return Err(Error::ReadOnly {
+                what: request.what.clone(),
+            });
+        }
+        if request.installs {
+            return Ok(());
+        }
+        // Whoever wants to send it. This is the last place where it can be noticed.
+        self.refuse_while_writing()
+    }
+
+    /// Sends a file, until it is time to stop. The switch is told to forget about it then, before the connection ends: a
+    /// program that does not receive anything any more may not look whether it should stop.
+    pub(crate) async fn send_file(
+        &mut self,
+        request: &Request,
+        cancel: &Request,
+        stop: &mut Stop<'_>,
+    ) -> Result<Sent> {
+        request.check()?;
+        cancel.check()?;
+        self.allow(request)?;
+        // It takes a while, so the session should last.
+        self.refresh().await;
+        let token = self.token_for(request).await?;
+        let exchange = Exchange {
+            patience: Some(self.timing.upload_limit),
+            ..Exchange::of(request).with_token(&token)
+        };
+        let reply = {
+            let mut sending = std::pin::pin!(self.exchange(exchange));
+            let reply = tokio::select! {
+                biased;
+                () = stop.wait() => None,
+                reply = &mut sending => Some(reply),
+            };
+            let Some(reply) = reply else {
+                let cancelling = async {
+                    let told = self.exchange(Exchange::of(cancel).with_token(&token));
+                    // Whatever it says. The caller looks whether the file is gone.
+                    told.await.ok();
+                    sleep(self.timing.cancel_limit).await;
+                };
+                tokio::select! {
+                    _ = &mut sending => {}
+                    () = cancelling => {}
+                }
+                return Ok(Sent::Stopped);
+            };
+            reply
+        };
+        let answer = reply.and_then(|reply| reply.open(&request.what));
+        if matches!(answer, Err(Error::SessionExpired { .. })) {
+            self.token = None;
+        }
+        answer.map(|_| Sent::Taken)
+    }
+
+    /// Extends the session, so that the next request does not have to wait for that.
+    pub(crate) async fn extend_session(&mut self) {
+        self.refresh().await;
     }
 
     /// A token for a request. A change only gets one of a session in which the switch was recognized. One that does
@@ -900,7 +1109,7 @@ impl Switch {
 
     async fn job_result(&mut self, path: &str, what: &str) -> Result<Value> {
         let token = self.ready_token().await?;
-        self.exchange(Method::GET, path, None, Some(&token), what, None)
+        self.exchange(Exchange::get(path, what).with_token(&token))
             .await?
             .open(what)
     }
@@ -910,7 +1119,7 @@ impl Switch {
         let path = file_path(url, what)?;
         let token = self.ready_token().await?;
         let reply = self
-            .exchange(Method::GET, &path, None, Some(&token), what, None)
+            .exchange(Exchange::get(&path, what).with_token(&token))
             .await?;
         if reply.success() {
             Ok(reply.body)
@@ -950,14 +1159,7 @@ impl Switch {
         };
         let request = Request::refresh(&login.user);
         let reply = self
-            .exchange(
-                request.method.clone(),
-                &request.path,
-                request.body.as_ref(),
-                Some(&token.value),
-                &request.what,
-                None,
-            )
+            .exchange(Exchange::of(&request).with_token(&token.value))
             .await;
         match reply.and_then(|reply| reply.open(&request.what)) {
             Ok(contents) => {
@@ -1000,16 +1202,7 @@ impl Switch {
         let request = Request::login(&login.user, login.password.expose());
         request.check()?;
         self.login_tries += 1;
-        let reply = self
-            .exchange(
-                request.method.clone(),
-                &request.path,
-                request.body.as_ref(),
-                None,
-                &request.what,
-                None,
-            )
-            .await?;
+        let reply = self.exchange(Exchange::of(&request)).await?;
         let status = reply.status;
         let contents = match reply.envelope(&request.what) {
             Ok(contents) => contents,
@@ -1118,10 +1311,7 @@ impl Switch {
         let what = "the model";
         let mut attempt = 1;
         let reply = loop {
-            match self
-                .exchange(Method::GET, MODEL_FILE, None, None, what, None)
-                .await
-            {
+            match self.exchange(Exchange::get(MODEL_FILE, what)).await {
                 Err(Error::Http { .. }) if attempt < GET_ATTEMPTS => {
                     attempt += 1;
                     sleep(self.timing.retry).await;
@@ -1153,9 +1343,7 @@ impl Switch {
 
     /// Whether the switch answers at all, without a login.
     pub(crate) async fn answers(&self) -> bool {
-        let reply = self
-            .exchange(Method::GET, MODEL_FILE, None, None, "the model", None)
-            .await;
+        let reply = self.exchange(Exchange::get(MODEL_FILE, "the model")).await;
         reply.is_ok_and(|reply| reply.success())
     }
 
@@ -1196,14 +1384,7 @@ impl Switch {
         };
         let request = Request::logout();
         let reply = self
-            .exchange(
-                request.method,
-                &request.path,
-                None,
-                Some(&token.value),
-                &request.what,
-                None,
-            )
+            .exchange(Exchange::of(&request).with_token(&token.value))
             .await?;
         match reply.open(&request.what) {
             Ok(_) | Err(Error::SessionExpired { .. }) => Ok(()),
@@ -1212,29 +1393,31 @@ impl Switch {
     }
 
     /// One request and its answer.
-    async fn exchange(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&Value>,
-        token: Option<&str>,
-        what: &str,
-        patience: Option<Duration>,
-    ) -> Result<Reply> {
+    async fn exchange(&self, exchange: Exchange<'_>) -> Result<Reply> {
+        let Exchange {
+            method, path, what, ..
+        } = exchange;
         let failed = |source| http_error(what, &self.route, source);
         let mut url = self.base.clone();
         // Not by joining, as a path like //host would lead elsewhere.
         url.set_path(path);
-        let mut request = self.http.request(method, url);
-        if let Some(token) = token {
+        url.set_query(exchange.query);
+        let mut request = exchange.http.unwrap_or(&self.http).request(method, url);
+        if let Some(token) = exchange.token {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
-        if let Some(body) = body {
+        if let Some(body) = exchange.body {
             request = request
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.to_string());
         }
-        if let Some(patience) = patience {
+        if let Some(upload) = exchange.upload {
+            // As a whole, so that the length is known. A browser does not send chunks, either.
+            request = request
+                .header(CONTENT_TYPE, upload.content_type())
+                .body(upload.body());
+        }
+        if let Some(patience) = exchange.patience {
             request = request.timeout(patience.max(self.timing.answer));
         }
         let mut response = request.send().await.map_err(failed)?;
@@ -1249,12 +1432,40 @@ impl Switch {
                 });
             }
         }
-        Ok(Reply { status, body })
+        Ok(Reply {
+            status,
+            body,
+            envelope: exchange.envelope,
+        })
     }
 }
 
+fn http_client(route: &Route, connect: Duration, answer: Duration) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        // The switch is on the local network.
+        .no_proxy()
+        // The API has no redirects, and a login would be repeated at the new address.
+        .redirect(Policy::none())
+        // The switch can close an idle connection at the same moment as a request goes out. It would not be
+        // clear then whether the request arrived.
+        .pool_max_idle_per_host(0)
+        .connect_timeout(connect)
+        .timeout(answer);
+    #[cfg(target_os = "linux")]
+    if let Some(interface) = route.interface() {
+        builder = builder.interface(interface);
+    }
+    if let Some((ip, _)) = route.local() {
+        builder = builder.local_address(std::net::IpAddr::from(ip));
+    }
+    let what = "setting up the HTTP client";
+    builder
+        .build()
+        .map_err(|source| http_error(what, route, source))
+}
+
 /// Error codes of `GET`s which mean that there is nothing to read, as opposed to something being wrong.
-fn means_unavailable(code: i64) -> bool {
+pub(crate) fn means_unavailable(code: i64) -> bool {
     matches!(code, -1 | 1 | 2711..=2715 | 6000..=6004 | 6100)
 }
 
@@ -1318,7 +1529,40 @@ mod tests {
         Reply {
             status,
             body: body.as_bytes().to_vec(),
+            envelope: "restful_res",
         }
+    }
+
+    /// The switch holds a file for 12 seconds.
+    #[test]
+    fn what_is_written_is_still_held() {
+        let timing = Timing::default();
+        assert!(timing.hold_limit + timing.hold_connect < Duration::from_secs(12));
+    }
+
+    /// Whoever cannot be reached did not get anything. Whoever does not answer may have.
+    #[tokio::test]
+    async fn what_was_not_sent_is_known() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let route = Route::new(&address.to_string()).unwrap();
+        let timing = Timing::for_tests();
+        let ready = Ready {
+            http: http_client(&route, timing.hold_connect, timing.answer).unwrap(),
+            token: "made-up".to_owned(),
+        };
+        let mut switch = Switch::with_timing("switch", route, None, timing)
+            .unwrap()
+            .allow_changes();
+        let request = Request::write_image(crate::firmware::PartitionId::Two);
+        let hang_up = async {
+            drop(listener.accept().await.unwrap());
+        };
+        let (answer, ()) = tokio::join!(switch.send_ready(&request, &ready), hang_up);
+        assert!(answer.unwrap_err().sent);
+        drop(listener);
+        let failure = switch.send_ready(&request, &ready).await.unwrap_err();
+        assert!(!failure.sent, "{failure:?}");
     }
 
     #[test]
@@ -1429,6 +1673,27 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn answers_about_files_have_another_envelope() {
+        let open = |status, body: &str| {
+            let reply = Reply {
+                envelope: "cgi_res",
+                ..reply(status, body)
+            };
+            reply.open("x")
+        };
+        let good = open(200, r#"{"cgi_res": {"errCode": 0, "message": "1.00.17"}}"#);
+        assert_eq!(good.unwrap()["message"], "1.00.17");
+        let refused = open(200, r#"{"cgi_res": {"errCode": 3, "message": "no"}}"#);
+        assert!(matches!(refused, Err(Error::Api { code: 3, .. })));
+        // The other envelope is not an answer to this.
+        let other = open(200, r#"{"restful_res": {"errCode": 0}}"#);
+        assert!(matches!(other, Err(Error::Answer { .. })));
+        let error = open(500, r#"{"cgi_res": {"errCode": 0}}"#);
+        assert!(matches!(error, Err(Error::Status { status: 500, .. })));
+        assert!(matches!(open(401, ""), Err(Error::SessionExpired { .. })));
     }
 
     #[test]

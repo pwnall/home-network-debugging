@@ -52,6 +52,28 @@ fn writer() -> Switch {
     reader(&key()).allow_changes()
 }
 
+/// What the switch says about uploads and writes while there are none was not seen before. If it is something else than
+/// expected, `firmware install` refuses to work.
+#[tokio::test]
+#[ignore = "talks to the real switches"]
+async fn read_firmware_is_understood() {
+    for key in SWITCHES {
+        let mut switch = reader(key);
+        let status = switch.firmware_status().await.unwrap();
+        println!(
+            "{key}: runs {:?}; partitions {:?}; writing {:?}; uploads {:?}; obstacles {:?}",
+            status.version,
+            status.partitions,
+            status.upgrade,
+            status.upload,
+            status.obstacles()
+        );
+        assert!(status.unread.is_empty(), "{key}: {:?}", status.unread);
+        assert!(status.upgrade.unwrap().is_idle(), "{key}");
+        assert!(status.upload.unwrap().is_idle(), "{key}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "talks to the real switches"]
 async fn read_identities_differ() {

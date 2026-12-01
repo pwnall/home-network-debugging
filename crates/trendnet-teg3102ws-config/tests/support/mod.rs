@@ -7,13 +7,18 @@
 
 #![allow(dead_code)]
 
+pub mod firmware;
+pub mod made_up;
+pub mod tool;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use firmware::{Firmware, parse_multipart};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream};
 use trendnet_teg3102ws_config::clock::{parse_time, utc};
 use trendnet_teg3102ws_config::{Login, Password, Route, Store, Switch, Timing};
@@ -36,6 +41,9 @@ pub const YEAR_2000: u64 = 946_684_800;
 /// A clock that changes by more seconds than this jumps.
 const JUMP: u64 = 300;
 
+/// Where files are sent to.
+const CGI: &str = "/cgi-bin/data.cgi?";
+
 /// The path of the model file, which needs no login.
 const MODEL_FILE: &str = "/static/js/module_name.js";
 
@@ -49,6 +57,8 @@ pub struct Received {
     pub method: String,
     pub path: String,
     pub body: Value,
+    /// The body of requests about files, with its type.
+    pub raw: Option<(String, Vec<u8>)>,
     pub token: Option<String>,
 }
 
@@ -83,6 +93,8 @@ enum Reply {
     HangUp,
     /// Nothing happens.
     Silence,
+    /// The same, later.
+    After(Duration, Box<Self>),
 }
 
 /// What a job does when it is done.
@@ -142,6 +154,11 @@ pub struct State {
     stale: BTreeMap<String, (Value, u32)>,
     /// Requests that are not answered because the switch restarts.
     down_looks: u32,
+
+    /// The firmware, with its own knobs.
+    pub firmware: Firmware,
+    /// Something else in the log.
+    pub log_message: Option<String>,
 
     // Knobs.
     pub mac: String,
@@ -526,6 +543,8 @@ impl State {
             address: Ipv4Addr::LOCALHOST.into(),
             stale: BTreeMap::new(),
             down_looks: 0,
+            firmware: Firmware::new(),
+            log_message: None,
             mac: SWITCH_MAC.to_owned(),
             model: "TEG-3102WS".to_owned(),
             model_file: Some("{'modelName':'TEG-3102WS'}\n".to_owned()),
@@ -655,6 +674,10 @@ impl State {
 
     /// Does what the switch does by itself after a while.
     fn pass_time(&mut self) {
+        if self.firmware.pass_time() {
+            self.power_cycle();
+            self.down_looks = self.restart_looks;
+        }
         let now = Instant::now();
         let due: Vec<_> = self
             .jobs
@@ -694,6 +717,7 @@ impl State {
         self.counters.clear();
         self.errors.clear();
         self.jobs.clear();
+        self.firmware.start();
     }
 
     /// Somebody changes something on the web page, which then saves everything.
@@ -772,6 +796,12 @@ impl State {
                 None => Reply::Text(404, "<html>not found</html>".to_owned()),
             };
         }
+        if self.firmware.stalls && self.firmware.is_writing() {
+            return Reply::HangUp;
+        }
+        if let Some(query) = request.path.strip_prefix(CGI) {
+            return self.cgi(&request, query);
+        }
         let Some(path) = request.path.strip_prefix("/api") else {
             return self.file(&request);
         };
@@ -785,12 +815,7 @@ impl State {
             }
             return self.login(&request);
         }
-        let valid = request
-            .token
-            .as_ref()
-            .and_then(|token| self.tokens.get(token))
-            .is_some_and(|expires| expires.is_none_or(|at| Instant::now() < at));
-        if !valid {
+        if !self.knows(&request) {
             return Reply::Text(401, String::new());
         }
         if self.forbids.contains(path) {
@@ -801,9 +826,64 @@ impl State {
                 self.failing_reads -= 1;
                 return Reply::Text(503, "busy".to_owned());
             }
-            return self.read(path);
+            let delay = self.firmware.delay(path);
+            let reply = match self.firmware.upgrade_status_fails {
+                Some(status) if path == "/system/firmware/upgrade_status" => {
+                    Reply::Text(status, "busy".to_owned())
+                }
+                _ => self.read(path),
+            };
+            return match delay {
+                Some(delay) => Reply::After(delay, Box::new(reply)),
+                None => reply,
+            };
         }
         self.write(&request, path)
+    }
+
+    /// Whether a request has a session.
+    fn knows(&self, request: &Received) -> bool {
+        request
+            .token
+            .as_ref()
+            .and_then(|token| self.tokens.get(token))
+            .is_some_and(|expires| expires.is_none_or(|at| Instant::now() < at))
+    }
+
+    /// Requests about files.
+    fn cgi(&mut self, request: &Received, query: &str) -> Reply {
+        if !self.knows(request) {
+            return Reply::Text(401, String::new());
+        }
+        let contents = match (request.method.as_str(), query) {
+            ("GET", "upload_status") if self.firmware.does_not_tell => {
+                return Reply::Text(404, "<html>not found</html>".to_owned());
+            }
+            ("GET", "upload_status") => self.firmware.upload_status(),
+            ("POST", "image_upload") => {
+                if self.firmware.upload_unauthorized {
+                    self.tokens.clear();
+                    return Reply::Text(401, String::new());
+                }
+                let parts = request
+                    .raw
+                    .as_ref()
+                    .and_then(|(kind, body)| parse_multipart(kind, body));
+                if self.firmware.session_ends_in_upload {
+                    self.tokens.clear();
+                }
+                self.firmware.upload(parts)
+            }
+            ("POST", "image_check") => self.firmware.check(),
+            ("POST", "cancel_proc") => self.firmware.cancel_upload(),
+            ("POST", "cancel_upgrade_prepare") => self.firmware.cancel_prepare(),
+            _ => {
+                let what = format!("an unknown request: {}", request.line());
+                self.firmware.harm.push(what);
+                json!({"errCode": 9, "message": "Query not exist"})
+            }
+        };
+        Reply::Json(200, json!({ "cgi_res": contents }))
     }
 
     fn refuse(&self, code: i64) -> Reply {
@@ -965,15 +1045,20 @@ impl State {
                 "deviceName": self.running["/system/settings"]["deviceName"],
                 "systemDateTime": self.date_text(), "upTime": self.uptime(),
                 "macAddr": self.mac, "serialNo": SERIAL, "checkCode": CHECK_CODE, "modelName": self.model,
-                "totalPorts": 10, "fiberPortCount": 2, "firmwareVersion": "v1.00.16", "fanStatus": "none",
-                "temperature": 0, "hardwareVersion": "v1.0R", "isFirstLogin": self.default_password,
+                "totalPorts": 10, "fiberPortCount": 2, "firmwareVersion": self.firmware.version, "fanStatus": "none",
+                "temperature": 0, "hardwareVersion": self.firmware.hardware, "isFirstLogin": self.default_password,
             }})),
             "/system/utilization" => Self::ok(json!({"systemUtilization": {
                 "cpuUtil": {"usr": 2.79, "sys": 1.49, "idle": 95.72},
                 "memUtil": {"total": 491_036, "used": 231_864},
             }})),
             "/system/boardinfo" => Self::ok(json!({"boardInfo": {"sensorType": "NONE",
-                "maxFrontPortNo": 10, "maxL2TableSize": 16384}})),
+                "maxFrontPortNo": 10, "maxL2TableSize": 16384, "flashType": self.firmware.flash_type,
+                "fwPartitionNo": self.firmware.partition_count}})),
+            "/system/firmware" => Self::ok(json!({ "fwConfs": self.firmware.show() })),
+            "/system/firmware/upgrade_status" if !self.firmware.does_not_tell => {
+                Self::ok(json!({ "upgradeStatusConf": self.firmware.show_upgrade() }))
+            }
             "/ports" => Self::ok(json!({"portConfs": self.ports()})),
             "/ports/statistics/" => Self::ok(json!({"portStats": self.statistics()})),
             "/macaddr" => {
@@ -1027,9 +1112,10 @@ impl State {
             "/lldp/remote" => Self::ok(json!({"lldpRemoteInfo": [{"portNo": 9,
                 "chassisID": OTHER_SWITCH_MAC, "sysName": "\u{1b}[2Jother", "remoteID": "9"}]})),
             "/system/settings/log/advanced/RAM" | "/system/settings/log/advanced/Flash" => {
+                let message = self.log_message.as_deref().unwrap_or("Port 3 link up");
                 Self::ok(json!({"syslogMsg": [
                     {"idx": 0, "time": 946_688_727, "category": "PORT", "severity": "notice",
-                        "msg": "Port 3 link up"},
+                        "msg": message},
                     {"idx": 1, "time": 1_764_000_000, "category": "CLI", "severity": "info",
                         "msg": "Login as admin"},
                 ]}))
@@ -1183,6 +1269,9 @@ impl State {
             }
             _ => {}
         }
+        if self.firmware.is_writing() && !path.starts_with("/system/firmware") {
+            self.firmware.harm.push(format!("{path} during a write"));
+        }
         if let Some(code) = self.refuses.get(path).copied() {
             return self.refuse(code);
         }
@@ -1232,6 +1321,23 @@ impl State {
                 self.saves += 1;
                 self.web_page_saves();
                 Self::ok(json!({}))
+            }
+            ("PATCH", "/system/firmware/advanced") => {
+                let began = !self.firmware.is_writing();
+                if let Err(code) = self.firmware.patch(body) {
+                    return self.refuse(code);
+                }
+                let answer = Self::ok(json!({}));
+                match began && self.firmware.is_writing() && self.firmware.answers_at_end {
+                    true => Reply::After(self.firmware.write_time, Box::new(answer)),
+                    false => answer,
+                }
+            }
+            // Writes the active partition, and restarts.
+            (_, path) if path.starts_with("/system/firmware") => {
+                let what = format!("an unknown request: {}", request.line());
+                self.firmware.harm.push(what);
+                self.refuse(-1)
             }
             ("POST", "/system/reboot") => {
                 match body.get("factoryReset") {
@@ -1542,10 +1648,10 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     let Ok(local) = stream.local_addr() else {
         return;
     };
-    let Some(request) = read_request(&mut stream).await else {
+    let Some(request) = read_request(&mut stream, &state).await else {
         return;
     };
-    let (reply, moved_to) = {
+    let (mut reply, moved_to) = {
         let mut state = state.lock().unwrap();
         let before = state.address;
         let reply = state.handle(request, local.ip());
@@ -1554,6 +1660,10 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     if let Some(address) = moved_to {
         let listener = TcpListener::bind((address, local.port())).await.unwrap();
         listen(listener, state);
+    }
+    if let Reply::After(time, later) = reply {
+        tokio::time::sleep(time).await;
+        reply = *later;
     }
     let mut more = String::new();
     let (status, kind, body) = match reply {
@@ -1564,7 +1674,7 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) {
         Reply::Json(status, value) => (status, "application/json", value.to_string().into_bytes()),
         Reply::Text(status, text) => (status, "text/html", text.into_bytes()),
         Reply::Bytes(bytes) => (200, "application/octet-stream", bytes),
-        Reply::HangUp => return,
+        Reply::HangUp | Reply::After(..) => return,
         Reply::Silence => {
             // Until the client gives up.
             let mut rest = [0; 16];
@@ -1581,7 +1691,51 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     let _ = stream.shutdown().await;
 }
 
-async fn read_request(stream: &mut TcpStream) -> Option<Received> {
+/// What becomes of the rest of a file that is being received.
+async fn receive_file(
+    stream: &mut TcpStream,
+    body: &mut Vec<u8>,
+    length: usize,
+    state: &Mutex<State>,
+) -> Option<()> {
+    let (stops, hangs) = {
+        let mut state = state.lock().unwrap();
+        state.firmware.cancelled = false;
+        let knobs = &state.firmware;
+        (knobs.upload_stops_after, knobs.upload_hangs_after)
+    };
+    let mut chunk = [0; 4096];
+    while body.len() < length {
+        let limit = stops.or(hangs).filter(|limit| body.len() >= *limit);
+        if limit.is_some() {
+            state.lock().unwrap().firmware.uploading = Some(40);
+            // Until somebody says that this should stop, or forever for a connection that is gone.
+            if hangs.is_some() {
+                while !state.lock().unwrap().firmware.cancelled {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Somebody who stops as they should waits for an answer, and for longer than this.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let ready = stream.ready(Interest::READABLE);
+                let ready = tokio::time::timeout(Duration::from_millis(5), ready).await;
+                let ended =
+                    ready.is_ok_and(|ready| ready.is_ok_and(|ready| ready.is_read_closed()));
+                state.lock().unwrap().firmware.ended_uncancelled = ended;
+            }
+            return None;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => {
+                state.lock().unwrap().firmware.uploading = Some(40);
+                return None;
+            }
+            Ok(read) => body.extend_from_slice(&chunk[..read]),
+        }
+    }
+    Some(())
+}
+
+async fn read_request(stream: &mut TcpStream, state: &Mutex<State>) -> Option<Received> {
     let mut data = Vec::new();
     let mut chunk = [0; 4096];
     let head_end = loop {
@@ -1606,16 +1760,24 @@ async fn read_request(stream: &mut TcpStream) -> Option<Received> {
         .and_then(|length| length.parse().ok())
         .unwrap_or_default();
     let mut body = data[head_end + 4..].to_vec();
+    if path.ends_with("image_upload") {
+        receive_file(stream, &mut body, length, state).await?;
+    }
     while body.len() < length {
         match stream.read(&mut chunk).await {
             Ok(0) | Err(_) => return None,
             Ok(read) => body.extend_from_slice(&chunk[..read]),
         }
     }
+    let path_is_cgi = path.starts_with(CGI);
     Some(Received {
         method,
         path,
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        raw: path_is_cgi.then(|| {
+            let kind = headers.get("content-type").cloned();
+            (kind.unwrap_or_default(), body)
+        }),
         token: headers
             .get("authorization")
             .and_then(|value| value.strip_prefix("Bearer "))

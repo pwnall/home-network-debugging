@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::tar;
+
 const HEADER: usize = 64;
-const BLOCK: usize = 512;
 
 /// Whether the settings in two backups differ. `None` if that cannot be told.
 ///
@@ -17,46 +18,20 @@ pub fn differ(one: &[u8], other: &[u8]) -> Option<bool> {
 }
 
 /// The files with their contents. `None` if this is not what is known of the switch.
-fn files(backup: &[u8]) -> Option<BTreeMap<&[u8], &[u8]>> {
-    let mut rest = backup.get(HEADER..)?;
-    let mut files = BTreeMap::new();
-    loop {
-        let (entry, contents) = rest.split_at_checked(BLOCK)?;
-        if entry.iter().all(|&byte| byte == 0) {
-            break;
-        }
-        if checksum(entry) != octal(&entry[148..156])? {
-            return None;
-        }
-        let size = octal(&entry[124..136])?;
-        let name = &entry[..100];
-        let end = name.iter().position(|&byte| byte == 0).unwrap_or(100);
-        files.insert(&name[..end], contents.get(..size)?);
-        rest = contents.get(size.checked_next_multiple_of(BLOCK)?..)?;
-    }
-    (!files.is_empty()).then_some(files)
-}
-
-fn octal(field: &[u8]) -> Option<usize> {
-    let text = std::str::from_utf8(field).ok()?;
-    usize::from_str_radix(text.trim_matches(['\0', ' ']), 8).ok()
-}
-
-/// The sum of the bytes of an entry, with spaces in place of the sum itself.
-fn checksum(entry: &[u8]) -> usize {
-    entry
+pub fn files(backup: &[u8]) -> Option<BTreeMap<&[u8], &[u8]>> {
+    let archive = tar::read(backup.get(HEADER..)?)?;
+    let files: BTreeMap<_, _> = archive
+        .entries
         .iter()
-        .enumerate()
-        .map(|(place, &byte)| match place {
-            148..156 => usize::from(b' '),
-            _ => usize::from(byte),
-        })
-        .sum()
+        .map(|entry| (entry.name, entry.contents))
+        .collect();
+    (!files.is_empty()).then_some(files)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tar::BLOCK;
 
     fn backup(stamp: u8, files: &[(&str, &[u8], u32)]) -> Vec<u8> {
         let mut all = vec![stamp; HEADER];
@@ -65,8 +40,9 @@ mod tests {
             entry[..name.len()].copy_from_slice(name.as_bytes());
             entry[124..136].copy_from_slice(format!("{:011o}\0", contents.len()).as_bytes());
             entry[136..148].copy_from_slice(format!("{time:011o}\0").as_bytes());
-            let sum = format!("{:06o}\0 ", checksum(&entry));
-            entry[148..156].copy_from_slice(sum.as_bytes());
+            entry[148..156].fill(b' ');
+            let sum: usize = entry.iter().map(|&byte| usize::from(byte)).sum();
+            entry[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
             all.extend_from_slice(&entry);
             all.extend_from_slice(contents);
             all.resize(HEADER + (all.len() - HEADER).next_multiple_of(BLOCK), 0);

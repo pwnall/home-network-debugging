@@ -5,7 +5,9 @@
 //! it was seen to answer success and do nothing.
 
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -13,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::area::{Area, Kind};
 use crate::error::{Error, Result};
+use crate::firmware::{FILE_LIMIT, MAGIC, PartitionId, Version};
 use crate::port::PortId;
 use crate::settings::AreaSettings;
 
@@ -23,6 +26,13 @@ const FACTORY_RESET: bool = false;
 
 /// A file that says which model this is. Needs no login. The login page reads it as well.
 pub(crate) const MODEL_FILE: &str = "/static/js/module_name.js";
+
+/// Where the web page sends files to, and asks about them. Not below `/api`.
+const CGI: &str = "/cgi-bin/data.cgi";
+
+/// Where firmware is written from and partitions are chosen. The one without `advanced` is another request, which writes
+/// the partition that it calls active, and restarts. It must never be used.
+const FIRMWARE: &str = "/system/firmware/advanced";
 
 /// How the result of a job is judged. The web page does it like this, too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +48,8 @@ pub(crate) enum Job {
 pub(crate) enum Effect {
     /// Begins, extends or ends a session.
     Session,
+    /// Only reads.
+    Look,
     /// Has the switch look at the network.
     Diagnosis,
     /// Changes something.
@@ -52,9 +64,13 @@ pub(crate) struct Request {
     pub what: String,
     pub effect: Effect,
     pub method: Method,
-    /// With `/api`.
+    /// With `/api`, unless it is a request about files.
     pub path: String,
+    /// What comes after the path.
+    pub query: Option<&'static str>,
     pub body: Option<Value>,
+    /// A file in place of the body.
+    pub upload: Option<Upload>,
     /// Whether the switch does it after its answer, and tells the result in a file.
     pub job: Option<Job>,
     /// How long the answer can take. `None` if that is the usual time.
@@ -62,6 +78,73 @@ pub(crate) struct Request {
     /// Whether doing it twice is worse than not doing it. Then it is not even sent again after an answer that
     /// says that the session ended, as that could be because the switch did it.
     pub once: bool,
+    /// Whether it is part of an installation. Everything else has to wait while firmware is written.
+    pub installs: bool,
+}
+
+/// A file that is sent to the switch like a browser does.
+#[derive(Clone)]
+pub(crate) struct Upload {
+    boundary: String,
+    /// What is sent: the file, and what is around it.
+    body: Arc<Vec<u8>>,
+    /// Where the file is in it.
+    file: std::ops::Range<usize>,
+}
+
+impl Upload {
+    fn new(name: &str, contents: &[u8]) -> Self {
+        let mut boundary = new_boundary();
+        while has(contents, boundary.as_bytes()) {
+            boundary = new_boundary();
+        }
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        let start = body.len();
+        body.extend_from_slice(contents);
+        let file = start..body.len();
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Self {
+            boundary,
+            body: Arc::new(body),
+            file,
+        }
+    }
+
+    /// The type of what is sent. Browsers do not put the boundary in quotation marks, and small programs like the one
+    /// in the switch would take them for a part of it.
+    pub fn content_type(&self) -> String {
+        format!("multipart/form-data; boundary={}", self.boundary)
+    }
+
+    /// What is sent.
+    pub fn body(&self) -> Vec<u8> {
+        self.body.to_vec()
+    }
+
+    /// Whether the file is firmware. Only its beginning and its size are looked at here.
+    fn is_firmware(&self) -> bool {
+        let file = &self.body[self.file.clone()];
+        file.starts_with(&MAGIC.to_be_bytes()) && file.len() < FILE_LIMIT
+    }
+}
+
+/// A text that no file has in it.
+fn new_boundary() -> String {
+    // Not a secret. It only has to be another one each time.
+    let number = RandomState::new().build_hasher().finish();
+    format!("----WebKitFormBoundary{number:016x}")
+}
+
+fn has(contents: &[u8], text: &[u8]) -> bool {
+    let first = text.first();
+    contents
+        .iter()
+        .enumerate()
+        .any(|(at, byte)| Some(byte) == first && contents[at..].starts_with(text))
 }
 
 impl Request {
@@ -77,11 +160,29 @@ impl Request {
             effect,
             method,
             path: format!("/api{path}"),
+            query: None,
             body,
+            upload: None,
             job: None,
             patience: None,
             once: false,
+            installs: false,
         }
+    }
+
+    /// A request about files.
+    fn cgi(what: &str, effect: Effect, method: Method, query: &'static str) -> Self {
+        Self {
+            path: CGI.to_owned(),
+            query: Some(query),
+            installs: true,
+            ..Self::new(what, effect, method, "", None)
+        }
+    }
+
+    /// Whether it is a request about files. The answer looks different then.
+    pub(crate) fn is_cgi(&self) -> bool {
+        self.path == CGI
     }
 
     fn change(what: impl Into<String>, path: &str, body: Value) -> Self {
@@ -116,18 +217,59 @@ impl Request {
             // Saves by itself. Saving to flash is a step of its own.
             "autosave",
         ];
-        let path = self.path.to_ascii_lowercase();
-        if forbidden.iter().any(|word| path.contains(word)) || path.contains("..") {
-            return Err(Error::Forbidding {
-                what: self.path.clone(),
-            });
-        }
         if self.body.as_ref().is_some_and(erases) {
             return Err(Error::Forbidding {
                 what: "a factory reset".to_owned(),
             });
         }
+        if self.is_about_firmware() {
+            return Ok(());
+        }
+        let path = self.path.to_ascii_lowercase();
+        let odd = path.contains("..") || path.contains('?') || !path.starts_with("/api/");
+        if forbidden.iter().any(|word| path.contains(word)) || odd {
+            return Err(Error::Forbidding {
+                what: self.path.clone(),
+            });
+        }
+        if self.query.is_some() || self.upload.is_some() {
+            return Err(Error::Forbidding {
+                what: format!("a file or a query for {}", self.path),
+            });
+        }
+        if let Some(name) = self.body.as_ref().and_then(about_firmware) {
+            return Err(Error::Forbidding {
+                what: format!("{name} for {}", self.path),
+            });
+        }
         Ok(())
+    }
+
+    /// Whether this is one of the few requests about firmware that this library sends, and nothing near it.
+    fn is_about_firmware(&self) -> bool {
+        let Some(path) = self.path.strip_prefix("/api") else {
+            let known = match (self.method.as_str(), self.query) {
+                ("GET", Some("upload_status"))
+                | ("POST", Some("image_check" | "cancel_proc" | "cancel_upgrade_prepare")) => {
+                    self.upload.is_none()
+                }
+                ("POST", Some("image_upload")) => {
+                    self.upload.as_ref().is_some_and(Upload::is_firmware)
+                }
+                _ => false,
+            };
+            return known && self.path == CGI && self.body.is_none();
+        };
+        if self.query.is_some() || self.upload.is_some() {
+            return false;
+        }
+        match (self.method.as_str(), path, &self.body) {
+            ("GET", "/system/firmware/upgrade_status", None) => true,
+            ("PATCH", FIRMWARE, Some(body)) => PartitionId::ALL.into_iter().any(|partition| {
+                *body == written_to(partition) || *body == started_from(partition)
+            }),
+            _ => false,
+        }
     }
 
     pub(crate) fn login(user: &str, password: &str) -> Self {
@@ -193,6 +335,70 @@ impl Request {
             Some(body),
         )
         .only_once()
+    }
+
+    /// Whether a file is being uploaded, and how much of it is there.
+    pub(crate) fn upload_status() -> Self {
+        let what = "the status of uploads";
+        Self::cgi(what, Effect::Look, Method::GET, "upload_status")
+    }
+
+    /// Whether firmware is being written.
+    pub(crate) fn upgrade_status() -> Self {
+        let what = "the status of firmware upgrades";
+        let path = "/system/firmware/upgrade_status";
+        Self {
+            installs: true,
+            ..Self::new(what, Effect::Look, Method::GET, path, None)
+        }
+    }
+
+    /// Puts a file with firmware into the memory of the switch. Writes nothing.
+    pub(crate) fn upload_image(version: Version, contents: &[u8]) -> Self {
+        let name = format!("TEG-3102WS_fw_v{version}.imag");
+        let what = "the upload of the firmware";
+        Self {
+            upload: Some(Upload::new(&name, contents)),
+            ..Self::cgi(what, Effect::Change, Method::POST, "image_upload")
+        }
+        .only_once()
+    }
+
+    /// Has the switch unpack the file, and tell its version. Writes nothing.
+    pub(crate) fn check_image() -> Self {
+        let what = "the check of the firmware by the switch";
+        Self::cgi(what, Effect::Change, Method::POST, "image_check").with_patience(180)
+    }
+
+    /// Ends an upload that is going on.
+    pub(crate) fn cancel_upload() -> Self {
+        let what = "the end of the upload";
+        Self::cgi(what, Effect::Change, Method::POST, "cancel_proc")
+    }
+
+    /// Forgets about an upload that is complete.
+    pub(crate) fn cancel_image() -> Self {
+        let what = "the end of the preparations";
+        Self::cgi(what, Effect::Change, Method::POST, "cancel_upgrade_prepare")
+    }
+
+    /// Writes the file that was uploaded and checked to a partition.
+    ///
+    /// A second time, it would erase what it just wrote. Nobody knows what the switch does when the connection ends in
+    /// the middle, so there is no giving up, either.
+    pub(crate) fn write_image(partition: PartitionId) -> Self {
+        let what = format!("writing the firmware to partition {partition}");
+        Self {
+            installs: true,
+            ..Self::change(what, FIRMWARE, written_to(partition))
+        }
+        .only_once()
+    }
+
+    /// Chooses the partition for the next start.
+    pub(crate) fn start_from(partition: PartitionId) -> Self {
+        let what = format!("choosing partition {partition} for the next start");
+        Self::change(what, FIRMWARE, started_from(partition)).only_once()
     }
 
     pub(crate) fn clear_counters(port: PortId) -> Self {
@@ -415,6 +621,40 @@ pub(crate) fn clock_settings() -> [(&'static str, Value); 4] {
         ("timezone_state", 1.into()),
         ("timezone_idx", 0.into()),
     ]
+}
+
+/// What has firmware written. The page sends the same. The switch would take `factoryReset` as well, which is not sent at
+/// all. Partition 0 would be both, and a restart is a step of its own.
+fn written_to(partition: PartitionId) -> Value {
+    json!({ "upgradePartition": partition.number(), "upgradeImageChecked": true, "reboot": false })
+}
+
+/// What chooses the partition for the next start.
+fn started_from(partition: PartitionId) -> Value {
+    json!({ "activePartition": partition.number() })
+}
+
+/// The name of something in a body that has to do with firmware, or with where it comes from.
+fn about_firmware(value: &Value) -> Option<&str> {
+    const NAMES: [&str; 7] = [
+        "upgradepartition",
+        "upgradeimagechecked",
+        "upgradeurl",
+        "activepartition",
+        "reboot",
+        "restoreurl",
+        "tftpserver",
+    ];
+    match value {
+        Value::Object(object) => object.iter().find_map(|(name, value)| {
+            let known = NAMES.contains(&name.to_ascii_lowercase().as_str());
+            known
+                .then_some(name.as_str())
+                .or_else(|| about_firmware(value))
+        }),
+        Value::Array(entries) => entries.iter().find_map(about_firmware),
+        _ => None,
+    }
 }
 
 /// A new address for the switch, with what is sent along.
@@ -850,9 +1090,247 @@ mod tests {
             ("flash", include_str!("flash.rs")),
             ("guard", include_str!("guard.rs")),
             ("settings", include_str!("settings.rs")),
+            ("activate", include_str!("firmware/activate.rs")),
+            ("follow", include_str!("firmware/follow.rs")),
+            ("install", include_str!("firmware/install.rs")),
+            ("state", include_str!("firmware/state.rs")),
         ] {
-            assert!(!source.contains("factoryReset"), "{file}");
-            assert!(!source.contains("system/reboot"), "{file}");
+            for word in [
+                "factoryReset",
+                "system/reboot",
+                "firmware/advanced",
+                "image_upload",
+                "upgradePartition",
+            ] {
+                assert!(!source.contains(word), "{file}: {word}");
+            }
+        }
+    }
+
+    /// The beginning of a file with firmware.
+    fn image() -> Vec<u8> {
+        [&MAGIC.to_be_bytes()[..], b"made up\r\n--x"].concat()
+    }
+
+    fn version() -> Version {
+        Version::parse("1.00.17").unwrap()
+    }
+
+    #[test]
+    fn requests_about_firmware_are_sent_like_the_web_page_does() {
+        let table = [
+            (
+                Request::upload_status(),
+                "GET /cgi-bin/data.cgi?upload_status",
+                json!(null),
+            ),
+            (
+                Request::upgrade_status(),
+                "GET /api/system/firmware/upgrade_status",
+                json!(null),
+            ),
+            (
+                Request::check_image(),
+                "POST /cgi-bin/data.cgi?image_check",
+                json!(null),
+            ),
+            (
+                Request::cancel_upload(),
+                "POST /cgi-bin/data.cgi?cancel_proc",
+                json!(null),
+            ),
+            (
+                Request::cancel_image(),
+                "POST /cgi-bin/data.cgi?cancel_upgrade_prepare",
+                json!(null),
+            ),
+            (
+                Request::write_image(PartitionId::Two),
+                "PATCH /api/system/firmware/advanced",
+                json!({"upgradePartition": 2, "upgradeImageChecked": true, "reboot": false}),
+            ),
+            (
+                Request::start_from(PartitionId::One),
+                "PATCH /api/system/firmware/advanced",
+                json!({"activePartition": 1}),
+            ),
+        ];
+        for (request, line, body) in table {
+            request.check().unwrap();
+            let query = request
+                .query
+                .map_or_else(String::new, |query| format!("?{query}"));
+            assert_eq!(format!("{} {}{query}", request.method, request.path), line);
+            assert_eq!(request.body.clone().unwrap_or(Value::Null), body, "{line}");
+            assert!(request.upload.is_none());
+            assert_eq!(request.is_cgi(), line.contains("cgi-bin"));
+            // Choosing a partition has to wait for a write like everything else.
+            let chooses = line.contains("advanced") && body.get("activePartition").is_some();
+            assert_eq!(request.installs, !chooses, "{line}");
+            assert_eq!(
+                request.effect == Effect::Look,
+                request.method == Method::GET,
+                "{line}"
+            );
+            assert_eq!(request.once, line.contains("advanced"), "{line}");
+        }
+    }
+
+    #[test]
+    fn files_are_sent_like_a_browser_does() {
+        let file = image();
+        let request = Request::upload_image(version(), &file);
+        request.check().unwrap();
+        assert!(request.once && request.installs && request.is_cgi());
+        assert_eq!(
+            (request.method.as_str(), request.query, &request.body),
+            ("POST", Some("image_upload"), &None)
+        );
+        let upload = request.upload.unwrap();
+        let kind = upload.content_type();
+        let boundary = kind.strip_prefix("multipart/form-data; boundary=").unwrap();
+        assert!(
+            boundary
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "{boundary}"
+        );
+        let wanted = [
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"TEG-3102WS_fw_v1.00.17.imag\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+            &file,
+            format!("\r\n--{boundary}--\r\n").as_bytes(),
+        ]
+        .concat();
+        assert_eq!(upload.body(), wanted);
+        let other = Request::upload_image(version(), &file).upload.unwrap();
+        assert_ne!(other.content_type(), kind);
+        assert!(has(b"abc", b"bc") && !has(b"abc", b"cb") && !has(b"", b"x"));
+    }
+
+    /// Exactly these requests, and nothing near them.
+    #[test]
+    fn nothing_near_the_requests_about_firmware_can_be_sent() {
+        let refused = |request: &Request| matches!(request.check(), Err(Error::Forbidding { .. }));
+        let good = json!({"upgradePartition": 2, "upgradeImageChecked": true, "reboot": false});
+        for body in [
+            // Both partitions.
+            json!({"upgradePartition": 0, "upgradeImageChecked": true, "reboot": false}),
+            json!({"upgradePartition": 3, "upgradeImageChecked": true, "reboot": false}),
+            json!({"upgradePartition": -1, "upgradeImageChecked": true, "reboot": false}),
+            json!({"upgradePartition": "2", "upgradeImageChecked": true, "reboot": false}),
+            json!({"upgradePartition": 2.0, "upgradeImageChecked": true, "reboot": false}),
+            json!({"upgradePartition": [1, 2], "upgradeImageChecked": true, "reboot": false}),
+            json!({"upgradePartition": null, "upgradeImageChecked": true, "reboot": false}),
+            json!({"upgradePartition": 2, "upgradeImageChecked": true, "reboot": true}),
+            json!({"upgradePartition": 2, "upgradeImageChecked": true}),
+            json!({"upgradePartition": 2, "upgradeImageChecked": false, "reboot": false}),
+            json!({"upgradePartition": 2, "reboot": false}),
+            json!({"upgradePartition": 2, "upgradeImageChecked": true, "reboot": false, "factoryReset": false}),
+            json!({"upgradePartition": 2, "upgradeImageChecked": true, "reboot": false, "factoryReset": true}),
+            json!({"upgradePartition": 2, "upgradeImageChecked": true, "reboot": false, "activePartition": 2}),
+            json!({"upgradePartition": 2, "upgradeURL": "file://tmp/Firmware.img"}),
+            json!({"upgradeURL": "http://192.0.2.1/x"}),
+            json!({"activePartition": 0}),
+            json!({"activePartition": 3}),
+            json!({"activePartition": "1"}),
+            json!({"activePartition": 1, "reboot": true}),
+            json!({"activePartition": 1, "factoryReset": false}),
+            json!([{"activePartition": 1}]),
+            json!([good]),
+            json!({"body": good}),
+            json!({}),
+            json!(null),
+        ] {
+            let mut request = Request::write_image(PartitionId::Two);
+            request.body = Some(body.clone());
+            assert!(refused(&request), "{body}");
+        }
+        let mut request = Request::write_image(PartitionId::Two);
+        request.body = None;
+        assert!(refused(&request));
+        // Other methods and places for what can be sent.
+        for (method, path) in [
+            ("POST", "/api/system/firmware/advanced"),
+            ("PUT", "/api/system/firmware/advanced"),
+            ("GET", "/api/system/firmware/advanced"),
+            // This erases and writes the partition that it calls active, and restarts.
+            ("POST", "/api/system/firmware"),
+            ("PATCH", "/api/system/firmware"),
+            ("PATCH", "/api/system/firmware/advanced/"),
+            ("PATCH", "/api/system/firmware/Advanced"),
+            ("PATCH", "/api//system/firmware/advanced"),
+            ("PATCH", "/system/firmware/advanced"),
+            ("POST", "/api/system/firmware/upgrade_status"),
+            ("POST", "/api/system/tftp_upload"),
+            ("POST", "/api/system/reboot"),
+            ("PATCH", "/api/system/settings"),
+            ("PATCH", "/api/x/../system/firmware/advanced"),
+        ] {
+            let mut request = Request::write_image(PartitionId::Two);
+            request.method = method.parse().unwrap();
+            request.path = path.to_owned();
+            assert!(refused(&request), "{method} {path}");
+        }
+        for (method, path, query) in [
+            ("POST", "/cgi-bin/data.cgi", Some("cfg_upload")),
+            ("POST", "/cgi-bin/data.cgi", Some("image_upload")),
+            ("POST", "/cgi-bin/data.cgi", Some("upload_status")),
+            ("POST", "/cgi-bin/data.cgi", Some("IMAGE_CHECK")),
+            ("POST", "/cgi-bin/data.cgi", Some("")),
+            ("POST", "/cgi-bin/data.cgi", None),
+            ("GET", "/cgi-bin/data.cgi", Some("image_check")),
+            ("GET", "/cgi-bin/data.cgi", Some("cancel_proc")),
+            ("POST", "/cgi-bin/data.cgi?image_check", None),
+            ("POST", "/cgi-bin/other.cgi", Some("image_check")),
+            ("POST", "//cgi-bin/data.cgi", Some("image_check")),
+            ("POST", "/api/cgi-bin/data.cgi", Some("image_check")),
+            ("POST", "/api/system/save", Some("image_check")),
+        ] {
+            let mut request = Request::check_image();
+            request.method = method.parse().unwrap();
+            request.path = path.to_owned();
+            request.query = query;
+            assert!(refused(&request), "{method} {path} {query:?}");
+        }
+        // Files only go to one place, and have to be firmware.
+        let upload = Request::upload_image(version(), &image()).upload;
+        for mut request in [
+            Request::check_image(),
+            Request::cancel_upload(),
+            Request::upload_status(),
+            Request::upgrade_status(),
+            Request::write_image(PartitionId::Two),
+            Request::save_to_flash(),
+            Request::restart(),
+        ] {
+            request.upload = upload.clone();
+            assert!(refused(&request), "{}", request.what);
+        }
+        for file in [&b""[..], b"PK\x03\x04", b"\x09\x60\x00\x02", b"#!/bin/sh"] {
+            assert!(refused(&Request::upload_image(version(), file)));
+        }
+        let mut large = image();
+        large.resize(FILE_LIMIT, 0);
+        assert!(refused(&Request::upload_image(version(), &large)));
+        let mut both = Request::upload_image(version(), &image());
+        both.body = Some(json!({}));
+        assert!(refused(&both));
+        // The values of these requests do not go anywhere else, either.
+        for body in [
+            good,
+            json!({"activePartition": 1}),
+            json!({"factoryReset": false, "reboot": false}),
+            json!([{"deep": {"UpgradeURL": "x"}}]),
+            json!({"restoreURL": "file://tmp/Config.conf"}),
+            json!({"tftpServer": "192.0.2.1"}),
+        ] {
+            let mut request = Request::restart();
+            request.body = Some(body.clone());
+            assert!(refused(&request), "{body}");
         }
     }
 
@@ -872,6 +1350,9 @@ mod tests {
             Request::password("admin", "made-up", "Admin"),
             Request::address(&address),
             Request::clock("2026-11-30T12:00:00+00:00"),
+            Request::write_image(PartitionId::Two),
+            Request::start_from(PartitionId::Two),
+            Request::upload_image(version(), &image()),
         ] {
             assert!(request.once, "{}", request.what);
         }

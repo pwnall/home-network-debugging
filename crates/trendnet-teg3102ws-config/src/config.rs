@@ -323,7 +323,7 @@ mod tests {
                 "switch.ip",
             ),
             (
-                r#"{"switch": {"ip": "192.0.2.1", "password": 53}}"#,
+                r#"{"switch": {"ip": "192.0.2.1", "password": 9753197531}}"#,
                 "switch.password",
             ),
             (
@@ -341,7 +341,7 @@ mod tests {
             let error = error.to_string();
             assert!(error.contains(wanted), "{error}");
             assert!(
-                !error.contains("s3cret") && !error.contains("53"),
+                !error.contains("s3cret") && !error.contains("9753197531"),
                 "{error}"
             );
         }

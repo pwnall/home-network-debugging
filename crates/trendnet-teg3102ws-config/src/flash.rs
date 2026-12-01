@@ -156,12 +156,31 @@ impl Switch {
     /// # Errors
     ///
     /// When this is another switch than before, when it refuses, or when a change is being guarded or was not
-    /// finished. When the flash did not change although there was something to save. [`Error::NotChecked`] means that
-    /// it may be saved.
+    /// finished. When the switch may have started with other firmware, and nobody looked whether all is good
+    /// ([`Error::FirmwareUnverified`]). When the flash did not change although there was something to save.
+    /// [`Error::NotChecked`] means that it may be saved.
     pub async fn save_to_flash(&mut self, compare: bool) -> Result<Saved> {
+        self.save(compare, false).await
+    }
+
+    /// The same, also if nobody looked whether all is good after a start with other firmware. The settings may be what is
+    /// left of the ones that were saved.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Switch::save_to_flash`].
+    pub async fn save_unverified_to_flash(&mut self, compare: bool) -> Result<Saved> {
+        self.save(compare, true).await
+    }
+
+    async fn save(&mut self, compare: bool, unverified: bool) -> Result<Saved> {
         // A change that is being guarded must not become permanent.
         let _lock = self.begin_writing().await?;
         self.refuse_unfinished().await?;
+        self.refuse_busy().await?;
+        if !unverified {
+            self.refuse_unverified().await?;
+        }
         let memory = self.memory().await?;
         let snapshot = self.snapshot().await?;
         let differences = memory.saved.map(|saved| saved.compare(&snapshot));
@@ -284,7 +303,7 @@ fn compare_flash(before: &[u8], after: &[u8]) -> Result<bool> {
 }
 
 /// Whether a switch that is up for `uptime` seconds restarted after `then`. Both times are this computer's.
-fn restarted_since(then: u64, now: u64, uptime: u64) -> bool {
+pub(crate) fn restarted_since(then: u64, now: u64, uptime: u64) -> bool {
     now.saturating_sub(uptime) > then + CLOCK_TOLERANCE
 }
 

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use trendnet_teg3102ws_config::actions::{AddressChange, check_password};
 use trendnet_teg3102ws_config::area::Risk;
 use trendnet_teg3102ws_config::clock::Target;
+use trendnet_teg3102ws_config::firmware::Version;
 use trendnet_teg3102ws_config::settings::SnapshotDiff;
 use trendnet_teg3102ws_config::{
     Area, Change, Consent, Error, Guard, Guarded, Identity, Password, Plan, PortId, Snapshot,
@@ -619,8 +620,15 @@ async fn flash(switch: &mut Switch, command: FlashCommand, json: bool) -> Result
             let what = "This saves the running settings to flash, also what others changed";
             return unconfirmed(switch, what, json).await;
         }
-        FlashCommand::Save { compare, .. } => {
-            let saved = switch.save_to_flash(compare).await?;
+        FlashCommand::Save {
+            compare,
+            unverified,
+            ..
+        } => {
+            let saved = match unverified {
+                true => switch.save_unverified_to_flash(compare).await?,
+                false => switch.save_to_flash(compare).await?,
+            };
             print::saved(&switch.identity().await?, &saved, json)?;
         }
         FlashCommand::Backup { yes: false, .. } => {
@@ -660,6 +668,16 @@ async fn restart(switch: &mut Switch, yes: bool, json: bool) -> Result<ExitCode>
         print::note!("These changes are not saved to flash, and would be lost:");
         for change in lost {
             print::note!("  {change}");
+        }
+    }
+    // The partition for the next start may have been chosen on the web page, by somebody who did not restart.
+    if let Ok(partitions) = switch.partitions().await
+        && let Some(active) = partitions.active
+    {
+        let running = identity.firmware.as_deref().unwrap_or("unknown");
+        let next = partitions.get(active);
+        if next.parsed_version().is_none() || next.parsed_version() != Version::parse(running) {
+            print::note!("THE SWITCH RUNS {running}, AND WOULD START PARTITION {active}: {next}.");
         }
     }
     if !yes {

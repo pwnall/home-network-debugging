@@ -5,104 +5,12 @@
 
 mod support;
 
-use std::path::PathBuf;
-use std::process::{Output, Stdio};
+use std::process::Stdio;
 
 use serde_json::{Value, json};
-use support::{
-    CHECK_CODE, COMMUNITY, FakeSwitch, OTHER_SWITCH_MAC, PASSWORD, SERIAL, State, USER, YEAR_2000,
-};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
+use support::tool::{Tool, signal};
+use support::{CHECK_CODE, COMMUNITY, OTHER_SWITCH_MAC, PASSWORD, SERIAL, State, YEAR_2000};
 use tokio::process::Command;
-
-struct Tool {
-    fake: FakeSwitch,
-    second: FakeSwitch,
-    /// Stands for the home network's router.
-    router: Option<TcpListener>,
-    dir: tempfile::TempDir,
-}
-
-impl Tool {
-    async fn new() -> Self {
-        let (fake, second) = (FakeSwitch::start().await, FakeSwitch::start().await);
-        second.state().mac = OTHER_SWITCH_MAC.to_owned();
-        let router = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let switch =
-            |fake: &FakeSwitch| json!({"ip": fake.host(), "username": USER, "password": PASSWORD});
-        let config = json!({
-            "primary": {
-                "eth-main": {"interface": "lo", "ip": "127.0.0.1", "prefix": 8},
-                "eth-switch2": {"interface": "lo", "ip": "127.0.0.1", "prefix": 8},
-            },
-            "switch": switch(&fake),
-            "switch2": switch(&second),
-            "router": {"ip": router.local_addr().unwrap().to_string()},
-            "wifi": {"password": "made-up-wifi"},
-        });
-        std::fs::write(dir.path().join("network.json"), config.to_string()).unwrap();
-        Self {
-            fake,
-            second,
-            router: Some(router),
-            dir,
-        }
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_trendnet-teg3102ws-config"));
-        command
-            .arg("--fake")
-            .arg("--config")
-            .arg(self.path("network.json"))
-            .args(args)
-            .current_dir(self.dir.path())
-            .env("XDG_STATE_HOME", self.path("state"))
-            .env("HOME", self.path("home"))
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        command
-    }
-
-    async fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().await.unwrap()
-    }
-
-    /// Runs a command that has to succeed. Returns its output.
-    async fn ok(&self, args: &[&str]) -> String {
-        let output = self.run(args).await;
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    }
-
-    /// Runs a command that has to fail. Returns everything that it says.
-    async fn fails(&self, args: &[&str]) -> String {
-        let output = self.run(args).await;
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap()
-    }
-
-    async fn runs_with(&self, args: &[&str], input: &str) -> Output {
-        let mut child = self
-            .command(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        // The command may end without reading.
-        let _ = stdin.write_all(input.as_bytes()).await;
-        drop(stdin);
-        child.wait_with_output().await.unwrap()
-    }
-}
 
 fn untouched(state: &State) -> bool {
     state.running == state.saved && state.changes().is_empty()
@@ -137,6 +45,8 @@ const READING: &[&[&str]] = &[
     &["settings", "diff", "read.json", "read.json"],
     &["unfinished", "show"],
     &["flash", "status"],
+    &["firmware", "status"],
+    &["-s", "switch", "firmware", "watch"],
     &["password", "check"],
     &["ping", "192.0.2.9"],
     &["trace", "192.0.2.9"],
@@ -163,6 +73,9 @@ const CHANGING: &[&[&str]] = &[
     &["password", "change"],
     &["address", "set", "127.0.0.2/8"],
     &["clock", "set"],
+    &["firmware", "activate", "2"],
+    &["firmware", "activate", "2", "--yes"],
+    &["firmware", "activate", "2", "--i-know"],
 ];
 
 /// The test for what once went wrong: a command that was only meant to be tried out changed the live switch.
@@ -199,6 +112,8 @@ async fn nothing_is_changed_without_yes() {
         &["address", "set", "127.0.0.2/8", "--dry-run"][..],
         &["clock", "set", "--dry-run"],
         &["clock", "set", "--dry-run", "--json"],
+        &["firmware", "activate", "2", "--dry-run"],
+        &["firmware", "activate", "2", "--dry-run", "--json"],
     ] {
         tool.ok(args).await;
     }
@@ -279,6 +194,12 @@ async fn every_command_can_print_json() {
         &["clear-counters", "1", "--yes"],
         &["clock", "set", "--yes"],
         &["clock", "set", "--yes"],
+        &[
+            "-s", "switch", "firmware", "activate", "2", "--yes", "--i-know",
+        ],
+        &[
+            "-s", "switch", "firmware", "activate", "2", "--yes", "--i-know",
+        ],
         &["restart", "--yes"],
         &["capture", "answers", "-s", "switch", "-s", "switch2"],
         &["status", "-s", "switch", "-s", "switch2"],
@@ -718,17 +639,6 @@ async fn changes_that_do_harm_are_undone() {
     assert!(said.contains("was undone"), "{said}");
     let state = tool.fake.state();
     assert_eq!(state.running, state.saved);
-}
-
-#[cfg(unix)]
-async fn signal(child: &tokio::process::Child, name: &str) {
-    let pid = child.id().unwrap().to_string();
-    let sent = Command::new("kill")
-        .args([name, &pid])
-        .status()
-        .await
-        .unwrap();
-    assert!(sent.success());
 }
 
 #[cfg(unix)]

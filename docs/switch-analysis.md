@@ -3,7 +3,7 @@
 ## System Overview
 - **Model**: TRENDnet TEG-3102WS (10-Port Multi-Gig Web Smart Switch), firmware v1.00.16
 - **Web page**: React-based (Single Page Application).
-- **API**: JSON over HTTP, at `/api/`. The web page uses nothing else.
+- **API**: JSON over HTTP, at `/api/`. The web page uses nothing else, but for files (see [Firmware](#firmware)).
 - **CLI**: Standard networking CLI accessible via SSH (port 22), if turned on.
 - **Tool**: [`crates/trendnet-teg3102ws-config`](../crates/trendnet-teg3102ws-config/README.md) monitors and configures
   both switches. Its README has the rules for changing them safely.
@@ -13,7 +13,9 @@ Where a statement is from is marked like this:
 - *(measured)*: seen on the real switches, in November 2026 unless noted.
 - *(page)*: from the code of the web page, which is for a whole family of products. What it sends is strong evidence.
   What it expects to get can differ on this model.
-- *(guess)*: neither.
+- *(firmware)*: from reading TRENDnet's file with version 1.00.16: its format, its scripts, and the texts in its programs.
+  Nothing of it was run. What a text stands for, and when it is reached, is a conclusion.
+- *(guess)*: none of these.
 
 ## The API
 
@@ -152,6 +154,113 @@ How long jobs can take is not known.
 - The switch moves at once, and does not answer the request *(measured in June 2026)*. Look for it at the new address,
   and recognize it by its Ethernet address. That something answers there proves nothing.
 - Turning HTTPS on turns HTTP off, according to the manual. The tool only talks HTTP.
+
+## Firmware
+
+Nothing of this was tried on a switch, other than reading what it shows. `firmware` of the tool has what follows from
+it.
+
+### Versions and Partitions
+
+- Both switches run v1.00.16, hardware v1.0R, and have it in both partitions *(measured)*. It is the newest that
+  TRENDnet has (April 2026, looked up in November 2026). 1.00.09, 1.00.11 and 1.00.14 can be downloaded as well.
+- `GET /api/system/firmware` has `fwConfs`: `activePartition` 1, and for both partitions `partition1Version`
+  `"IMG-1.00.16"`, `Image1Size` 20754097 and `Image1CreatedTime` `"2026/4/8_11:36"` *(measured)*. These are the name,
+  the size and the time in the header of the kernel in TRENDnet's file *(measured: the same)*. So the time is when it
+  was made, and not when it was written, unlike what the manual says.
+- They are read from the first 100 bytes of a partition at each start. After a write, they are from the file that was
+  uploaded *(firmware)*. They say nothing about the rest of a partition.
+- `activePartition` is a variable of the boot loader, `bootpartition` *(firmware)*. The page changes its own copy of it
+  before any restart *(page)*. So it is probably the choice for the next start, and not what runs *(guess)*. The manual
+  says that it is what runs. What runs is only told by `firmwareVersion` in `/system/status`, whose form is another
+  one: `v1.00.16`.
+- `/system/boardinfo` has `flashType` `"NOR16_NAND128"` and `fwPartitionNo` 2 *(measured)*. There are several layouts
+  of the flash. With this one, the partitions for firmware have 30 MiB each, are in NAND, and are `mtd8` and `mtd9`.
+  `mtd5` has an image for rescue, in NOR. How to start that is not known. The boot loader is in `mtd0`, and its
+  variables in `mtd1` *(firmware)*.
+- The settings are in one place, whichever partition runs *(firmware)*. The manual says that a backup is of "the
+  currently used image" only. If both are right, that is only about the words.
+
+### Files
+
+- TRENDnet's .zip has the file for the switch (`TEG-3102WS_fw_v1.00.16.imag`, 20777024 bytes), the release history,
+  which names the models and the hardware, and a description, which says to overwrite the active partition. The support
+  page has a SHA-1 of the .zip, and of nothing else. There is no signature *(firmware)*.
+- The format of the file is explained in `src/firmware/image.rs` of the tool. It was worked out from the official file,
+  whose four checksums and all other values fit it. The archive in it is as GNU tar writes it. The kernel has 20 MB,
+  begins like LZMA with a dictionary of 32 MiB, and unpacks to 24 MB *(measured, in the file)*.
+- It has seven files: the kernel with all programs in it, four shell scripts, the list of models, and the versions of
+  the underlying software and of the boot loader. The same file is offered for the TPE-3102WS.
+- **Programs for archives do not agree about unusual ones.** GNU tar 1.35 and BusyBox 1.37 take a size with zeros in
+  front of its digits for 0, and find other files in such an archive than a program that skips the zeros *(tried on a
+  computer)*. Which program the switch has is not known. So the tool only takes entries that are byte by byte as usual.
+- **The switch does not refuse files for other models.** It looks for its own model in a list that is in the file. The
+  file of the TL2-F7120, 1.01.02, lists this model as well, and has a higher number.
+- **The scripts in the file run as root.** One of them writes a boot loader to `mtd0`, whatever partition is chosen, if
+  the file has one for this series that is newer than what the boot loader's variables say. None of TRENDnet's files
+  for this model has one. The scripts do not look whether erasing and writing worked, and always say that it did
+  *(firmware)*.
+- The page refuses files from 30 MiB on, and looks at nothing else *(page)*.
+
+### Requests
+
+Files go to another place than everything else: `/cgi-bin/data.cgi`, not below `/api`, with the same token *(page)*.
+The answers are `{"cgi_res": {"errCode": 0, "message": "..."}}`. In the order of the page:
+
+| Request | What it does |
+| :--- | :--- |
+| `GET /cgi-bin/data.cgi?upload_status` | `rec_percent` of an upload that goes on. Another `errCode` than 0 has a `message` |
+| `GET /api/system/firmware/upgrade_status` | `upgradeStatusConf` with `upgradeFinish` and `upgradeStatus` |
+| `POST /cgi-bin/data.cgi?image_upload` | Puts a file into the memory. `multipart/form-data` with one part, `file`. Names no partition |
+| `POST /cgi-bin/data.cgi?image_check`, without a body | Unpacks it, and has the version in the `message`. The switch holds it for 12 seconds then *(firmware)* |
+| `PATCH /api/system/firmware/advanced` with `{"upgradePartition": 2, "upgradeImageChecked": true, "reboot": false}` | Erases a partition, and writes the file to it |
+| `GET /api/system/firmware/upgrade_status`, every two seconds | The page waits until `upgradeFinish` is true |
+| `POST /cgi-bin/data.cgi?cancel_proc` | Ends an upload that goes on. The page sends it before it ends the connection |
+| `POST /cgi-bin/data.cgi?cancel_upgrade_prepare` | Forgets a file that was checked |
+| `PATCH /api/system/firmware/advanced` with `{"activePartition": 1}` | Chooses the partition for the next start ("Dual Image") |
+| `POST /api/system/reboot` with `{"factoryReset": false}` | Restarts |
+
+- The numbers of partitions are numbers, and not texts *(page)*.
+- The page extends the session before the `PATCH`, and while it waits. It has no time limit for the `PATCH` *(page)*.
+- `upgradeStatus` is `None` while nothing goes on *(page)*. Other texts are `Downloading`, `Download Fail`, `Firmware
+  Check`, `Firmware Check Fail`, `Image Erasing`, `Image Writing`, `Image Write Fail`, `Upgrade Success` and `Upgrade
+  Finish` *(firmware)*. Which of them the API shows is not known.
+- Codes 4300 to 4314 are about the `PATCH`, and 600 to 615 about an older request *(page)*.
+- Whether a write also chooses the partition, whether `reboot: false` is obeyed, when the `PATCH` answers, and how long
+  all of that takes is not known. Nor is what the switch calls the version in the answer to `image_check`.
+
+### Traps
+
+- **"Success" means nothing.** The program that writes sets `Upgrade Success` also when it failed, reads nothing back,
+  and shows the version of the uploaded file *(firmware)*. Only a start tells.
+- **`upgradePartition` 0 writes both partitions**, and then sets `bootpartition` to a number that nothing else uses
+  *(firmware)*. The same is a command of the CLI, `upgrade_all_partition`.
+- **`POST /api/system/firmware` is another request.** Its `activePartition` is the one that is erased and written, and
+  it always restarts *(firmware)*. The page never sends it.
+- **`factoryReset`** is understood by the `PATCH`, by `POST /api/system/firmware` and by the restart, and erases the
+  settings before anything else is done *(firmware)*.
+- **The page suggests the active partition**, and writes ten seconds after the check if nobody does anything *(page)*.
+  TRENDnet's description says the same. That leaves no image that is known to work.
+- **Nothing shows which partition runs.** `activePartition` changes when somebody chooses another one, long before any
+  start. With the same version in both, as on both switches, `firmwareVersion` does not tell, either, and a switch that
+  falls back to the other partition looks like one that does not *(follows from the above)*. The partition that is not
+  active can be the one that runs. So the tool wants to have made the last start itself.
+- **`upgradeFinish` stays true until the next start** *(guess)*. The page does not look whether it was true before,
+  takes it for a success whatever `upgradeStatus` says, and waits forever for a failure that does not set it *(page)*.
+  With a second write since the start, it is true while the text says `Image Erasing`. So only the text counts.
+- **The switch may not hold a file for longer than 12 seconds** after `image_check`, while `upgradeImageChecked` says
+  that it was checked *(firmware)*. What is written after that may be another upload's.
+- **The uptime may go along with the clock** when somebody sets that (see `clock`). A lower one is not a restart.
+- **A lost answer to the `PATCH` is not a failure.** The page takes it for one, and stops looking *(page)*. A second
+  one would erase what the first one writes. While it writes, the main program may not answer for a minute, and its
+  watchdog is off *(firmware)*.
+- **Any restart can bring other settings.** If mounting their partition fails or prints anything, the switch erases it,
+  and unpacks an older copy, or takes the settings of the factory *(firmware)*. In these, spanning tree is off.
+- Restoring a configuration is another request (`cfg_upload`, then `/system/config/restore`), which the tool does not
+  send.
+- What the boot loader does with a bad image is not known. Other products of the same maker start the other one, and
+  what `activePartition` shows then is not known. The CLI has texts about `boot system image1` *(firmware)*, which the
+  manual does not have. Nobody tried that.
 
 ## Feature Relevance Analysis
 

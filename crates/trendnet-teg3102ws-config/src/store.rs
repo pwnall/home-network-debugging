@@ -6,12 +6,15 @@
 //! * What was changed and not saved to flash, as far as this tool knows, and what was saved last.
 //! * What the switch's uptime has to do with the time since it started, if setting the clock changed that.
 //! * What a run is changing right now, so that the next one can tell if it ended in the middle.
-//! * A lock, so that only one program at a time changes a switch.
+//! * What was done to the firmware, and whether some may still be being written. That is stored under the Ethernet
+//!   address of the switch, and stays when the rest is forgotten.
+//! * A lock, so that only one program at a time changes a switch, and one for firmware, which only one switch gets at a
+//!   time.
 //!
 //! Session tokens are not stored. They last for minutes only.
 //!
 //! The file is in the home directory of the user. Other users, and programs with another `XDG_STATE_HOME`, have
-//! another one, and do not know the Ethernet address. `mac` in the configuration is the safe way. The lock
+//! another one, and do not know the Ethernet address. `mac` in the configuration also protects these. The lock
 //! is also held for the whole computer, under the Ethernet address, on Linux.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::firmware::FirmwareMemory;
 use crate::mac::Mac;
 use crate::settings::{Change, Diff, Snapshot, SnapshotDiff};
 
@@ -70,6 +74,20 @@ pub struct Memory {
     /// The uptime, if it went along with the clock when this tool set it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uptime: Option<MovedUptime>,
+    /// What was done to the firmware of the switches that were called this, by their Ethernet addresses.
+    #[serde(
+        rename = "firmware_by_address",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub firmware: BTreeMap<Mac, FirmwareMemory>,
+}
+
+impl Memory {
+    /// What was done to the firmware of a switch.
+    #[must_use]
+    pub fn firmware_of(&self, mac: Mac) -> FirmwareMemory {
+        self.firmware.get(&mac).cloned().unwrap_or_default()
+    }
 }
 
 /// An uptime that went along with the clock, and so is not the time since the last restart.
@@ -323,6 +341,20 @@ impl Store {
         self.write(&memory)
     }
 
+    /// The same, and it is on the disk afterwards, whatever becomes of this computer.
+    pub(crate) fn update_safely(&self, change: impl FnOnce(&mut Memory)) -> Result<()> {
+        self.update(change)?;
+        let synced = File::open(&self.path).and_then(|file| file.sync_all());
+        synced.map_err(|source| failed(&self.path, source))?;
+        // So is its new name. Not all systems can do that with directories.
+        if let Some(directory) = self.path.parent() {
+            File::open(directory)
+                .and_then(|directory| directory.sync_all())
+                .ok();
+        }
+        Ok(())
+    }
+
     /// Forgets about the switch, also if the file is damaged.
     ///
     /// # Errors
@@ -336,6 +368,8 @@ impl Store {
             rejected: memory.rejected,
             doubted: memory.doubted,
             locked_until: memory.locked_until,
+            // It names its switch, which may be this one.
+            firmware: memory.firmware,
             // Everything else is about the other switch.
             ..Memory::default()
         })
@@ -370,12 +404,39 @@ impl Store {
         }
     }
 
-    fn open_file(&self, extension: &str) -> Result<File> {
-        let path = self.path.with_extension(extension);
-        private(OpenOptions::new().write(true).create(true).truncate(false))
-            .open(&path)
-            .map_err(|source| failed(&path, source))
+    /// Gets the right to install firmware, which only one switch gets at a time.
+    ///
+    /// # Errors
+    ///
+    /// When another program has it.
+    pub(crate) fn lock_firmware(&self) -> Result<WriterLock> {
+        // No switch has a file with that name.
+        let path = self.path.with_file_name("firmware.installing");
+        let file = open_private(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(WriterLock {
+                file: Some(file),
+                ..WriterLock::default()
+            }),
+            Err(TryLockError::WouldBlock) => Err(Error::FirmwareRefused {
+                problems: vec![
+                    "another run of this tool installs firmware, perhaps into another switch. One gets it at a time"
+                        .to_owned(),
+                ],
+            }),
+            Err(TryLockError::Error(source)) => Err(failed(&path, source)),
+        }
     }
+
+    fn open_file(&self, extension: &str) -> Result<File> {
+        open_private(&self.path.with_extension(extension))
+    }
+}
+
+fn open_private(path: &Path) -> Result<File> {
+    private(OpenOptions::new().write(true).create(true).truncate(false))
+        .open(path)
+        .map_err(|source| failed(path, source))
 }
 
 impl WriterLock {
@@ -433,6 +494,7 @@ fn failed(path: &Path, source: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::firmware::{Partition, PartitionId, TrustedPartition};
 
     fn store(directory: &tempfile::TempDir, key: &str) -> Store {
         Store::open(&directory.path().join("sub"), key).unwrap()
@@ -492,6 +554,41 @@ mod tests {
             ..Memory::default()
         };
         assert_eq!(store.load().unwrap(), left);
+    }
+
+    /// It may be the same switch after all.
+    #[test]
+    fn forgetting_the_switch_does_not_forget_what_was_done_to_its_firmware() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = store(&directory, "switch");
+        let (one, other) = (Mac::new([2, 0, 0, 0, 0, 1]), Mac::new([2, 0, 0, 0, 0, 2]));
+        let done = FirmwareMemory {
+            trusted: Some(TrustedPartition {
+                partition: PartitionId::One,
+                contents: Partition::default(),
+            }),
+            ..FirmwareMemory::default()
+        };
+        store
+            .update(|memory| drop(memory.firmware.insert(one, done.clone())))
+            .unwrap();
+        store.forget_switch().unwrap();
+        let left = store.load().unwrap();
+        assert_eq!(left.firmware_of(one), done);
+        assert!(left.firmware_of(other).is_empty());
+    }
+
+    #[test]
+    fn one_switch_gets_firmware_at_a_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let (one, other) = (store(&directory, "switch"), store(&directory, "firmware"));
+        let lock = one.lock_firmware().unwrap();
+        let refused = other.lock_firmware();
+        assert!(matches!(refused, Err(Error::FirmwareRefused { .. })));
+        // It has nothing to do with other changes.
+        other.lock_writer().unwrap();
+        drop(lock);
+        other.lock_firmware().unwrap();
     }
 
     #[test]

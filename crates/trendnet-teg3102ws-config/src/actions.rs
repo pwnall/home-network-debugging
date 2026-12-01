@@ -343,9 +343,13 @@ impl Switch {
     ///
     /// # Errors
     ///
-    /// When this is another switch than before, when it refuses, or when it does not come back in time.
+    /// When this is another switch than before, when it refuses, or when it does not come back in time. When firmware is
+    /// being written, and when the switch would start from a partition that was not written well.
     pub async fn restart(&mut self, mut progress: impl FnMut(&str)) -> Result<Duration> {
         let _lock = self.begin_writing().await?;
+        let other_firmware = self.check_next_start().await?;
+        // What is active before and after a restart is what started. One that does not tell can be restarted nevertheless.
+        let active = self.partitions().await.ok().and_then(|now| now.active);
         let uptime = self.system().await?.uptime_s;
         let start = Instant::now();
         match self.send(&Request::restart()).await {
@@ -362,7 +366,10 @@ impl Switch {
             }
         }
         self.drop_session();
-        let limit = self.timing().restart_limit;
+        let limit = match other_firmware {
+            true => self.timing().first_start_limit,
+            false => self.timing().restart_limit,
+        };
         let mut seen_down = false;
         while start.elapsed() < limit {
             sleep(self.timing().restart_poll).await;
@@ -390,7 +397,13 @@ impl Switch {
                         })
                         .ok();
                 }
-                return Ok(start.elapsed());
+                let took = start.elapsed();
+                // Not if only one of the two says so: the uptime may go along with a clock that somebody set, and the switch
+                // may have been busy. If it cannot be noted, nothing can be installed until the next restart.
+                let most = took.as_secs() + UPTIME_TOLERANCE;
+                let certain = seen_down && now.is_some_and(|now| now <= most);
+                self.note_start(active, certain).await.ok();
+                return Ok(took);
             }
         }
         Err(Error::TimedOut {

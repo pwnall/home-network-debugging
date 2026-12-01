@@ -18,7 +18,8 @@ use trendnet_teg3102ws_config::status::{LogKind, Wide};
 use trendnet_teg3102ws_config::{Area, Config, Error, Mac, Snapshot, Store, Switch, parse_ports};
 
 use super::{
-    ClockCommand, Command, HEALTH_PROBLEM, MonitorArgs, Session, SettingsCommand, change, print,
+    ClockCommand, Command, HEALTH_PROBLEM, MonitorArgs, Session, SettingsCommand, change, firmware,
+    print,
 };
 
 /// A monitor keeps going when a switch is away, and tries again at least this often.
@@ -176,6 +177,7 @@ async fn one_switch(session: &mut Session, command: Command) -> Result<ExitCode>
             };
             print::result(json, &json!({ "accepted": true, "default": default }), text)?;
         }
+        Command::Firmware(command) => return firmware::run(session, command).await,
         command => return change::run(session, command).await,
     }
     Ok(ExitCode::SUCCESS)
@@ -191,7 +193,7 @@ pub fn compared(diffs: &Differences) -> ExitCode {
 }
 
 /// The Ethernet addresses of the project's switches, as far as they are known.
-fn known_switches(config: &Config) -> Vec<Mac> {
+pub fn known_switches(config: &Config) -> Vec<Mac> {
     let directory = Store::default_directory();
     config
         .switches()
