@@ -1084,7 +1084,7 @@ async fn the_clock_is_set_and_never_set_back() {
         "The difference is ",
         "time.timezone_state: 0 -> 1",
         "`flash save --yes`",
-        "falls behind when the switch restarts",
+        "goes back to when the settings were last saved",
     ] {
         assert!(said.contains(text), "{text}: {said}");
     }

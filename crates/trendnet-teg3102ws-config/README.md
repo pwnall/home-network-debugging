@@ -501,7 +501,8 @@ session. The backup and the seven-minute test of a session pass, too.
 *   `clock set`, on both switches: the session went on, and the uptime did not go along. `settings diff` showed
     `time.timezone_state`.
 *   `flash save --compare`, on both switches: the contents changed, as they should. Nothing else happened.
-*   `restart`: the switch answered again after 82 seconds, with the same settings. The clock was 76 s behind.
+*   `restart`: the switch answered again after 82 seconds, with the same settings. The clock was 76 s behind. When this was
+    done again four hours later, it was four hours behind: it goes back to when the settings were last saved to flash.
 
 **Not tested:** links that are reset where devices are, frame sizes, spanning tree, power cycles, changes of the password
 and the address, and **everything that writes or chooses firmware**. On the first switch, only the clock was set and the
@@ -610,6 +611,6 @@ else as worth two more tries.
 *   **Never run a command that can change a switch just to see whether its arguments parse.** A test in `src/cli/mod.rs`
     has all documented commands.
 
-Ideas: a time server (SNTP) in the local network, as the clock falls behind in restarts; mirroring, for captures of any
+Ideas: a time server (SNTP) in the local network, as the clock is wrong after restarts; mirroring, for captures of any
 port; RMON counters, which count CRC errors and fragments; DHCP snooping's trusted ports; restoring settings onto a
 replacement.

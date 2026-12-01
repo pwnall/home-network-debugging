@@ -128,10 +128,12 @@ How long jobs can take is not known.
 - The page does not save the first change to flash. A power cycle may bring the default password back.
 
 ### Clock
-- A clock that nobody set began at 1 January 2000, some time ago *(measured)*. It is stored now and then, and goes on from
-  there after a restart: it fell 76 s behind in a restart that was asked for, which is how long that took, and about 45
-  hours when a switch crashed. So the uptime can be less than the clock has counted. The time servers (SNTP) need a router
-  and name servers, which the switches do not have. `clock set` of the tool sets the clock.
+- A clock that nobody set began at 1 January 2000, some time ago *(measured)*. It seems to be stored when the settings are
+  saved to flash, and goes on from there after a restart: two restarts of the same switch, 13 seconds and 4 hours after the
+  same save, both came back at the time of that save *(measured)*. When a switch crashed, its clock came back about 45 hours
+  behind, probably for the same reason. So the uptime can be less than the clock has counted, and the clock is wrong after
+  each restart. The time servers (SNTP) need a router and name servers, which the switches do not have. `clock set` of the
+  tool sets the clock.
 - `GET /api/system/settings/time` has it in `manualTime`, as in `2026-11-30T12:00:00+00:00`, and it runs *(measured)*.
   The end is the zone, `sntpTimeZone`. The rest is settings: time servers, daylight saving time, and how the page shows
   the zone.

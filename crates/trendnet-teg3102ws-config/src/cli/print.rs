@@ -743,7 +743,7 @@ pub fn clock_set(set: &ClockSet, as_json: bool) -> Result<()> {
         out!("These settings are not saved to flash. `flash save --yes` saves them.");
     }
     out!(
-        "The clock falls behind when the switch restarts, as it stands still then. Set it again after that."
+        "When the switch restarts, its clock goes back to when the settings were last saved to flash. Set it again then."
     );
     Ok(())
 }
