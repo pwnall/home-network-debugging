@@ -482,8 +482,9 @@ mod tests {
         };
         let taken = Answer::Taken;
         let refused = Answer::Refused("no".to_owned());
+        // So ends every write of 1.00.16.
+        assert!(matches!(end(true, "None", &taken), Some(End::Finished)));
         // The page would take these for a success. The last one may still be about an earlier write.
-        assert!(matches!(end(true, "None", &taken), Some(End::Odd(_))));
         assert!(end(true, "Image Writing", &taken).is_none());
         assert!(matches!(
             end(true, "Firmware Check Fail", &taken),

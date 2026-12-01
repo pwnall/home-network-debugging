@@ -863,7 +863,7 @@ async fn switches_can_be_called_something_else() {
     let bench = Bench::new().await;
     let tool = &bench.tool;
     tool.fake.state().firmware.moves_active = true;
-    tool.fake.state().firmware.ends = Ends::FinishesAs("None");
+    tool.fake.state().firmware.ends = Ends::FinishesAs("Image Write Fail");
     failed(&bench.install(&[]).await);
     let config = std::fs::read(tool.path("network.json")).unwrap();
     let mut config: Value = serde_json::from_slice(&config).unwrap();

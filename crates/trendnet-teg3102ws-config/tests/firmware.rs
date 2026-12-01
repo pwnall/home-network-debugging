@@ -851,7 +851,8 @@ async fn writes_that_fail_are_failures() {
             Ends::FinishesAs("Firmware Check Fail"),
             "Firmware Check Fail",
         ),
-        (Ends::FinishesAs("None"), "not known whether"),
+        // As 1.00.16 ends every write, also one that did not get through.
+        (Ends::FinishesAs("None"), "does not show what was written"),
     ] {
         let bench = Bench::new().await;
         {
@@ -951,7 +952,7 @@ async fn what_the_switch_shows_afterwards_counts() {
     {
         let mut state = bench.fake.state();
         state.firmware.moves_active = true;
-        state.firmware.ends = Ends::FinishesAs("None");
+        state.firmware.ends = Ends::FinishesAs("Image Write Fail");
     }
     let error = bench.install().await.unwrap_err();
     assert!(
@@ -1903,7 +1904,7 @@ async fn a_next_start_that_is_not_known_is_none_that_is_as_before() {
     let error = client.restart(|_| {}).await.unwrap_err();
     assert!(problems(&error)[0].contains("does not say"), "{error}");
     // Also after one that was good, or bad, or if something was chosen.
-    for ends in [Ends::Finishes, Ends::FinishesAs("None")] {
+    for ends in [Ends::Finishes, Ends::FinishesAs("Image Write Fail")] {
         let bench = Bench::new().await;
         bench.fake.state().firmware.ends = ends;
         bench.install().await.ok();
@@ -2817,7 +2818,7 @@ async fn nothing_advises_what_may_be_the_end() {
         ("neither", |s| s.firmware.writes_both = true),
         ("does not say which partition", |s| s.firmware.active = 0),
         ("did not end well", |s| {
-            s.firmware.ends = Ends::FinishesAs("None");
+            s.firmware.ends = Ends::FinishesAs("Image Write Fail");
             s.firmware.moves_active = true;
         }),
     ];

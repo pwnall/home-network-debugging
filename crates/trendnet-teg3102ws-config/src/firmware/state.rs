@@ -124,14 +124,15 @@ impl UpgradeStatus {
         self.status.as_deref().filter(|status| is_failure(status))
     }
 
-    /// Whether it says in both ways that it is done. The web page only looks at one of them.
+    /// Whether it says that it is done, as far as it tells that: 1.00.16 ends every write with that, also one that did not
+    /// get through. It shows a text that says so only for a moment, and then the one of a switch on which nothing goes on.
+    /// A write begins with taking back that it is finished.
     #[must_use]
     pub fn is_success(&self) -> bool {
         self.finished == Some(true)
-            && self
-                .status
-                .as_deref()
-                .is_some_and(|status| DONE.iter().any(|done| status.eq_ignore_ascii_case(done)))
+            && self.status.as_deref().is_some_and(|status| {
+                status == IDLE || DONE.iter().any(|done| status.eq_ignore_ascii_case(done))
+            })
     }
 
     /// Whether a write is over, for better or worse.
@@ -1539,9 +1540,9 @@ pub(crate) mod tests {
                 assert!(failed.is_over() && !failed.is_success() && !failed.is_working());
             }
         }
-        // The page would take this for a success.
-        let odd = status(json!(true), json!("None"));
-        assert!(!odd.is_success() && odd.is_over() && !odd.is_working());
+        // What 1.00.16 says after a write.
+        let quiet = status(json!(true), json!("None"));
+        assert!(quiet.is_success() && quiet.is_over() && !quiet.is_working() && !quiet.is_idle());
         for text in ["Downloading", "Firmware Check", "Upgrade Success"] {
             let working = status(json!(false), json!(text));
             assert!(working.is_working() && !working.is_success(), "{text}");
