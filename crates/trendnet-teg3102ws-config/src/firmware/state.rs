@@ -9,7 +9,7 @@ use super::problem::{Problem, ProblemKind};
 use super::version::Version;
 use crate::api::Request;
 use crate::area::Area;
-use crate::client::{Identity, MODEL, Switch, means_unavailable};
+use crate::client::{Identity, MODEL, Switch};
 use crate::error::{Error, Result};
 use crate::flash::FlashStatus;
 use crate::json::{Lenient, one_line};
@@ -44,15 +44,17 @@ const BEFORE_WRITE: [&str; 4] = [
     "Firmware Check Fail",
 ];
 
+/// What is wrong with a partition that has the same since.
+pub(super) const FAILED: &str = "which did not start, or was not written well by somebody else, and still has the same contents";
+
 /// What the switch answers to a question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Told<T> {
     /// It says something.
     Says(T),
-    /// It does not know the question, as other firmware may not.
-    DoesNotKnow,
-    /// It does not say anything, for a reason.
+    /// It does not say anything, for a reason. Other firmware may not know the question. One that is busy may answer
+    /// the same.
     DoesNotSay(String),
 }
 
@@ -62,7 +64,7 @@ impl<T> Told<T> {
     pub const fn says(&self) -> Option<&T> {
         match self {
             Self::Says(said) => Some(said),
-            Self::DoesNotKnow | Self::DoesNotSay(_) => None,
+            Self::DoesNotSay(_) => None,
         }
     }
 
@@ -70,11 +72,9 @@ impl<T> Told<T> {
     pub(super) fn of(answer: Result<T>) -> Result<Self> {
         match answer {
             Ok(said) => Ok(Self::Says(said)),
-            // It has no such request, answers with its first page, or calls it something else.
-            Err(Error::Status { status: 404, .. } | Error::Answer { .. }) => Ok(Self::DoesNotKnow),
-            Err(Error::Api { code, .. }) if means_unavailable(code) => Ok(Self::DoesNotKnow),
             Err(
                 error @ (Error::Status { .. }
+                | Error::Answer { .. }
                 | Error::Api { .. }
                 | Error::Forbidden { .. }
                 | Error::SessionExpired { .. }),
@@ -87,7 +87,8 @@ impl<T> Told<T> {
 /// What the switch says about writing firmware.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpgradeStatus {
-    /// Whether it says that it is done. That stays so until the next start, so it can be about an earlier write.
+    /// Whether it says that it is done. That stays so until the next start, or until it is told to write or to choose a
+    /// partition, so it can be about an earlier write.
     pub finished: Option<bool>,
     /// What it is doing, such as `None` or `Firmware Check Fail`.
     pub status: Option<String>,
@@ -135,12 +136,6 @@ impl UpgradeStatus {
             })
     }
 
-    /// Whether a write is over, for better or worse.
-    #[must_use]
-    pub fn is_over(&self) -> bool {
-        !self.is_working() && (self.finished == Some(true) || self.failure().is_some())
-    }
-
     /// Whether the switch is at it, or may be. Only its text counts: that it is finished may be about an earlier write. A
     /// text that is not known, or missing, is none that says that nothing goes on.
     #[must_use]
@@ -148,15 +143,16 @@ impl UpgradeStatus {
         !self.is_quiet() && !self.is_success() && self.failure().is_none()
     }
 
-    /// Whether somebody wrote firmware since the last start, or is at it, or may be. That an upload is checked, or was, is
-    /// not enough.
+    /// Whether its text is about an upload that is checked, or was, and says nothing about a write.
+    fn is_before_write(&self) -> bool {
+        let status = self.status.as_deref();
+        status.is_some_and(|status| BEFORE_WRITE.contains(&status))
+    }
+
+    /// Whether somebody wrote firmware since the last start, or is at it, or may be.
     #[must_use]
     pub fn may_have_written(&self) -> bool {
-        let is_before = self
-            .status
-            .as_deref()
-            .is_some_and(|status| BEFORE_WRITE.contains(&status));
-        self.finished == Some(true) || !(self.is_quiet() || is_before)
+        self.finished == Some(true) || !(self.is_quiet() || self.is_before_write())
     }
 }
 
@@ -182,8 +178,7 @@ impl Told<UpgradeStatus> {
             Self::DoesNotSay(why) => Some(format!(
                 "the switch does not say whether it is writing firmware: {why}"
             )),
-            // One that does not know the question is none that does so.
-            Self::Says(_) | Self::DoesNotKnow => None,
+            Self::Says(_) => None,
         }
     }
 }
@@ -206,14 +201,11 @@ impl UploadStatus {
         self.percent == Some(0) && !self.is_busy()
     }
 
-    /// Whether something is going on. If not, it need not be known that nothing is.
+    /// Whether something is going on. If not, it need not be known that nothing is: 1.00.16 answers with code 0 and a
+    /// message to a question that it does not know.
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        let says_nothing = self
-            .message
-            .as_deref()
-            .is_none_or(|message| message.eq_ignore_ascii_case("ok"));
-        self.code != 0 || self.percent.is_some_and(|percent| percent > 0) || !says_nothing
+        self.code != 0 || self.percent.is_some_and(|percent| percent > 0)
     }
 }
 
@@ -236,6 +228,11 @@ fn is_failure(text: &str) -> bool {
     ["fail", "error"].iter().any(|word| lower.contains(word))
 }
 
+/// The same for something that was written, and not only checked. It may also say that something is finished.
+pub(super) fn is_failed_write(text: &str) -> bool {
+    is_failure(text) && !BEFORE_WRITE.iter().any(|before| text.starts_with(before))
+}
+
 /// What a person can do if the switch restarted since something happened, and only this tool does not know that.
 fn way_out(key: &str, event: &Event, partitions: &Partitions, now: Option<Moment>) -> String {
     let may_be_over = now.is_some_and(|now| !event.may_be_same_start(now));
@@ -255,11 +252,8 @@ fn foreign_failure(
     partitions: &Partitions,
     now: Option<Moment>,
 ) -> Option<String> {
-    let foreign = memory.foreign_since_start()?;
-    let is_chosen = memory
-        .activated_since_start()
-        .is_some_and(|choice| choice.event.when.uptime_s >= foreign.event.when.uptime_s);
-    if is_chosen || !is_failure(&foreign.said) {
+    let foreign = memory.foreign_failure()?;
+    if foreign.chosen || foreign.event.restarted {
         return None;
     }
     Some(format!(
@@ -306,7 +300,7 @@ pub(super) fn why_not_restart(
     if let Some(harm) = harm.or_else(|| foreign_failure(key, memory, partitions, now)) {
         return Some(harm);
     }
-    let bad = memory.bad_write(partitions);
+    let bad = memory.bad_write();
     if !memory.waits() && bad.is_none() && memory.failed.is_none() {
         return None;
     }
@@ -321,9 +315,7 @@ pub(super) fn why_not_restart(
         Some((written, end)) if written.partition == active => {
             format!("whose last write did not end well: {end}")
         }
-        _ if memory.failed_in(active, partitions) => {
-            "which was to start before, with the same contents, and did not".to_owned()
-        }
+        _ if memory.failed_in(active, partitions) => FAILED.to_owned(),
         _ => return None,
     };
     let command = format!("firmware activate {} --yes --i-know", active.other());
@@ -344,8 +336,6 @@ pub struct FirmwareStatus {
     pub hardware: Option<String>,
     /// Seconds since the last restart.
     pub uptime_s: Option<u64>,
-    /// When that was, by the switch's own clock as it stands now, in seconds since 1970.
-    pub own_start: Option<u64>,
     /// The kind of flash.
     pub flash_type: Option<String>,
     /// The number of partitions with firmware.
@@ -379,10 +369,14 @@ impl FirmwareStatus {
         Version::parse(self.version.as_deref()?)
     }
 
-    /// Why somebody may be writing firmware, as far as the switch tells.
+    /// Why somebody may be writing firmware, as far as the switch tells, and what finds that out.
     pub(super) fn why_busy(&self) -> Option<String> {
         let busy = self.upgrade.why_busy()?;
-        (!self.memory.is_left_over(&busy, self.moment())).then_some(busy)
+        let is_left_over = self.memory.is_left_over(&busy, self.moment());
+        let watch = self.command("firmware watch");
+        (!is_left_over).then(|| {
+            format!("{busy}. {watch} waits for the end, and finds out whether there is one")
+        })
     }
 
     /// Why the switch must not be restarted now. Everything else that could be said about it comes after that.
@@ -423,7 +417,7 @@ impl FirmwareStatus {
         if self.uptime_s.is_none() {
             return Err("the switch does not say how long it is up".to_owned());
         }
-        let restart = format!("Restart it first: {}", self.command("restart --yes"));
+        let restart = format!("Restart it first: {}", self.restart());
         if let Some(written) = self.memory.written_since_start() {
             return Err(format!(
                 "partition {} was written since the last start that this tool knows of. {restart}",
@@ -451,13 +445,22 @@ impl FirmwareStatus {
             .parsed_version()
             .ok_or_else(|| format!("the version of partition {active} is not understood"))?;
         if running == shown {
-            Ok(active)
-        } else {
-            Err(format!(
-                "the switch runs version {running}, and partition {active}, which is active, has {shown}. Either \
-                 somebody chose or wrote a partition since the last start, or the switch could not start from that one"
-            ))
+            return Ok(active);
         }
+        let other = active.other();
+        let stay = match self.partitions.get(other).parsed_version() {
+            Some(version) if version == running => format!(
+                "To stay with the version that runs: {}. ",
+                self.command(&format!("firmware activate {other} --yes --i-know"))
+            ),
+            _ => String::new(),
+        };
+        Err(format!(
+            "the switch runs version {running}, and partition {active}, which is active, has {shown}. Either somebody \
+             chose or wrote a partition since the last start, or the switch could not start from that one. {stay}To start \
+             the active one: {}",
+            self.restart()
+        ))
     }
 
     /// The partition that runs.
@@ -516,7 +519,7 @@ impl FirmwareStatus {
         Err(format!(
             "this tool did not make the last start, or did not look for long, or a clock jumped since, so somebody may have \
              chosen partition {active} after it. If that one is to run, let this tool make a start: {}",
-            self.command("restart --yes")
+            self.restart()
         ))
     }
 
@@ -531,7 +534,7 @@ impl FirmwareStatus {
         if self.memory.is_new() {
             return Err(format!(
                 "{same}. Let this tool make a start: {}",
-                self.command("restart --yes")
+                self.restart()
             ));
         }
         let word = format!(
@@ -552,8 +555,8 @@ impl FirmwareStatus {
             return Err(format!(
                 "{same}, and partition {active}, which is active, is not known to start. If it does not, partition \
                  {partition} may run. For certainty, choose that one again ({}), and then {}",
-                self.command(&format!("firmware activate {partition}")),
-                self.command("restart --yes")
+                self.command(&format!("firmware activate {partition} --yes --i-know")),
+                self.restart()
             ));
         }
         if !trusted.is_in(&self.partitions) {
@@ -571,7 +574,6 @@ impl FirmwareStatus {
         self.uptime_s.map(|uptime_s| Moment {
             unix_time: self.unix_time,
             uptime_s,
-            own_start: self.own_start,
         })
     }
 
@@ -580,9 +582,21 @@ impl FirmwareStatus {
         command_for(&self.switch.key, command)
     }
 
+    /// How a person can restart it, without losing anything.
+    fn restart(&self) -> String {
+        let restart = self.command("restart --yes");
+        let save = self.command("flash save --yes");
+        match self.flash.unsaved {
+            Some(_) => {
+                format!("save what is not saved ({save}), or put it back, and then {restart}")
+            }
+            None => restart,
+        }
+    }
+
     /// Whether the partition that an installation would write is known to have nothing that could be lost.
     fn target_is_bad(&self) -> bool {
-        let bad = self.memory.bad_write(&self.partitions);
+        let bad = self.memory.bad_write();
         self.target().is_some_and(|target| {
             bad.is_some_and(|(written, _)| written.partition == target)
                 || self.memory.failed_in(target, &self.partitions)
@@ -672,7 +686,7 @@ impl FirmwareStatus {
                 "the switch still has the end of an earlier write ({status}), which could be taken for the end of the \
                  next one. Restart the switch first"
             )),
-            Told::DoesNotKnow | Told::DoesNotSay(_) => {
+            Told::DoesNotSay(_) => {
                 problem("the switch does not say whether it is writing firmware".to_owned());
             }
         }
@@ -682,7 +696,7 @@ impl FirmwareStatus {
                 "the switch says that a file is being uploaded ({status}). Close its web page everywhere. If it goes \
                  on saying that, restart the switch"
             )),
-            Told::DoesNotKnow | Told::DoesNotSay(_) => {
+            Told::DoesNotSay(_) => {
                 problem("the switch does not say whether a file is being uploaded".to_owned());
             }
         }
@@ -814,34 +828,24 @@ impl Switch {
     /// When the switch cannot be read, or the memory of this tool is damaged.
     pub async fn firmware_status(&mut self) -> Result<FirmwareStatus> {
         let switch = self.recognize().await?;
-        let (upgrade, memory) = match self.look_at_firmware().await {
-            Err(error) if error.is_temporary() => {
-                let memory = self.firmware_memory(None).await?;
-                (Told::DoesNotSay(error.chain()), memory)
-            }
-            looked => looked?,
-        };
+        let (upgrade, memory) = self.look_at_firmware().await?;
         let upload = Told::of(self.upload_status().await)
             .unwrap_or_else(|error| Told::DoesNotSay(error.chain()));
         let system = self.system().await?;
         let unix_time = crate::unix_time();
-        let board = self.read_value(Area::Board).await?;
+        // These are only of interest for an installation.
         let mut unread = Vec::new();
-        let memory_percent = match self.load().await {
-            Ok(load) => used(&load),
-            Err(error) => {
-                unread.push(error.chain());
-                None
-            }
-        };
+        let board = self.read_value(Area::Board).await;
+        let board = board.map_err(|error| unread.push(error.chain())).ok();
+        let load = self.load().await;
+        let load = load.map_err(|error| unread.push(error.chain())).ok();
         Ok(FirmwareStatus {
             version: system.firmware,
             hardware: system.hardware,
             uptime_s: system.uptime_s,
-            own_start: system.own_start,
-            flash_type: board.text("flashType"),
-            partition_count: board.number("fwPartitionNo"),
-            memory_percent,
+            flash_type: board.as_ref().and_then(|board| board.text("flashType")),
+            partition_count: board.and_then(|board| board.number("fwPartitionNo")),
+            memory_percent: load.as_ref().and_then(used),
             partitions: self.partitions().await?,
             upgrade,
             upload,
@@ -867,7 +871,13 @@ impl Switch {
     ) -> Result<(Told<UpgradeStatus>, FirmwareMemory)> {
         // First, as a run of this tool can end in the meantime.
         let mut memory = self.firmware_memory(None).await?;
-        let told = Told::of(self.upgrade_status().await)?;
+        let told = match Told::of(self.upgrade_status().await) {
+            // One that does not answer anything may be busy as well, but then nothing can be done anyway.
+            Err(error) if error.is_temporary() && self.system().await.is_ok() => {
+                Told::DoesNotSay("it answers other questions, but not this one".to_owned())
+            }
+            told => told?,
+        };
         let mac = self.identity().await?.mac;
         // It said something else in between, so somebody may have done something.
         if let (Some(left_over), Some(mac)) = (&memory.left_over, mac)
@@ -879,28 +889,52 @@ impl Switch {
         let Some(status) = told.says().filter(|status| status.may_have_written()) else {
             return Ok((told, memory));
         };
-        // What is left of a write says nothing about another one that goes on.
-        let is_own = memory.writing.is_some()
-            || memory.written_since_start().is_some() && !status.is_working();
+        if memory.writing.is_some() {
+            return Ok((told, memory));
+        }
+        let now = moment(&self.system().await?);
+        // What a start ended is not told any more, also if nothing shows that start.
+        let may_be_about = |event: &Event| match now {
+            Some(now) => event.may_be_same_start(now),
+            None => !event.restarted,
+        };
+        // That it is finished is taken back by a choice, of which there is none between a start and a write of this tool.
+        let is_later = status.finished == Some(true)
+            && memory
+                .activated_since_start()
+                .is_some_and(|choice| choice.seen);
+        // What is left of a write says nothing about another one that goes on, and not that it failed if it did not.
+        let is_before = status.is_before_write();
+        let is_own = memory.written.as_ref().is_some_and(|written| {
+            let is_left = status.failure().is_none() || written.bad_end().is_some();
+            (is_before || is_left && !status.is_working()) && may_be_about(&written.event)
+        });
+        let is_own = is_own && !is_later;
         let said = status.to_string();
-        let is_known = memory
-            .foreign_since_start()
-            .is_some_and(|foreign| foreign.said == said);
+        let finished = UpgradeStatus {
+            finished: Some(true),
+            ..status.clone()
+        };
+        let is_known = memory.foreign.as_ref().is_some_and(|foreign| {
+            let is_same = foreign.said == said || foreign.said == finished.to_string();
+            (is_before || is_same) && may_be_about(&foreign.event)
+        });
         if is_own || is_known {
             return Ok((told, memory));
         }
-        let now = moment(&self.system().await?).unwrap_or_else(|| Moment {
-            unix_time: crate::unix_time(),
-            uptime_s: 0,
-            own_start: None,
-        });
-        let record = SaidRecord {
+        let record = SaidRecord::new(
             said,
-            event: Event::at(now),
-        };
+            now.unwrap_or(Moment {
+                unix_time: crate::unix_time(),
+                uptime_s: 0,
+            }),
+        );
         if let Some(mac) = mac {
             memory = self.change_firmware_memory(mac, |memory| {
-                memory.note_foreign(record);
+                // Another run of this tool may have begun in the meantime.
+                if memory.writing.is_none() {
+                    memory.note_foreign(record);
+                }
                 memory.clone()
             })?;
         }
@@ -928,10 +962,15 @@ impl Switch {
         let before = memory.clone();
         memory.look(now);
         if memory != before {
-            memory = self.change_firmware_memory(mac, |memory| {
+            let stored = self.change_firmware_memory(mac, |memory| {
                 memory.look(now);
                 memory.clone()
-            })?;
+            });
+            // What cannot be stored is seen again by the next look.
+            match stored {
+                Ok(stored) => memory = stored,
+                Err(error) => self.not_stored = Some(error.chain()),
+            }
         }
         match memory.writing.clone() {
             Some(record) if self.is_past(&record, now).await? => {
@@ -956,9 +995,9 @@ impl Switch {
         if !record.event.is_over(now) {
             return Ok(false);
         }
-        // A restart also ends what the switch says about it.
+        // If one goes on, it is another one, or other firmware does something to the uptime.
         let status = self.upgrade_status().await;
-        Ok(status.is_ok_and(|status| status.is_idle()))
+        Ok(status.map_or(true, |status| !status.is_working()))
     }
 
     /// Changes what is remembered about the firmware of this switch. It is on the disk afterwards.
@@ -980,7 +1019,6 @@ pub(crate) fn moment(system: &SystemInfo) -> Option<Moment> {
     Some(Moment {
         unix_time: crate::unix_time(),
         uptime_s,
-        own_start: system.own_start,
     })
 }
 
@@ -1012,7 +1050,6 @@ pub(crate) mod tests {
         Moment {
             unix_time,
             uptime_s,
-            own_start: None,
         }
     }
 
@@ -1045,7 +1082,6 @@ pub(crate) mod tests {
             version: Some("v1.00.16".to_owned()),
             hardware: Some(HARDWARE.to_owned()),
             uptime_s: Some(4 * 86400),
-            own_start: Some(NOW - 4 * 86400),
             flash_type: Some(FLASH.to_owned()),
             partition_count: Some(2),
             memory_percent: Some(46.0),
@@ -1084,10 +1120,7 @@ pub(crate) mod tests {
 
     /// Something that the switch said.
     pub fn said(text: &str, unix_time: u64) -> SaidRecord {
-        SaidRecord {
-            said: text.to_owned(),
-            event: Event::at(at(unix_time, 1000)),
-        }
+        SaidRecord::new(text.to_owned(), at(unix_time, 1000))
     }
 
     pub fn write_record(partition: PartitionId, unix_time: u64) -> WriteRecord {
@@ -1245,7 +1278,8 @@ pub(crate) mod tests {
         assert!(why.contains("`restart --yes -s switch`"), "{why}");
         status.partitions.active = Some(two);
         let why = status.runs_from().unwrap_err();
-        assert!(why.contains("`firmware activate 1 -s switch`"), "{why}");
+        let command = "`firmware activate 1 --yes --i-know -s switch`";
+        assert!(why.contains(command), "{why}");
         // That nobody knows can only be told by somebody.
         let mut status = ready();
         status.memory.trusted.as_mut().unwrap().contents.size = None;
@@ -1344,11 +1378,9 @@ pub(crate) mod tests {
         // Unless it was found out that nothing goes on.
         let mut status = ready();
         status.upgrade = upgrade(Some(false), "Downloading");
-        let busy = status.danger().unwrap().text;
-        status.memory.left_over = Some(SaidRecord {
-            said: busy,
-            event: Event::at(at(NOW - 100, 4 * 86400 - 100)),
-        });
+        let busy = status.upgrade.why_busy().unwrap();
+        assert!(status.danger().unwrap().text.starts_with(&busy));
+        status.memory.left_over = Some(SaidRecord::new(busy, at(NOW - 100, 4 * 86400 - 100)));
         assert_eq!(status.danger(), None);
         // It is still no moment for an installation.
         assert_eq!(kinds(&status), [ProblemKind::Busy]);
@@ -1451,7 +1483,6 @@ pub(crate) mod tests {
                     s.partitions.second.size = None;
                 }),
             ),
-            (busy, Box::new(|s| s.upgrade = Told::DoesNotKnow)),
             // Left over from an earlier write.
             (
                 busy,
@@ -1470,18 +1501,21 @@ pub(crate) mod tests {
                 Box::new(move |s| s.upgrade = upgrade(Some(false), "Image Writing")),
             ),
             (busy, Box::new(move |s| s.upgrade = upgrade(None, "None"))),
-            (busy, Box::new(|s| s.upload = Told::DoesNotKnow)),
             (
                 busy,
                 Box::new(|s| s.upload = Told::DoesNotSay("x".to_owned())),
             ),
             (busy, Box::new(move |s| s.upload = upload(0, Some(5), None))),
             (busy, Box::new(move |s| s.upload = upload(0, None, None))),
-            (busy, Box::new(move |s| s.upload = upload(1, Some(0), None))),
             (
                 busy,
-                Box::new(move |s| s.upload = upload(0, Some(0), Some("Before Firmware Upgrade"))),
+                Box::new(move |s| s.upload = upload(0, None, Some("Query not exist"))),
             ),
+            (
+                busy,
+                Box::new(move |s| s.upload = upload(1, None, Some("Before Firmware Upgrade"))),
+            ),
+            (busy, Box::new(move |s| s.upload = upload(1, Some(0), None))),
             (
                 ProblemKind::TooEarly,
                 Box::new(|s| s.uptime_s = Some(SETTLED - 1)),
@@ -1530,19 +1564,19 @@ pub(crate) mod tests {
             UpgradeStatus::parse(&contents).unwrap()
         };
         let idle = status(json!(false), json!("None"));
-        assert!(idle.is_idle() && !idle.is_working() && !idle.is_over());
+        assert!(idle.is_idle() && !idle.is_working());
         let done = status(json!(true), json!("Upgrade Finish"));
-        assert!(done.is_success() && done.is_over() && !done.is_working());
+        assert!(done.is_success() && !done.is_working());
         for text in ["Download Fail", "Firmware Check Fail", "Image Write Error"] {
             for finished in [false, true] {
                 let failed = status(json!(finished), json!(text));
                 assert_eq!(failed.failure(), Some(text));
-                assert!(failed.is_over() && !failed.is_success() && !failed.is_working());
+                assert!(!failed.is_success() && !failed.is_working());
             }
         }
         // What 1.00.16 says after a write.
         let quiet = status(json!(true), json!("None"));
-        assert!(quiet.is_success() && quiet.is_over() && !quiet.is_working() && !quiet.is_idle());
+        assert!(quiet.is_success() && !quiet.is_working() && !quiet.is_idle());
         for text in ["Downloading", "Firmware Check", "Upgrade Success"] {
             let working = status(json!(false), json!(text));
             assert!(working.is_working() && !working.is_success(), "{text}");
@@ -1552,11 +1586,11 @@ pub(crate) mod tests {
             for finished in [json!(true), json!(false), json!(null)] {
                 let working = status(finished, json!(text));
                 assert!(working.is_working(), "{text}");
-                assert!(!working.is_over() && !working.is_idle() && !working.is_success());
+                assert!(!working.is_idle() && !working.is_success());
             }
         }
         let unknown = status(json!(null), json!(null));
-        assert!(!unknown.is_idle() && unknown.is_working() && !unknown.is_over());
+        assert!(!unknown.is_idle() && unknown.is_working());
         assert!(UpgradeStatus::parse(&json!({})).is_err());
         // What was written by somebody else is not known, but that it was only checked is.
         for (finished, text, written) in [
@@ -1579,7 +1613,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Other firmware may not know the question, or call the answer something else. One that fails may be busy.
+    /// Other firmware may not know the question, or call the answer something else. One that is busy may answer the same.
     #[test]
     fn answers_are_told_apart() {
         let status = |status| Error::Status {
@@ -1595,13 +1629,13 @@ pub(crate) mod tests {
             what: "x".to_owned(),
             why: String::new(),
         };
-        for error in [status(404), api(-1), api(1), answer()] {
-            assert_eq!(Told::<()>::of(Err(error)).unwrap(), Told::DoesNotKnow);
-        }
         for error in [
+            status(404),
             status(500),
-            status(503),
+            api(-1),
+            api(1),
             api(5),
+            answer(),
             Error::Forbidden {
                 what: String::new(),
             },
@@ -1612,12 +1646,13 @@ pub(crate) mod tests {
         assert!(Told::<()>::of(Err(Error::PasswordNeeded)).is_err());
         assert_eq!(Told::of(Ok(5)).unwrap().says(), Some(&5));
         // For going back, only what is known to go on counts.
-        let upload = |percent| UploadStatus {
-            code: 0,
+        let upload = |code, percent| UploadStatus {
+            code,
             percent,
-            message: None,
+            message: Some("x".to_owned()),
         };
-        assert!(!upload(None).is_idle() && !upload(None).is_busy());
-        assert!(upload(Some(0)).is_idle() && upload(Some(1)).is_busy());
+        assert!(!upload(0, None).is_idle() && !upload(0, None).is_busy());
+        assert!(upload(0, Some(0)).is_idle() && upload(0, Some(1)).is_busy());
+        assert!(upload(1, None).is_busy());
     }
 }

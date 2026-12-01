@@ -165,7 +165,7 @@ enum Command {
     /// Saves to the switch's flash.
     #[command(subcommand)]
     Flash(FlashCommand),
-    /// Looks at files with firmware, and installs one. None of this was tried on a real switch.
+    /// Looks at files with firmware, and installs one. Only tried with version 1.00.16 so far, see the README.
     #[command(subcommand)]
     Firmware(FirmwareCommand),
 
@@ -335,8 +335,8 @@ enum FlashCommand {
         /// Also downloads the contents of the flash before and after, to see whether they changed.
         #[arg(long)]
         compare: bool,
-        /// Also saves if the switch may have started with other firmware, and `firmware verify` did not find all to be good
-        /// since then.
+        /// Also saves if settings may have got lost in a start with other firmware, and `firmware verify` did not find all to
+        /// be good since then.
         #[arg(long)]
         unverified: bool,
     },

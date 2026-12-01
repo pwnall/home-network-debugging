@@ -1652,6 +1652,19 @@ impl Snapshot {
         }
     }
 
+    /// Whether something is not as it was saved, but for what was changed since. What only another version has did not get
+    /// lost.
+    pub(crate) fn is_lost(&self, now: &Self, changes: Option<&Unsaved>) -> bool {
+        let is_other = self.firmware != now.firmware;
+        let is_meant = |diff: &SnapshotDiff| {
+            is_other && diff.before.is_none() || changes.is_some_and(|it| it.explains(diff))
+        };
+        let diffs = self.compare(now);
+        !diffs.only_first.is_empty()
+            || !diffs.only_second.is_empty() && !is_other
+            || !diffs.settings.iter().all(is_meant)
+    }
+
     /// The areas that another snapshot does not have, and why.
     fn without(&self, other: &Self) -> BTreeMap<String, String> {
         self.areas
@@ -1914,6 +1927,35 @@ mod tests {
             "{diffs:?}"
         );
         assert!(second.compare(&second.clone()).is_empty());
+    }
+
+    /// Other firmware can have more settings, and this tool changes some.
+    #[test]
+    fn settings_that_got_lost_are_told_from_others() {
+        let with = |firmware: &str, areas: Value| Snapshot {
+            firmware: Some(firmware.to_owned()),
+            areas: serde_json::from_value(areas).unwrap(),
+            ..Snapshot::default()
+        };
+        let saved = with("v1", json!({"system": {"a": "x"}}));
+        let mut changes = Unsaved::default();
+        let (old, new) = (Some(json!("x")), Some(json!("y")));
+        changes.settings.insert("system.a".to_owned(), (old, new));
+        for (now, same, other) in [
+            (json!({"system": {"a": "x"}}), false, false),
+            (json!({"system": {"a": "x", "b": "x"}}), true, false),
+            (json!({"system": {"a": "x"}, "new": {}}), true, false),
+            (json!({"system": {"a": "y", "b": "x"}}), true, true),
+            (json!({"system": {"b": "x"}}), true, true),
+            (json!({"new": {}}), true, true),
+        ] {
+            let is_lost = |version, changes| saved.is_lost(&with(version, now.clone()), changes);
+            assert_eq!(is_lost("v1", None), same, "{now}");
+            assert_eq!(is_lost("v2", None), other, "{now}");
+            // What this tool changed is meant, if it is that.
+            let is_meant = now["system"]["a"] == "y";
+            assert_eq!(is_lost("v2", Some(&changes)), other && !is_meant, "{now}");
+        }
     }
 
     #[test]

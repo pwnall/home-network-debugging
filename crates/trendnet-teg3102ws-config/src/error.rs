@@ -451,11 +451,12 @@ pub enum Error {
         why: String,
     },
 
-    /// The switch started with other firmware, or may have, and nobody found the settings to be good since.
+    /// The switch started with other firmware, or may have, and settings may have got lost.
     #[error(
-        "the switch may have started with other firmware, and `firmware verify -s {switch}` did not find all to be good \
-         since then, so nothing was saved. Both partitions use the same settings, and what is saved now is what is left \
-         if some got lost. `flash save --unverified -s {switch}` saves nevertheless"
+        "the switch may have started with other firmware, its settings are not what was saved before, and `firmware verify \
+         -s {switch}` did not find all to be good since then, so nothing was saved. Both partitions use the same settings, \
+         and what is saved now is what is left if some got lost. `flash save --yes --unverified -s {switch}` saves \
+         nevertheless"
     )]
     FirmwareUnverified {
         /// What the configuration calls the switch.
@@ -489,9 +490,12 @@ pub enum Error {
     /// The file in which this tool remembers what it did to the firmware of a switch is damaged.
     #[error(
         "the file {path} is damaged, so it is not known what was done to the firmware of this switch, nor whether some is \
-         being written. Nothing is changed or restarted until somebody says which partition starts (`firmware trust`)"
+         being written. Nothing is changed or restarted until somebody says which partition starts, not within two hours \
+         after the last installation: `firmware trust 1 --yes --i-know -s {switch}`, or 2"
     )]
     FirmwareDamaged {
+        /// What the configuration calls the switch.
+        switch: String,
         /// The file.
         path: String,
     },

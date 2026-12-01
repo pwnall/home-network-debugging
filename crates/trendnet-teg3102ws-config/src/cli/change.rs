@@ -688,7 +688,6 @@ async fn restart(switch: &mut Switch, yes: bool, json: bool) -> Result<ExitCode>
                     was not saved to flash is lost";
         return unconfirmed(switch, what, json).await;
     }
-    print::note!("Restarting {identity}.");
     let took = switch
         .restart(|text| print::note!("{text}."))
         .await?

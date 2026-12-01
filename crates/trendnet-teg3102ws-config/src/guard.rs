@@ -1017,8 +1017,6 @@ mod tests {
             (Some(5), 100.0, Some(true)),
             // It was not up for long before, either.
             (Some(1010), 1000.0, Some(true)),
-            // The clock was set, and the uptime went along by 26 years.
-            (Some(848_316_300), 100.0, Some(false)),
             (None, 100.0, None),
         ] {
             assert_eq!(
@@ -1028,8 +1026,6 @@ mod tests {
             );
         }
         assert_eq!(at(None).restarted(&before, 1.0), None);
-        // A restart after that is one.
-        assert_eq!(at(Some(848_316_300)).restarted(&before, 100.0), Some(true));
     }
 
     fn look_for_errors(readings: &[u64], meant: &Meant, uptime_s: Option<u64>) -> Option<String> {

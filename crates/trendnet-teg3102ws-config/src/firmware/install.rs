@@ -184,10 +184,10 @@ impl InstallPlan {
                 );
             }
         }
-        notes.push(format!(
-            "the switch is not restarted, and the partition is not chosen for the next start. See {}",
-            status.command("firmware activate")
-        ));
+        notes.push(
+            "the switch is not restarted, and the partition is not chosen for the next start. At the end, it is told how"
+                .to_owned(),
+        );
         Self {
             switch: status.switch.clone(),
             version: file.contents.version,
@@ -380,8 +380,8 @@ pub enum Watched {
     Ended(Box<Installed>),
     /// This tool remembers none, and the switch does not say that anything goes on.
     Nothing {
-        /// What it says. `None` if it does not know the question.
-        said: Option<String>,
+        /// What it says.
+        said: String,
     },
     /// Somebody else's is over. How it ended, and which partition it was about, is not known.
     OthersEnded {
@@ -721,7 +721,7 @@ impl Switch {
         let what = match told {
             Told::Says(status) if status.is_idle() => return Ok(memory),
             Told::Says(status) => format!("the switch says that it is writing firmware: {status}"),
-            Told::DoesNotKnow | Told::DoesNotSay(_) => {
+            Told::DoesNotSay(_) => {
                 "the switch does not say any more whether it is writing firmware".to_owned()
             }
         };
@@ -848,7 +848,7 @@ impl Switch {
             // Nothing that waits may come between this and the request.
             noted = self.check_held(&held, stop).await;
         }
-        let end = match noted {
+        let mut end = match noted {
             Ok(()) => {
                 let began = Began {
                     before: Duration::ZERO,
@@ -858,37 +858,40 @@ impl Switch {
                 let sending: Sending<'_> = Some(Box::pin(self.send_ready(&request, &ready)));
                 watcher.follow(sending, began, stop, progress).await
             }
-            Err(error) => End::NotSent(error),
+            Err(error) => Err(error),
         };
-        if let End::NotSent(error) = end {
-            // It may be noted, but nothing was sent. If that cannot be noted, others have to look first, which does no harm.
-            let FirmwareMemory {
-                trusted, verified, ..
-            } = plan.status.memory.clone();
-            let forgotten = self.change_firmware_memory(mac, |memory| {
-                memory.writing = None;
-                memory.trusted = trusted;
-                memory.verified = verified;
-            });
-            if let Err(error) = forgotten {
-                progress(&error.chain());
+        // What was refused, and changed nothing, is no write.
+        if let Ok(End::Refused(why)) = &end
+            && let Ok(found) = self.find_partitions().await
+            && found.partitions == plan.status.partitions
+        {
+            let what = format!("the switch refused to write it: {why}");
+            end = Err(Error::Invalid { what });
+        }
+        let end = match end {
+            Ok(end) => end,
+            Err(error) => {
+                // If this cannot be noted, others have to look first, which does no harm.
+                let before = plan.status.memory.clone();
+                let forgotten = self.change_firmware_memory(mac, |memory| {
+                    memory.writing = None;
+                    memory.trusted = before.trusted;
+                    memory.verified = before.verified;
+                });
+                if let Err(error) = forgotten {
+                    progress(&error.chain());
+                }
+                return Err(self.give_up(left, &error, progress).await);
             }
-            return Err(self.give_up(left, &error, progress).await);
-        }
-        let left = match &end {
-            End::Refused(_) => Some(self.clean_up(left).await.unwrap_or_else(|left| left)),
-            _ => None,
         };
-        let running = plan.status.version.as_deref();
-        let concluded = self
-            .conclude(&plan.switch, record, end, running, progress)
-            .await;
-        match (concluded, left) {
-            (Err(Error::FirmwareWrite { what }), Some(left)) => Err(Error::FirmwareWrite {
-                what: format!("{what}. {left}"),
-            }),
-            (concluded, _) => concluded,
+        if matches!(end, End::Refused(_)) {
+            // It still has the file then.
+            let left = self.clean_up(left).await.unwrap_or_else(|left| left);
+            progress(&left);
         }
+        let running = plan.status.version.as_deref();
+        self.conclude(&plan.switch, record, end, running, progress)
+            .await
     }
 
     /// Waits for the end of a write that another run began, and that is not known to have ended, or of one that somebody
@@ -913,8 +916,10 @@ impl Switch {
             return self.watch_others(&mut stop, &mut progress).await;
         };
         let now = moment(&self.system().await?);
-        // Either clock may have jumped.
-        let before = now.map_or(0, |now| now.least_since(record.event.when));
+        let uptime = now.map(|now| now.uptime_s);
+        let before = uptime
+            .unwrap_or(0)
+            .saturating_sub(record.event.when.uptime_s);
         progress(&format!(
             "watching the write of partition {}, which began {} minutes ago",
             record.partition,
@@ -923,7 +928,7 @@ impl Switch {
         let began = Began {
             before: Duration::from_secs(before),
             since: Instant::now(),
-            uptime: now.map(|now| now.uptime_s),
+            uptime,
         };
         // Nothing is stopped, as this only looks. The next run can go on.
         let mut never = Stop::new(std::future::pending());
@@ -933,8 +938,8 @@ impl Switch {
                 None => false,
             };
             match is_past {
-                true => Ok::<_, Error>(End::Restarted),
-                false => Ok(self.follow(None, began, &mut never, &mut progress).await),
+                true => Ok(End::Restarted),
+                false => self.follow(None, began, &mut never, &mut progress).await,
             }
         };
         let end = tokio::select! {
@@ -962,7 +967,7 @@ impl Switch {
         let mut busy: Option<(String, Instant, u32)> = None;
         // How often it did not say it any more.
         let mut quiet = 0;
-        let mut last = None;
+        let mut last: Option<String> = None;
         loop {
             let (why, answers) = match self.look_at_firmware().await {
                 Ok((told, memory)) => match told.why_busy() {
@@ -971,14 +976,13 @@ impl Switch {
                     }
                     Some(why) => (why, true),
                     None => {
-                        let said = told.says().map(ToString::to_string);
+                        let said = told.says().map(ToString::to_string).unwrap_or_default();
                         let Some(last) = &last else {
                             return Ok(Watched::Nothing { said });
                         };
                         busy = None;
                         quiet += 1;
                         if quiet >= LOOKS {
-                            let said = said.unwrap_or_else(|| String::clone(last));
                             return Ok(Watched::OthersEnded { said });
                         }
                         self.pause_watching(stop, last).await?;
@@ -1021,10 +1025,7 @@ impl Switch {
     async fn note_left_over(&mut self, said: String) -> Result<Watched> {
         let mac = self.identity().await?.mac.ok_or(Error::MacUnknown)?;
         let now = moment(&self.system().await?).ok_or_else(|| self.busy(said.clone()))?;
-        let record = SaidRecord {
-            said: said.clone(),
-            event: Event::at(now),
-        };
+        let record = SaidRecord::new(said.clone(), now);
         self.change_firmware_memory(mac, |memory| memory.left_over = Some(record))?;
         Ok(Watched::LeftOver { said })
     }
@@ -1049,7 +1050,6 @@ impl Switch {
             progress(&format!("there is no end to be seen: {last}"));
             return Err(self.still_writing(&record));
         }
-        let restarted = matches!(end, End::Restarted);
         progress("reading the partitions again");
         let mut found = self.find_partitions().await;
         // That the other one changed is too bad to be taken from one look.
@@ -1062,8 +1062,17 @@ impl Switch {
                 found = self.find_partitions().await;
             }
         }
-        // After a restart, another version can run.
-        let running = running.filter(|_| !restarted);
+        // What the switch says after a restart is about another one.
+        let now = found.as_ref().ok().and_then(|found| found.when);
+        let end = match (end, now) {
+            (_, Some(now)) if record.event.is_over(now) => End::Restarted,
+            (End::Finished, Some(now)) if !record.event.may_be_same_start(now) => {
+                End::Unclear("the switch may have restarted since".to_owned())
+            }
+            (end, _) => end,
+        };
+        // Another version can run then.
+        let running = running.filter(|_| !matches!(end, End::Restarted));
         let judged = match &found {
             Ok(found) => Ok(found.wrong(&record, running)),
             Err(error) => Err(error.chain()),
@@ -1074,12 +1083,9 @@ impl Switch {
             (End::Finished, Err(why)) => {
                 WriteEnd::Unclear(format!("the partitions could not be read again: {why}"))
             }
-            (End::Failed(why), _) => WriteEnd::Failed(why),
-            (End::Refused(why), _) => WriteEnd::Refused(why),
-            (End::Odd(why), _) => WriteEnd::Unclear(why),
+            (End::Failed(why) | End::Refused(why), _) => WriteEnd::Failed(why),
+            (End::Unclear(why) | End::Unknown(why), _) => WriteEnd::Unclear(why),
             (End::Restarted, _) => WriteEnd::Restarted,
-            (End::NotSent(error), _) => WriteEnd::Refused(error.chain()),
-            (End::Unknown(why), _) => WriteEnd::Unclear(why),
         };
         let changed = found
             .as_ref()
@@ -1144,23 +1150,14 @@ impl Switch {
         }
     }
 
-    /// Firmware that is being written, or may be, as far as this tool remembers.
-    pub(crate) async fn writing(&mut self) -> Result<Option<WriteRecord>> {
-        Ok(self.firmware_memory(None).await?.writing)
-    }
-
     /// Notes how a write ended.
     pub(super) fn forget_write(&self, record: &WriteRecord, end: WriteEnd) -> Result<()> {
         self.change_firmware_memory(record.mac, |memory| {
             memory.writing = None;
             memory.verified = None;
-            // What did not start is not there any more.
-            if memory
-                .failed
-                .as_ref()
-                .is_some_and(|failed| failed.partition == record.partition)
-            {
-                memory.failed = None;
+            // What did not start is not there any more, and neither is what did.
+            for image in [&mut memory.failed, &mut memory.ran] {
+                image.take_if(|image| image.partition == record.partition);
             }
             let mut written = record.clone();
             written.event.restarted |= end == WriteEnd::Restarted;
@@ -1286,7 +1283,7 @@ mod tests {
         let unnamed = Inspection::of("x.zip", &data, &checks);
         assert!(!possible(&unnamed));
         let mut busy = ready();
-        busy.upload = Told::DoesNotKnow;
+        busy.upload = Told::DoesNotSay("x".to_owned());
         assert!(!plan(busy, &options).is_possible());
         let mut same = ready();
         same.version = Some("v1.00.17".to_owned());

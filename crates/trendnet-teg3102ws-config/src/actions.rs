@@ -354,6 +354,7 @@ impl Switch {
         // What is active before and after a restart is what started. One that does not tell can be restarted nevertheless.
         let active = self.partitions().await.ok().and_then(|now| now.active);
         let uptime = self.system().await?.uptime_s;
+        progress(&format!("restarting {}", self.identity().await?));
         let start = Instant::now();
         match self.send(&Request::restart()).await {
             Ok(_) => progress("the switch took the request"),
@@ -396,16 +397,12 @@ impl Switch {
                             memory.unsaved = None;
                             memory.unfinished = None;
                             memory.save_in_doubt = None;
-                            memory.uptime = None;
                         })
                         .ok();
                 }
                 let took = start.elapsed();
-                // Not if only one of the two says so: the uptime may go along with a clock that somebody set, and the switch
-                // may have been busy. If it cannot be noted, nothing can be installed until the next restart.
-                let most = took.as_secs() + UPTIME_TOLERANCE;
-                let certain = seen_down && now.is_some_and(|now| now <= most);
-                self.note_start(active, certain).await.ok();
+                // Only the uptime is certain. If it cannot be noted, nothing can be installed until the next restart.
+                self.note_start(active, now.is_some()).await.ok();
                 return Ok(took);
             }
         }

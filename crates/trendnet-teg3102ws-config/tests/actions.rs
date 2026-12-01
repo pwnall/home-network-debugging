@@ -283,8 +283,9 @@ async fn a_restart_restarts_and_nothing_else() {
         .restart(|text| said.push(text.to_owned()))
         .await
         .unwrap();
+    assert!(said[0].starts_with("restarting switch"), "{said:?}");
     assert_eq!(
-        said,
+        said[1..],
         ["the switch took the request", "the switch went down"]
     );
     {

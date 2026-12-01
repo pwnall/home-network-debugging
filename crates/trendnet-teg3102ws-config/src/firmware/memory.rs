@@ -5,19 +5,19 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::partition::{Partition, PartitionId, Partitions};
+use super::state::is_failed_write;
 use super::version::Version;
+use crate::flash::restarted_since;
 use crate::mac::Mac;
 
-/// How far, in seconds, a time by the switch can be from the same one by this computer.
-const TOLERANCE: u64 = 60;
-
-/// The same for a switch that did not restart, at first. The clocks drift apart by up to a second in [`DRIFT`].
+/// How far, in seconds, two clocks can be apart for a switch that did not restart, at first. They drift apart by up to a
+/// second in [`DRIFT`].
 const NO_RESTART: u64 = 15;
 const DRIFT: u64 = 10_000;
 
-/// A restart takes more seconds than this: 82 were measured. However long ago it was, clocks that are further apart do not
-/// show that there was none.
-const SHORTEST_RESTART: u64 = 60;
+/// A restart takes more seconds than this until the uptime begins: 57 were measured. However long ago it was, clocks that are
+/// further apart do not show that there was none.
+const SHORTEST_RESTART: u64 = 50;
 
 /// A look is remembered once it is so many seconds after the last one.
 const BETWEEN_LOOKS: u64 = 600;
@@ -48,7 +48,10 @@ pub struct FirmwareMemory {
     /// The partition that is taken for one that starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted: Option<Image>,
-    /// The partition that was to start, and did not.
+    /// What was taken for that before it was known that the other one starts as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ran: Option<Image>,
+    /// The partition that was to start, and did not, or that somebody else did not write well.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed: Option<Image>,
     /// What the switch says although nothing goes on, until it restarts.
@@ -72,6 +75,7 @@ impl FirmwareMemory {
             foreign,
             trusted,
             failed,
+            ran: _,
             verified: _,
             started: _,
             left_over: _,
@@ -117,24 +121,36 @@ impl FirmwareMemory {
     pub(crate) fn trusts(&self, partition: PartitionId, partitions: &Partitions) -> bool {
         self.trusted
             .as_ref()
-            .is_some_and(|image| image.partition == partition && image.is_in(partitions))
+            .is_some_and(|image| image.is_there(partition, partitions))
+    }
+
+    /// Whether a partition is known to start with what it has, also if another one did since.
+    pub(crate) fn is_way_back(&self, partition: PartitionId, partitions: &Partitions) -> bool {
+        let mut known = self.trusted.iter().chain(&self.ran);
+        known.any(|image| image.is_there(partition, partitions))
     }
 
     /// The last write of this tool, and its end, if that was not good, and the partition is not known to start nevertheless.
-    pub(crate) fn bad_write(&self, partitions: &Partitions) -> Option<(&WriteRecord, &WriteEnd)> {
+    pub(crate) fn bad_write(&self) -> Option<(&WriteRecord, &WriteEnd)> {
         let written = self.written.as_ref()?;
         let end = written.bad_end()?;
         let is_shown = self.verified.as_ref().is_some_and(|verified| {
             verified.partition == written.partition && verified.shows_partition()
         });
-        (!is_shown && !self.trusts(written.partition, partitions)).then_some((written, end))
+        (!is_shown).then_some((written, end))
     }
 
-    /// Whether a partition was to start with what it has, and did not.
+    /// Whether a partition has what did not start, or was not written well by somebody else.
     pub(crate) fn failed_in(&self, partition: PartitionId, partitions: &Partitions) -> bool {
         self.failed
             .as_ref()
-            .is_some_and(|image| image.partition == partition && image.is_in(partitions))
+            .is_some_and(|image| image.is_there(partition, partitions))
+    }
+
+    /// The last write by somebody else, if it failed.
+    pub(crate) fn foreign_failure(&self) -> Option<&SaidRecord> {
+        let foreign = self.foreign.as_ref();
+        foreign.filter(|foreign| is_failed_write(&foreign.said))
     }
 
     /// Whether the switch says this although nothing goes on.
@@ -146,16 +162,11 @@ impl FirmwareMemory {
 
     /// What was done, and by whom, since when the switch may have restarted.
     fn events(&self) -> impl Iterator<Item = &Event> {
-        let writing = self.writing.iter().map(|record| &record.event);
-        writing.chain(self.ended_events())
-    }
-
-    /// The same without a write whose end is not known.
-    fn ended_events(&self) -> impl Iterator<Item = &Event> {
-        let written = self.written.iter().map(|record| &record.event);
+        let writes = self.writing.iter().chain(&self.written);
+        let writes = writes.map(|record| &record.event);
         let activated = self.activated.iter().map(|record| &record.event);
         let foreign = self.foreign.iter().map(|record| &record.event);
-        written.chain(activated).chain(foreign)
+        writes.chain(activated).chain(foreign)
     }
 
     fn events_mut(&mut self) -> impl Iterator<Item = &mut Event> {
@@ -188,26 +199,43 @@ impl FirmwareMemory {
         self.left_over = None;
     }
 
-    /// Notes that everything was found to be good after a start.
-    pub(crate) fn note_verified(&mut self, record: VerificationRecord) {
+    /// Notes that a partition starts, whatever its last write seemed to come to.
+    pub(crate) fn note_started(&mut self, image: Image) {
+        if let Some(written) = &mut self.written
+            && written.partition == image.partition
+        {
+            written.end = Some(WriteEnd::Good);
+        }
+        self.trusted = Some(image);
+    }
+
+    /// Notes that this tool chose a partition for the next start, so that it is not from what somebody else wrote before.
+    pub(crate) fn note_chosen(&mut self) {
+        if let Some(foreign) = &mut self.foreign {
+            foreign.chosen = true;
+        }
+    }
+
+    /// Notes that everything was found to be good after a start, but for what this tool changed since.
+    pub(crate) fn note_verified(&mut self) {
         for event in self.events_mut() {
             event.verified = true;
         }
-        self.verified = Some(record);
     }
 
     /// Notes that somebody else wrote firmware, so that nothing is known any more about what starts.
     pub(crate) fn note_foreign(&mut self, record: SaidRecord) {
         self.trusted = None;
+        self.ran = None;
         self.verified = None;
         self.started = None;
         self.foreign = Some(record);
     }
 
-    /// Whether firmware was written or chosen, the switch may have restarted since, and nobody found that to be good.
+    /// Whether firmware was written or chosen, the switch may have started with it since, and nobody found that to be good.
     pub(crate) fn is_unverified(&self, now: Option<Moment>) -> bool {
-        self.ended_events()
-            .any(|event| !event.verified && !now.is_some_and(|now| event.is_same_start(now)))
+        let mut events = self.events();
+        events.any(|event| !event.verified && !now.is_some_and(|now| event.is_same_start(now)))
     }
 
     /// Whether the same was done as in another memory, whatever was seen since.
@@ -232,55 +260,31 @@ pub struct Moment {
     pub unix_time: u64,
     /// How long the switch was up, as far as it told.
     pub uptime_s: u64,
-    /// When the switch started by its own clock, as it stands now, in seconds since 1970.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub own_start: Option<u64>,
 }
 
 impl Moment {
-    /// Whether the switch restarted between a moment and this one, for certain.
-    ///
-    /// No clock is trusted alone. This computer's clock can be wrong. And the uptime may go along with the switch's clock
-    /// when somebody sets that. So the uptime has to be less than it was, and not more than the time since then. And the
-    /// switch's clock must not explain that: if the uptime went along with it, the time of the start by that clock would be
-    /// the same, or the uptime would be 0, as it does not get less. That clock goes on from some stored time after a
-    /// restart. A restart after which that happens to be the time of the last start is not certain, nor is one that was
-    /// too long ago.
+    /// Whether the switch restarted between a moment and this one, for certain: it is up for less than it was. Setting a
+    /// clock does not do that. But another run may have looked a bit later than this one, so there also has to be the time
+    /// for it.
     pub(crate) fn shows_restart_since(self, then: Self) -> bool {
         let elapsed = self.unix_time.saturating_sub(then.unix_time);
-        let is_another_start = self
-            .own_start
-            .zip(then.own_start)
-            .is_some_and(|(now, then)| now.abs_diff(then) > TOLERANCE);
-        self.uptime_s < then.uptime_s
-            && self.uptime_s <= elapsed.saturating_add(TOLERANCE)
-            && self.uptime_s > 0
-            && is_another_start
+        self.uptime_s < then.uptime_s && self.uptime_s <= elapsed
+    }
+
+    /// Whether the switch may not have restarted between a moment and this one. After a restart, it is up for less than it
+    /// was, or for less than the time since then, unless this computer's clock was set back by as much.
+    pub(crate) fn may_be_same_start(self, then: Self) -> bool {
+        self.uptime_s >= then.uptime_s
+            && !restarted_since(then.unix_time, self.unix_time, self.uptime_s)
     }
 
     /// Whether the switch did not restart between a moment and this one, for certain. Both clocks have to say so.
     pub(crate) fn is_same_start(self, then: Self) -> bool {
-        self.differs_by(then)
-            .is_some_and(|(seconds, drift)| seconds <= drift.min(SHORTEST_RESTART))
-    }
-
-    /// Whether the switch may not have restarted between a moment and this one, as the clocks may be that far apart.
-    pub(crate) fn may_be_same_start(self, then: Self) -> bool {
-        self.differs_by(then)
-            .is_some_and(|(seconds, drift)| seconds <= drift)
-    }
-
-    /// How far the clocks got apart since a moment, in seconds, and how far they can. `None` if one of them went back.
-    fn differs_by(self, then: Self) -> Option<(u64, u64)> {
-        let elapsed = self.unix_time.checked_sub(then.unix_time)?;
-        let up = self.uptime_s.checked_sub(then.uptime_s)?;
-        Some((elapsed.abs_diff(up), NO_RESTART + elapsed / DRIFT))
-    }
-
-    /// For how long something went on since a moment, at least. A clock that jumped ahead does not make it longer.
-    pub(crate) fn least_since(self, then: Self) -> u64 {
-        let elapsed = self.unix_time.saturating_sub(then.unix_time);
-        elapsed.min(self.uptime_s.saturating_sub(then.uptime_s))
+        let elapsed = self.unix_time.checked_sub(then.unix_time);
+        let up = self.uptime_s.checked_sub(then.uptime_s);
+        elapsed.zip(up).is_some_and(|(elapsed, up)| {
+            elapsed.abs_diff(up) <= (NO_RESTART + elapsed / DRIFT).min(SHORTEST_RESTART)
+        })
     }
 }
 
@@ -389,8 +393,6 @@ pub enum WriteEnd {
     OtherChanged(String),
     /// The switch says that it failed.
     Failed(String),
-    /// The switch refused, and did not write anything, as far as it tells.
-    Refused(String),
     /// The switch restarted in the middle, or before that could be told.
     Restarted,
     /// The end is not known.
@@ -406,7 +408,6 @@ impl fmt::Display for WriteEnd {
             }
             Self::OtherChanged(what) => f.write_str(what),
             Self::Failed(why) => write!(f, "the switch says that it failed: {why}"),
-            Self::Refused(why) => write!(f, "the switch refused to write it: {why}"),
             Self::Restarted => {
                 f.write_str("the switch restarted before it was known whether it was written")
             }
@@ -437,6 +438,19 @@ pub struct SaidRecord {
     /// When that was seen.
     #[serde(flatten)]
     pub event: Event,
+    /// Whether this tool chose a partition since.
+    #[serde(default)]
+    pub chosen: bool,
+}
+
+impl SaidRecord {
+    pub(crate) const fn new(said: String, when: Moment) -> Self {
+        Self {
+            said,
+            event: Event::at(when),
+            chosen: false,
+        }
+    }
 }
 
 /// A start after which everything was good.
@@ -507,6 +521,11 @@ impl Image {
     pub(crate) fn is_in(&self, partitions: &Partitions) -> bool {
         *partitions.get(self.partition) == self.contents
     }
+
+    /// The same, if it is about a partition.
+    fn is_there(&self, partition: PartitionId, partitions: &Partitions) -> bool {
+        self.partition == partition && self.is_in(partitions)
+    }
 }
 
 #[cfg(test)]
@@ -517,28 +536,13 @@ mod tests {
         Moment {
             unix_time,
             uptime_s,
-            own_start: None,
         }
-    }
-
-    /// The same for a switch whose clock has a time for its start.
-    fn started(unix_time: u64, uptime_s: u64, own_start: u64) -> Moment {
-        Moment {
-            own_start: Some(own_start),
-            ..at(unix_time, uptime_s)
-        }
-    }
-
-    /// After so many seconds, an uptime, and what the switch's clock says about the start.
-    fn later(elapsed: u64, uptime_s: u64, own_start: u64) -> Moment {
-        started(1_000_000 + elapsed, uptime_s, own_start)
     }
 
     /// Up for 5000 seconds.
     const THEN: Moment = Moment {
         unix_time: 1_000_000,
         uptime_s: 5000,
-        own_start: Some(700_000),
     };
 
     fn write(end: Option<WriteEnd>) -> WriteRecord {
@@ -564,10 +568,7 @@ mod tests {
     }
 
     fn said(text: &str) -> SaidRecord {
-        SaidRecord {
-            said: text.to_owned(),
-            event: Event::at(THEN),
-        }
+        SaidRecord::new(text.to_owned(), THEN)
     }
 
     fn verification(unix_time: u64, uptime_s: u64) -> VerificationRecord {
@@ -595,38 +596,33 @@ mod tests {
         }
     }
 
-    /// Whoever sets a clock does not restart the switch.
     #[test]
-    fn a_restart_is_only_certain_if_all_clocks_say_so() {
-        for (now, certain) in [
-            // The clock went on while the switch was down, stood still, or is from some time before.
-            (later(600, 500, 705_100), true),
-            (later(600, 500, 705_000), true),
-            (later(600, 500, 600_000), true),
-            (later(600, 660, 705_100), true),
-            (later(6000, 4999, 706_000), true),
-            // One that nobody set.
-            (later(600, 500, 100_000), true),
-            // It goes on.
-            (later(600, 5600, 700_000), false),
-            (later(0, 5000, 700_000), false),
-            // The uptime went along with a clock that was set back. The second one was set back too far.
-            (later(60, 3000, 700_000), false),
-            (later(6000, 0, 400_000), false),
-            (later(600, 500, 700_000), false),
-            (later(600, 500, 700_059), false),
-            // The clock does not tell.
-            (at(1_000_600, 500), false),
-            // It restarted, or this computer's clock jumped.
-            (later(20_000, 8000, 709_000), false),
-            (later(20_000, 5060, 712_000), false),
-            // This computer's clock went back.
-            (later(0, 400, 705_000), false),
+    fn restarts_show_in_the_uptime() {
+        for (now, certain, possible) in [
+            (at(1_000_600, 500), true, true),
+            (at(1_000_600, 600), true, true),
+            (at(1_006_000, 4999), true, true),
+            // It went on, and nobody knows for how long.
+            (at(1_000_600, 5600), false, false),
+            (THEN, false, false),
+            (at(1_000_660, 5540), false, false),
+            // It restarted, and is up for longer than before.
+            (at(1_020_000, 8000), false, true),
+            (at(1_005_121, 5060), false, true),
+            (at(1_005_120, 5060), false, false),
+            // This computer's clock was set, by more or less than the switch was up.
+            (at(1_004_200, 5600), false, false),
+            (at(1_007_200, 5600), false, true),
+            (at(900_000, 5600), false, false),
+            // It was set back, or another run looked later.
+            (at(1_000_000, 400), false, true),
+            (at(999_999, 4999), false, true),
         ] {
             assert_eq!(now.shows_restart_since(THEN), certain, "{now:?}");
+            assert_eq!(!now.may_be_same_start(THEN), possible, "{now:?}");
         }
-        let unknown = at(1_000_000, 5000);
-        assert!(!later(600, 500, 705_000).shows_restart_since(unknown));
+        // It only began.
+        assert!(!at(1_000_001, 29).shows_restart_since(at(1_000_002, 30)));
     }
 
     #[test]
@@ -641,10 +637,10 @@ mod tests {
             (at(1_300_000, 305_044), true),
             (at(1_300_000, 304_956), true),
             (at(1_300_000, 305_046), false),
-            (at(11_000_000, 10_005_060), true),
-            (at(11_000_000, 10_005_061), false),
-            (at(11_000_000, 10_004_940), true),
-            (at(11_000_000, 10_004_918), false),
+            (at(11_000_000, 10_005_050), true),
+            (at(11_000_000, 10_005_051), false),
+            (at(11_000_000, 10_004_950), true),
+            (at(11_000_000, 10_004_943), false),
             (at(1_000_600, 5400), false),
             (at(1_000_600, 500), false),
             (at(1_000_600, 105_000), false),
@@ -652,17 +648,6 @@ mod tests {
             (at(999_000, 5600), false),
         ] {
             assert_eq!(now.is_same_start(then), same, "{now:?}");
-        }
-        // That there was none can be possible nevertheless.
-        for (now, possible) in [
-            (at(11_000_000, 10_004_918), true),
-            (at(11_000_000, 10_003_985), true),
-            (at(11_000_000, 10_003_984), false),
-            (at(1_000_600, 5560), false),
-            (at(1_000_600, 500), false),
-            (at(999_000, 5600), false),
-        ] {
-            assert_eq!(now.may_be_same_start(then), possible, "{now:?}");
         }
     }
 
@@ -694,20 +679,6 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_that_jumps_ahead_does_not_make_time_pass() {
-        let then = at(1_000_000, 5000);
-        for (now, least) in [
-            (at(1_000_600, 5600), 600),
-            (at(1_007_200, 5001), 1),
-            (at(1_000_001, 50_000), 1),
-            (at(1_000_600, 100), 0),
-            (at(900_000, 5600), 0),
-        ] {
-            assert_eq!(now.least_since(then), least, "{now:?}");
-        }
-    }
-
-    #[test]
     fn restarts_are_noted() {
         let mut memory = FirmwareMemory {
             written: Some(write(Some(WriteEnd::Good))),
@@ -720,7 +691,7 @@ mod tests {
             }),
             ..FirmwareMemory::default()
         };
-        let (same, over) = (later(600, 5600, 700_000), later(1200, 500, 705_100));
+        let (same, over) = (at(1_000_600, 5600), at(1_001_200, 500));
         assert!(memory.waits() && memory.is_left_over("x", Some(same)));
         assert!(!memory.is_left_over("y", Some(same)) && !memory.is_left_over("x", None));
         assert!(memory.may_wait_for_restart(same) && !memory.may_wait_for_restart(over));
@@ -742,7 +713,7 @@ mod tests {
                     .is_none_or(|started| started.event.restarted)
             );
             // It stays so, however long it is up then, and whatever the clocks say.
-            memory.look(later(20_600, 20_500, 705_100));
+            memory.look(at(1_020_600, 20_500));
             memory.look(same);
             assert!(!memory.waits() && !memory.may_wait_for_restart(same));
             memory.writing = Some(write(None));
@@ -752,7 +723,7 @@ mod tests {
 
     #[test]
     fn starts_that_nobody_looked_at_are_known() {
-        let same = Some(later(600, 5600, 700_000));
+        let same = Some(at(1_000_600, 5600));
         let mut memory = FirmwareMemory::default();
         assert!(!memory.is_unverified(None));
         memory.written = Some(write(Some(WriteEnd::Good)));
@@ -763,19 +734,34 @@ mod tests {
         assert!(memory.is_unverified(Some(at(1_020_000, 8000))));
         memory.note_restart();
         assert!(memory.is_unverified(same));
-        memory.note_verified(verification(1_000_600, 5600));
+        memory.note_verified();
         assert!(!memory.is_unverified(same) && !memory.is_unverified(None));
         // The next one, with what was before known to be good.
-        memory.verified = None;
         memory.activated = Some(activation());
         assert!(!memory.is_unverified(same));
         memory.note_restart();
         assert!(memory.is_unverified(same));
-        memory.note_verified(verification(1_000_600, 5600));
+        memory.note_verified();
         memory.note_foreign(said("x"));
         assert!(!memory.is_unverified(same));
         memory.note_restart();
         assert!(memory.is_unverified(same));
+    }
+
+    /// Only one after it counts.
+    #[test]
+    fn choices_after_a_write_by_somebody_else_are_noted() {
+        let mut memory = FirmwareMemory::default();
+        memory.note_chosen();
+        memory.note_foreign(said("x"));
+        assert!(!memory.foreign.as_ref().unwrap().chosen);
+        memory.note_chosen();
+        assert!(memory.foreign.as_ref().unwrap().chosen);
+        memory.note_foreign(said("y"));
+        assert!(!memory.foreign.unwrap().chosen);
+        // An earlier version of this tool did not note them.
+        let old = r#"{"said": "x", "unix_time": 1, "uptime_s": 1}"#;
+        assert!(!serde_json::from_str::<SaidRecord>(old).unwrap().chosen);
     }
 
     #[test]
@@ -818,8 +804,16 @@ mod tests {
         };
         assert!(memory.trusts(PartitionId::One, &partitions));
         assert!(!memory.trusts(PartitionId::Two, &partitions));
+        assert!(memory.is_way_back(PartitionId::One, &partitions));
+        assert!(!memory.is_way_back(PartitionId::Two, &partitions));
         assert!(memory.failed_in(PartitionId::Two, &partitions));
         assert!(!memory.failed_in(PartitionId::One, &partitions));
+        let memory = FirmwareMemory {
+            trusted: Some(Image::of(PartitionId::Two, &partitions)),
+            ran: Some(image.clone()),
+            ..memory
+        };
+        assert!(PartitionId::ALL.map(|id| memory.is_way_back(id, &partitions)) == [true; 2]);
         partitions.second = partition("1.00.16");
         assert!(image.is_in(&partitions));
         assert!(!memory.failed_in(PartitionId::Two, &partitions));
@@ -827,7 +821,7 @@ mod tests {
         assert!(Image::running(&partitions, running).is_none());
         partitions.first.size = Some(5);
         assert!(!image.is_in(&partitions));
-        assert!(!memory.trusts(PartitionId::One, &partitions));
+        assert!(!memory.is_way_back(PartitionId::One, &partitions));
     }
 
     /// Unless it is known to start.
@@ -838,16 +832,19 @@ mod tests {
             written: Some(write(Some(WriteEnd::Good))),
             ..FirmwareMemory::default()
         };
-        assert!(memory.bad_write(&partitions).is_none());
+        assert!(memory.bad_write().is_none());
         memory.written = Some(write(Some(WriteEnd::Restarted)));
-        assert!(memory.bad_write(&partitions).is_some());
-        memory.trusted = Some(Image::of(PartitionId::One, &partitions));
-        assert!(memory.bad_write(&partitions).is_some());
-        memory.trusted = Some(Image::of(PartitionId::Two, &partitions));
-        assert!(memory.bad_write(&partitions).is_none());
-        memory.trusted = None;
+        assert!(memory.bad_write().is_some());
         memory.verified = Some(verification(5, 5));
-        assert!(memory.bad_write(&partitions).is_none());
+        assert!(memory.bad_write().is_none());
+        memory.verified = None;
+        memory.note_started(Image::of(PartitionId::One, &partitions));
+        assert!(memory.bad_write().is_some());
+        memory.note_started(Image::of(PartitionId::Two, &partitions));
+        assert!(memory.bad_write().is_none());
+        // It did, whatever somebody else does later.
+        memory.note_foreign(said("x"));
+        assert!(memory.bad_write().is_none() && memory.trusted.is_none());
     }
 
     #[test]
@@ -857,7 +854,7 @@ mod tests {
             ..FirmwareMemory::default()
         };
         let mut same = memory.clone();
-        same.look(later(6000, 11_000, 700_000));
+        same.look(at(1_006_000, 11_000));
         same.trusted = Some(Image::of(PartitionId::Two, &Partitions::default()));
         assert!(same != memory && same.did_the_same(&memory));
         for change in [
@@ -900,7 +897,6 @@ mod tests {
             Some(WriteEnd::Failed("x".to_owned())),
             Some(WriteEnd::NotAsExpected("x".to_owned())),
             Some(WriteEnd::OtherChanged("x".to_owned())),
-            Some(WriteEnd::Refused("x".to_owned())),
             Some(WriteEnd::Restarted),
             Some(WriteEnd::Unclear("x".to_owned())),
         ] {
@@ -919,10 +915,11 @@ mod tests {
                     event: Event::at(THEN),
                 }),
                 trusted: Some(image.clone()),
+                ran: Some(image.clone()),
                 failed: Some(image),
                 left_over: Some(said("x")),
             };
-            memory.look(later(6000, 11_000, 700_000));
+            memory.look(at(1_006_000, 11_000));
             let text = serde_json::to_string(&memory).unwrap();
             assert_eq!(
                 serde_json::from_str::<FirmwareMemory>(&text).unwrap(),

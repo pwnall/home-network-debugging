@@ -38,15 +38,11 @@ fn entries<T>(value: &Value, parse: impl Fn(&Value) -> Option<T>) -> Vec<T> {
 impl Switch {
     /// Reads the model, firmware and uptime.
     ///
-    /// If it is known that the uptime went along with the clock when that was set, this is the real one.
-    ///
     /// # Errors
     ///
     /// When the switch cannot be read.
     pub async fn system(&mut self) -> Result<SystemInfo> {
-        let mut system = SystemInfo::parse(&self.read_value(Area::Status).await?);
-        system.uptime_s = system.uptime_s.map(|shown| self.real_uptime(shown));
-        Ok(system)
+        Ok(SystemInfo::parse(&self.read_value(Area::Status).await?))
     }
 
     /// Reads the CPU and memory load.

@@ -606,8 +606,13 @@ fn show_status(status: &FirmwareStatus, json: bool) -> Result<()> {
         );
     }
     if let Some(record) = &memory.foreign {
+        let chosen = if record.chosen {
+            ". A partition was chosen since"
+        } else {
+            ""
+        };
         print::out!(
-            "  {} UTC: saw that somebody else wrote firmware ({})",
+            "  {} UTC: saw that somebody else wrote firmware ({}){chosen}",
             utc(record.event.when.unix_time),
             record.said
         );
@@ -640,7 +645,7 @@ fn show_status(status: &FirmwareStatus, json: bool) -> Result<()> {
     }
     if let Some(image) = &memory.failed {
         print::out!(
-            "  saw that partition {} did not start, with {}",
+            "  knows that partition {} did not start, or was not written well by somebody else, with {}",
             image.partition,
             image.contents
         );
@@ -718,7 +723,6 @@ fn show_switch(status: &FirmwareStatus) {
 fn show_told(what: &str, told: &Told<impl std::fmt::Display>) {
     match told {
         Told::Says(said) => print::out!("{what}: the switch says \"{said}\""),
-        Told::DoesNotKnow => print::out!("{what}: the switch does not know this question"),
         Told::DoesNotSay(why) => print::out!("{what}: the switch does not say: {why}"),
     }
 }
@@ -756,16 +760,9 @@ fn command(switch: &Identity, command: &str) -> String {
 async fn show_watched(switch: &mut Switch, seen: &Watched, json: bool) -> Result<ExitCode> {
     let text = match seen {
         Watched::Ended(installed) => return show_installed(installed, None, json),
-        Watched::Nothing { said } => {
-            let said = said
-                .as_deref()
-                .map_or("does not know the question".to_owned(), |said| {
-                    format!("says \"{said}\"")
-                });
-            format!(
-                "This tool does not remember a write. Asked whether one goes on, the switch {said}."
-            )
-        }
+        Watched::Nothing { said } => format!(
+            "This tool does not remember a write. Asked whether one goes on, the switch says \"{said}\"."
+        ),
         Watched::OthersEnded { said } => format!(
             "The switch does not say any more that it writes firmware. It says \"{said}\". This tool did not begin that, so \
              what was written, and whether it is good, is not known."
@@ -857,18 +854,24 @@ fn show_activation_plan(plan: &ActivationPlan, json: bool) -> Result<()> {
 fn show_activated(done: &Activated, json: bool) -> Result<()> {
     let partition = done.partition;
     let shown = done.partitions.get(partition);
-    let other = partition.other();
-    let already = if done.sent { "" } else { " already" };
     let command = |text: &str| command(&done.switch, text);
+    let (already, back) = match done.sent {
+        true => {
+            let back = format!("firmware activate {} --yes --i-know", partition.other());
+            let back = command(&back);
+            let back =
+                format!(" To go back, also if this was a mistake: {back}, and restart again.");
+            ("", back)
+        }
+        false => (" already", String::new()),
+    };
     let text = format!(
         "Partition {partition} is for the next start{already}: {shown}. Nothing restarted. {} does, and cuts off \
          everything at the ports for some minutes. Before that: {} should have nothing that is not saved, and somebody \
-         should be able to walk to the switch. After that: {}. Nothing is saved to flash before that says that all is \
-         good. To go back, also if this was a mistake: {}, and restart again.",
+         should be able to walk to the switch. After that: {}. Save nothing to flash before that says that all is good.{back}",
         command("restart --yes"),
         command("flash status"),
-        command("firmware verify"),
-        command(&format!("firmware activate {other} --yes --i-know"))
+        command("firmware verify")
     );
     let value = json!({ "activated": partition, "sent": done.sent, "partitions": done.partitions });
     print::done(&done.switch, json, value, &text)

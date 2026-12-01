@@ -5,10 +5,8 @@
 //!
 //! * An end only counts after it was seen several times in a row, and not before firmware can have been written at all.
 //! * Both values have to say that it is done. One that says that it failed is an end as well.
-//! * Nothing counts as the end but what the switch says, or a restart. If it does not say anything, this goes on for a
-//!   long time, and then says that the end is not known.
-//! * A restart only counts if the switch did not answer for a while, and then shows an uptime that fits to that, several
-//!   times in a row. Somebody may just have set its clock.
+//! * Nothing counts as the end but what the switch says, or a restart, after which it is up for less than before. If it does
+//!   not say anything, this goes on for a long time, and then says that the end is not known.
 //! * Nothing is sent again, and nothing stops this.
 
 use std::fmt;
@@ -21,7 +19,7 @@ use tokio::time::{Instant, sleep};
 
 use super::state::UpgradeStatus;
 use crate::client::{Failure, Switch};
-use crate::error::Error;
+use crate::error::{Error, Result};
 use crate::json::one_line;
 use crate::settings::Stop;
 
@@ -38,9 +36,6 @@ const STAYS: &str =
 /// How often it is told that nothing changed.
 const STILL: Duration = Duration::from_secs(60);
 
-/// How far, in seconds, the switch's uptime can be ahead of this computer's clock after a restart.
-const UPTIME_TOLERANCE: u64 = 5;
-
 /// What a status can be the end of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -48,8 +43,6 @@ enum Phase {
     Working,
     Finished,
     Failed,
-    /// It says that it is done, but not how.
-    Odd,
 }
 
 impl Phase {
@@ -58,14 +51,10 @@ impl Phase {
             Self::Finished
         } else if status.failure().is_some() {
             Self::Failed
-        } else if status.is_working() {
-            // Whether it says that it is finished, or not.
-            Self::Working
-        } else if status.finished == Some(true) {
-            Self::Odd
         } else if status.is_idle() {
             Self::Idle
         } else {
+            // Whether it says that it is finished, or not.
             Self::Working
         }
     }
@@ -88,7 +77,7 @@ enum Answer {
 
 impl Answer {
     /// `Err` if nothing was sent.
-    fn of(result: Result<Value, Failure>) -> Result<Self, Error> {
+    fn of(result: Result<Value, Failure>) -> Result<Self> {
         match result {
             Ok(_) => Ok(Self::Taken),
             Err(Failure { error, sent: false }) => Err(error),
@@ -117,16 +106,14 @@ impl fmt::Display for Answer {
 /// How a write ended.
 #[derive(Debug)]
 pub(crate) enum End {
-    /// Nothing was sent.
-    NotSent(Error),
     /// The switch says in both ways that it is done.
     Finished,
     /// The switch says that it failed.
     Failed(String),
     /// The switch refused the request, and says that nothing is going on.
     Refused(String),
-    /// The switch says that it is done, but not that it is good.
-    Odd(String),
+    /// Nothing goes on any more, and the switch did not say how it ended.
+    Unclear(String),
     /// The switch restarted.
     Restarted,
     /// The switch did not say anything that is an end.
@@ -206,7 +193,7 @@ impl Follow {
         match outage {
             Some(why) => End::Unknown(format!("it does not answer ({why})")),
             // Nothing can be going on any more, and there has to be a way on.
-            None if self.phase == Some(Phase::Idle) && self.looks >= LOOKS => End::Odd(
+            None if self.phase == Some(Phase::Idle) && self.looks >= LOOKS => End::Unclear(
                 "it says that nothing is going on, and never said how that ended".to_owned(),
             ),
             None => End::Unknown(format!("it says \"{}\"", self.said)),
@@ -231,62 +218,32 @@ impl Follow {
         match (self.phase?, answer) {
             (Phase::Idle, Answer::Refused(why)) => Some(End::Refused(why.clone())),
             (Phase::Failed, _) => Some(End::Failed(self.said.clone())),
-            (Phase::Finished | Phase::Odd, _) if elapsed < least => None,
-            (Phase::Finished | Phase::Odd, Answer::Refused(why)) => Some(End::Odd(format!(
-                "it says \"{}\", but refused the request: {why}",
+            (Phase::Finished, _) if elapsed < least => None,
+            // Perhaps it is somebody else's.
+            (Phase::Finished, Answer::Refused(why)) => Some(End::Failed(format!(
+                "{}, but it refused the request: {why}",
                 self.said
             ))),
             (Phase::Finished, _) => Some(End::Finished),
-            (Phase::Odd, _) => Some(End::Odd(format!("it says \"{}\"", self.said))),
             (Phase::Idle | Phase::Working, _) => None,
         }
     }
 }
 
-/// Notices a restart.
-///
-/// An uptime that is less than before can be that of a clock that was set, or one that stood still while the switch was
-/// busy with writing. A switch that does not answer may be busy with that as well. So both have to be seen, and the switch
-/// must not be up for longer than since it did not answer.
+/// Notices a restart: the switch is up for less than before.
 #[derive(Debug)]
-struct Outage {
+struct Restart {
     /// The uptime before.
-    uptime: Option<u64>,
-    /// When the switch answered last.
-    answered: Instant,
-    /// When it answered for the last time before it did not.
-    down_since: Option<Instant>,
-    /// How often it looked like one after a restart, in a row.
+    before: Option<u64>,
+    /// How often it was less, in a row.
     looks: u32,
 }
 
-impl Outage {
-    fn new(began: Began) -> Self {
-        Self {
-            uptime: began.uptime,
-            answered: Instant::now(),
-            down_since: None,
-            looks: 0,
-        }
-    }
-
-    /// Notes that the switch did not answer.
-    fn note_nothing(&mut self) {
-        self.down_since.get_or_insert(self.answered);
-        self.looks = 0;
-    }
-
-    /// Notes an answer, with an uptime if nothing is going on. Returns whether the switch restarted.
+impl Restart {
+    /// Notes an uptime, if there is an answer and nothing is going on. Returns whether the switch restarted.
     fn note(&mut self, uptime: Option<u64>) -> bool {
-        self.answered = Instant::now();
-        let restarted = match (self.uptime, uptime, self.down_since) {
-            (Some(before), Some(now), Some(down_since)) => {
-                let most = down_since.elapsed().as_secs() + UPTIME_TOLERANCE;
-                now < before && now <= most
-            }
-            _ => false,
-        };
-        self.looks = match restarted {
+        let mut both = self.before.zip(uptime).into_iter();
+        self.looks = match both.any(|(before, now)| now < before) {
             true => self.looks + 1,
             false => 0,
         };
@@ -298,7 +255,8 @@ impl Outage {
 pub(crate) type Sending<'a> = Option<Pin<Box<dyn Future<Output = Result<Value, Failure>> + 'a>>>;
 
 impl Switch {
-    /// Follows a write until its end. The request is sent by another client, and is never sent again.
+    /// Follows a write until its end. The request is sent by another client, and is never sent again. `Err` if nothing was
+    /// sent.
     ///
     /// If it is time to stop, that is told, and has no effect.
     pub(crate) async fn follow(
@@ -307,14 +265,17 @@ impl Switch {
         began: Began,
         stop: &mut Stop<'_>,
         progress: &mut dyn FnMut(&str),
-    ) -> End {
+    ) -> Result<End> {
         let timing = self.timing().clone();
         let mut answer = match sending {
             Some(_) => Answer::Open,
             None => Answer::Unknown,
         };
         let mut follow = Follow::new();
-        let mut restart = Outage::new(began);
+        let mut restart = Restart {
+            before: began.uptime,
+            looks: 0,
+        };
         let mut told_to_stop = false;
         let mut told = Instant::now();
         let mut outage = None;
@@ -337,10 +298,7 @@ impl Switch {
                         biased;
                         result = result => {
                             sending = None;
-                            answer = match Answer::of(result) {
-                                Ok(answer) => answer,
-                                Err(error) => return End::NotSent(error),
-                            };
+                            answer = Answer::of(result)?;
                             progress(&answer.to_string());
                         }
                         () = stop.wait(), if !told_to_stop => {
@@ -359,11 +317,11 @@ impl Switch {
                     }
                     outage = Some(why);
                     follow.note_nothing();
-                    restart.note_nothing();
+                    restart.note(None);
                 }
                 Look::Status(status, uptime) => {
                     if restart.note(uptime) {
-                        return End::Restarted;
+                        return Ok(End::Restarted);
                     }
                     let was_away = outage.take().is_some();
                     if follow.note(&status) || was_away {
@@ -374,12 +332,12 @@ impl Switch {
             }
             let elapsed = began.elapsed();
             if let Some(end) = follow.end(&answer, elapsed, timing.write_least, timing.write_late) {
-                return end;
+                return Ok(end);
             }
             // However late this began to look, and however slow this computer is.
             looks += 1;
             if looks >= LEAST_LOOKS && elapsed >= timing.write_limit {
-                return follow.last_word(outage);
+                return Ok(follow.last_word(outage));
             }
             if told.elapsed() >= STILL {
                 progress(&format!(
@@ -497,7 +455,7 @@ mod tests {
         ));
         assert!(matches!(
             end(true, "Upgrade Finish", &refused),
-            Some(End::Odd(_))
+            Some(End::Failed(_))
         ));
         assert!(matches!(
             end(false, "None", &refused),
@@ -514,45 +472,24 @@ mod tests {
         assert!(end(false, "Image Writing", &refused).is_none());
     }
 
-    /// Whether a switch that was up for 5000 seconds restarted, if it does not answer for so long, and then shows uptimes.
-    async fn restarts(seconds: u64, uptimes: [u64; 3]) -> bool {
-        let mut outage = Outage::new(Began {
-            before: Duration::ZERO,
-            since: Instant::now(),
-            uptime: Some(5000),
-        });
-        if seconds > 0 {
-            sleep(Duration::from_secs(seconds)).await;
-            outage.note_nothing();
-        }
-        let mut restarted = false;
-        for uptime in uptimes {
-            assert!(!restarted);
-            restarted = outage.note(Some(uptime));
-        }
-        restarted
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_clock_that_is_set_is_not_a_restart() {
-        assert!(restarts(90, [10, 12, 14]).await);
-        assert!(restarts(90, [0, 0, 0]).await);
-        // Without an outage, and with one that was shorter than that.
-        assert!(!restarts(0, [10, 12, 14]).await);
-        assert!(!restarts(0, [0, 0, 0]).await);
-        assert!(!restarts(90, [100, 102, 104]).await);
+    /// What other firmware does with the uptime while it is busy is not known.
+    #[test]
+    fn a_restart_has_to_be_seen_for_a_while() {
+        let restarts = |before, uptimes: &[Option<u64>]| {
+            let mut restart = Restart { before, looks: 0 };
+            uptimes.iter().any(|uptime| restart.note(*uptime))
+        };
+        let up = Some(5000);
+        assert!(restarts(up, &[Some(0), Some(2), Some(4)]));
         // It went on, or stood still.
-        assert!(!restarts(90, [5090, 5092, 5094]).await);
-        assert!(!restarts(90, [5000, 5000, 5000]).await);
-        // Once is not enough.
-        assert!(!restarts(90, [10, 5092, 10]).await);
-        let mut unknown = Outage::new(Began {
-            before: Duration::ZERO,
-            since: Instant::now(),
-            uptime: None,
-        });
-        unknown.note_nothing();
-        assert!(!(0..5).any(|_| unknown.note(Some(1))));
+        assert!(!restarts(up, &[Some(5002), Some(5004), Some(5006)]));
+        assert!(!restarts(up, &[up; 5]));
+        // Once is not enough, nor with something in between.
+        assert!(!restarts(
+            up,
+            &[Some(10), Some(12), None, Some(14), Some(16)]
+        ));
+        assert!(!restarts(None, &[Some(1); 5]));
     }
 
     #[test]
@@ -561,7 +498,10 @@ mod tests {
             let look = status(finished, text);
             seen(&[look.clone(), look.clone(), look])
         };
-        assert!(matches!(three(false, "None").last_word(None), End::Odd(_)));
+        assert!(matches!(
+            three(false, "None").last_word(None),
+            End::Unclear(_)
+        ));
         for follow in [
             three(false, "Image Writing"),
             seen(&[status(false, "None")]),

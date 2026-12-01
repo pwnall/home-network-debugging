@@ -1,8 +1,9 @@
 //! Firmware: what a file has, what is in the switch, and how one gets into the other.
 //!
-//! **Nothing of this was tried on a real switch.** It is from the code of the switch's web page, and from reading the
-//! firmware. A switch that does not come back needs its owner to walk to it, or to send it in. So this library would
-//! rather refuse too often than take one risky step.
+//! **It was tried on one real switch,** with version 1.00.16 in both partitions, which was written to partition 2, started,
+//! and left again (December 2026). Not tried: another version, writing partition 1, a write that fails, a power cut. What is
+//! about these is from the code of the switch's web page, and from reading the firmware. A switch that does not come back
+//! needs its owner to walk to it, or to send it in. So this library would rather refuse too often than take one risky step.
 
 mod activate;
 mod crc;

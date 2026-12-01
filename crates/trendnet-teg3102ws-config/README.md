@@ -44,7 +44,7 @@ sw flash save --yes
 # If a run was ended in the middle of a change, as with SIGKILL.
 sw unfinished show; sw unfinished undo --yes
 
-# Firmware. Never tried on a real switch. Read the section about it first.
+# Firmware. Read the section about it first.
 sw firmware check fw.zip --sha1 0000          # needs no switch
 sw -s switch2 firmware status
 sw -s switch2 firmware install fw.zip --sha1 0000 --dry-run
@@ -188,8 +188,9 @@ for each Ethernet address.
 Nobody can read the contents of the flash as settings. `flash status` shows what this tool changed since it saved
 last, and how the settings differ from what it saved. Others can save, too.
 
-After a start with other firmware, `flash save` refuses to work until `firmware verify` found all to be good:
-settings that got lost would be the saved ones then. `--unverified` insists.
+After a start with other firmware, or what may have been one, `flash save` refuses to work if the settings are not what
+was saved, but for what this tool changed since, until `firmware verify` found all to be good. Settings that got lost
+would be the saved ones then. `--unverified` insists.
 
 That the switch saved is the word of the switch, which says success about some things that it ignores. `flash save
 --compare` downloads the flash before and after, to see whether it changed. If it did not, although there was something
@@ -225,226 +226,170 @@ of time servers and daylight saving time are left alone. The log has its times i
 *   Sessions may end when the clock jumps, as their tokens expire at a time. The tool logs in again. If the switch does
     not take that login, whatever it says, it is tried once more after a while, and then left to later. By itself, that
     never makes the tool call the password wrong.
-*   Restarts are noticed by the uptime and by this computer's clock, and never by the switch's. The uptime did not
-    go along with the clock on the real switches. If it does, the tool says so, does not take that for a restart, and remembers
-    by how much. From then on, it shows and uses the real one. `show status` has what the switch shows.
-*   If the clock goes back by more than the switch was up, the uptime is 0 for a while. The clock tells that from a
-    restart. If it does not get lost in restarts, the tool only notices a restart at that very moment a minute later.
-*   What the tool does not know is an uptime that went along when somebody used the web page, or another user or
-    computer used this tool. With one of years, a guard takes the errors of a cable that always was bad for new ones, as
-    they would be rare in so long a time, and undoes a good change. One that went back looks like a restart, to
-    `monitor` as well, and the tool forgets what is not saved to flash. A restart of the switch ends all of that.
+*   **At each start, the clock goes back** to when the settings were last saved to flash. The uptime does not go along
+    when the clock is set. So restarts are noticed by the uptime, with this computer's clock, and never by the
+    switch's.
 *   `settings save`, `diff` and `restore` leave the clock out, as it runs. Nothing sets it back.
 
 ## Firmware
 
-**None of this was tried on a real switch.** It is from the code of the web page, and from reading TRENDnet's file, and
-the fake switch only confirms what was read. Both switches run v1.00.16 and have it in both partitions, which is the
-newest there is (November 2026). So there is nothing to install now, and TRENDnet advises against installing anything
-that does not help with a problem that one has. This is for the next version.
+**Tried on the second switch only**, on 30 November and 1 December 2026: the version that both switches run, v1.00.16,
+was written to partition 2, started from there, and left again, see [Firmware Trials](#firmware-trials). **Not
+tried:** another version, writing partition 1, a write that fails, a power cut. v1.00.16 is the newest there is (November
+2026), and TRENDnet advises against installing anything that does not help with a problem that one has. So this is for
+the next version.
 
 A switch that does not come back needs somebody to walk to it, or to send it in. Nobody here knows whether it starts
-from the other partition by itself. So this refuses to work rather too often. If it refuses without need, find out why,
-change the code, and test that. **Do not get around it with the web page or with other tools.** The web page suggests
-to overwrite the partition that runs, as does TRENDnet's description, and takes some failures for successes.
+from the other partition by itself. So this refuses to work rather too often. If it refuses without need, find out
+why, change the code, and test that. **Do not get around it with the web page or with other tools.** The web page
+suggests to overwrite the partition that runs, as does TRENDnet's description, and takes some failures for successes.
 
-### What It Does
+### If Something Goes Wrong
 
-*   `firmware check FILE` looks at TRENDnet's .zip file, or at the .imag file in it. It needs no switch. It finds
-    damage, other models and hardware, boot loaders, what version 1.00.16 does not have, scripts that are not the ones
-    of 1.00.16, and files that are too large, or too small to have a kernel. `--sha1` compares the .zip with what
+Name the switch in each command, with `-s switch` or `-s switch2`. Start with `firmware status`, which only reads: it
+says what is known, what is dangerous, and which commands help. They are complete as they are printed. **Hands off**
+means: do not restart the switch, do not pull its plug, and do not touch its web page.
+
+*   **It does not come up.** Wait for 15 minutes: the power LED blinks while it starts. Look for its Ethernet address
+    at its address and at `192.168.10.200`, through its own adapter. Pull the plug once, for ten seconds. Then press
+    the reset button for 1 to 3 seconds, which restarts. As a last resort, press it for more than 5 seconds. That
+    erases the settings, and is not known to choose the other partition. There is no console port outside. Then it has
+    to be sent in. The network goes on with the cables in the other switch, and that is why only one of them gets
+    firmware at a time.
+*   **"no firmware was written":** that is so. If the switch may still have the file, a restart clears that. If
+    `restart` refuses, `firmware watch` first.
+*   **"firmware may be being written":** hands off. `firmware watch`. If there is no end for two hours, there will be
+    none: pull the plug, wait for ten minutes, and look at `firmware status`. It notices the restart, and allows
+    changes again. If it does not, as nobody looked for days: `firmware trust` the active partition. What was being
+    written is not good.
+*   **"SOMEBODY ELSE IS WRITING FIRMWARE", "the switch says that it is writing firmware", or it "does not say
+    whether":** hands off. `firmware watch` waits for the end, or finds out that nothing goes on, which takes 45
+    minutes. Find out who it was.
+*   **"PARTITION 1 CHANGED, WHICH WAS NOT TO BE WRITTEN"** (or 2), or **"neither is known to start":** hands off. What
+    runs, runs from the memory, and may be all that is left. Keep it running, and ask TRENDnet, or somebody who knows
+    more. Writing both again with the web page may be the only way, and may be the end. If it was restarted
+    nevertheless, and runs, the tool notices that, or `firmware trust` the active partition.
+*   **"THE NEXT START WOULD BE FROM PARTITION 2"** (or 1): do not pull the plug before `firmware activate` of the
+    other one, as it is printed.
+*   **"IT IS NOT KNOWN WHICH PARTITION THE NEXT START IS FROM":** hands off. `firmware status` until it tells. If it
+    goes on not telling, only the web page is left.
+*   **A partition is not good** (any other end than good): the switch still starts from the other one, unless one of
+    the above was said. `restart --yes`, wait for an hour, `firmware verify`, and write it again.
+*   **"somebody else wrote firmware, and that did not end well":** the next start may be from what they wrote. Find
+    out who it was, and which partition. Have it written again, or `firmware activate` the other one, also if it is
+    active already. `restart --yes` only works after that.
+*   **"somebody else wrote firmware":** `restart --yes` when an outage is no problem, and `firmware verify`. If that
+    does not show which partition runs, install nothing, or `firmware trust` the active one if you know that it was
+    started, and runs.
+*   **It comes up and is bad:** `firmware activate` the other one, `restart --yes`, `firmware verify`. If the tool
+    cannot log in any more, the web page can do the same (Tools, Firmware, Dual Image), and it may be at `https://`.
+*   **It comes up with other settings:** `firmware verify` shows the differences. Save nothing. Go back to the other
+    partition, or `settings restore` with the file from before, `firmware verify`, and `flash save`. It may have the
+    address and the password of the factory, see [Recovery](#recovery). What only the new version has is told, and did
+    not get lost. If all that differs is only called something else by the version that runs, or is not there in an
+    older one, and somebody looked at each of these: `flash save --yes --unverified` makes what runs the saved settings.
+*   **"the switch runs version 1.00.16, and partition 2, which is active, has"** another one: somebody chose or wrote
+    it, or the switch could not start from it. To stay with the version that runs, `firmware activate` the other
+    partition, as it is printed. To start the active one, `restart --yes`.
+*   **"which did not start, or was not written well by somebody else":** go on with the other partition (`firmware
+    activate`, `restart --yes`, `firmware verify`), or write the bad one again.
+*   **`verify` says that it is not known which partition runs:** both have the same version, and the tool was told to
+    start the one that is not known to. It may have fallen back. Choose the other one again, and restart. Nothing can
+    be installed before.
+*   **The file "is damaged, so it is not known what was done to the firmware":** there may have been an open write in
+    it. Wait for two hours after the last installation, look at what the switch says (`show firmware`, the web page),
+    and `firmware trust` the active partition. That replaces the file.
+
+`firmware trust 1 --yes --i-know` takes your word for it that the switch restarted since anything was done to its
+firmware, and that the active partition starts. **If it does not, the next installation can overwrite the only one
+that does.** Do not use it to get around a refusal.
+
+### Commands
+
+*   `firmware check FILE` looks at TRENDnet's .zip file, or at the .imag file in it, without a switch: damage, other
+    models and hardware, boot loaders, and whatever 1.00.16 does not have. `--sha1` compares the .zip with what
     TRENDnet publishes. `--with-switch` compares the versions, and only reads.
-*   `firmware status` shows what runs, what is in both partitions, what this tool did, and why nothing can be installed
-    now, if that is so. If a restart could be the last one, it says that first, and does not advise any. It only reads.
-*   `firmware install FILE` writes the partition that does not run. Without both `--yes` and `--i-know`, it only shows
-    what it would do. It neither restarts the switch, nor chooses the partition for the next start.
+*   `firmware status` shows what runs, what is in both partitions, what this tool did, and why nothing can be
+    installed now, if that is so. If a restart could be the last one, it says that first, and does not advise any.
+*   `firmware install FILE` writes the partition that does not run. It neither restarts the switch, nor chooses the
+    partition for the next start. `--upload-only` stops before anything is written. `--same-version` is for trying
+    this out.
 *   `firmware activate 1` or `2` chooses the partition for the next start, and reads that back. It does not restart.
 *   `firmware verify` looks after a restart whether all is good: what runs, whether the settings are the saved ones,
-    what `health` says, and the log. It only reads, and remembers it if all is good.
-*   `firmware watch` waits for the end of a write whose run was ended, as with SIGKILL, or of one by somebody else, if
-    the switch says that one goes on. It only reads.
-*   `firmware trust 1` or `2` takes your word for it that the active partition starts, where the tool cannot know. It
-    sends nothing. See below.
+    what `health` says, and the log. It remembers it if all is good, and names the way back if the other partition is
+    known to start.
+*   `firmware watch` waits for the end of a write whose run was ended, as with SIGKILL, or of one by somebody else.
+*   `firmware trust 1` or `2`: see above.
 
-Commands that write need `-s`, also for the first switch, and so do `verify`, `watch` and `trust`. What they print to go
-on with has it as well. `restart --yes` without it is refused if another switch has firmware that waits for a start, or
-if it is not known whether it has.
+`install`, `activate` and `trust` need both `--yes` and `--i-know`, and only show what they would do without. They
+need `-s`, also for the first switch, and so do `verify` and `watch`. `restart --yes` without it is refused if another
+switch has firmware that waits for a start, or if it is not known whether it has.
 
-**A file** has to be TRENDnet's .zip, with `--sha1`. Files for other models of the family look the same inside, and list
-this model as well, and the switch does not refuse them. So the names, which have to be in the forms that TRENDnet used,
-the release history in the .zip, and its hardware version count. If a script changed, that is a problem until somebody
-read all of it: the switch runs the scripts as root, and no tool can tell what they do. Unpack the .zip, look with `tail
--c +65 FILE.imag | tar -xO image/NAME` (never run any of it), and compare it with that of the version that runs. Then
-name its SHA-256 with `--accept`. The same goes for a list with models that 1.00.16's does not have, and for another
-version of the boot loader that goes with the file. Not to be accepted are: damage, also such that other programs would
-find something else in the .zip, a file that is not for this model or hardware, boot loaders under any name, in the .zip
-or in the file in it, lines of scripts that are about the boot loader and not under the conditions that 1.00.16 has for
-them, anything but text next to the kernel, and older versions. If a good file has such things one day, the code has to
-be changed, with care. What else is in the .zip is told, as it may be a notice. `--same-version` is for trying this out.
+`restart`, `cable-test`, `flash save` and `firmware activate` refuse to work while the switch says that firmware is
+being written, or does not say whether it is, until `firmware watch` found out that nothing goes on. Firmware that
+does not know the question answers like one that is busy, so it takes that after each start, and nothing can be
+installed by it. But it can be left.
 
-**The partition** is the one that is neither active nor running. The switch only tells which one is active, which is
-probably the one for the next start. Somebody may have chosen that one on the web page since the last start. And if the
-switch cannot start from it, it may run the other one. So it has to be shown which one runs, or nothing is installed:
+### What It Insists On
 
-*   **This tool made the last start,** and the same partition was active before and after it, and still is. Otherwise,
-    `restart --yes`. A power cut, a restart from the web page, and a clock that jumped since then end that. So does a
-    long time in which nobody used the tool, as clocks drift apart by more than a restart takes.
-*   **It really started from there.** If the version that runs is only in that partition, and `firmware verify`
-    found all to be good, that is certain. If both have that version, as now, it is not: a switch that fell back
-    looks the same. Then it has to be the trusted one: the one that was active when this tool first restarted the
-    switch, if it did nothing to its firmware before, or the one that was known to run when this tool last installed
-    something, or from which a version that only this one had ran since. Any other one has to be given up first:
-    `firmware activate` the trusted one, and `restart --yes`.
-*   **Nothing was written or chosen since,** whoever did it, as far as can be seen. The end of somebody else's write
-    is all that there is to see of it: if the switch tells of one, or of one that goes on, no partition is trusted
-    any more.
+`docs/switch-analysis.md` has the [reasons and the details](../../docs/switch-analysis.md#what-the-tool-insists-on).
 
-**Where the tool cannot know, a person can say so:** after somebody else wrote firmware, after a first choice that
-came before any restart by this tool, after a start that nothing shows (see [If Something Goes
-Wrong](#if-something-goes-wrong)), and if its memory is damaged. `firmware trust 1 --yes --i-know` takes the active
-partition, whose version has to run, for one that starts. It is refused while the switch may not have restarted
-since the last write or choice, and if the other one is known to start, which can be chosen then. After that, it needs a
-`restart --yes` like any other. **If the partition does not start
-after all, the next installation can overwrite the only one that does.** Do not use it to get around a refusal.
+*   **The file** is TRENDnet's .zip, with its `--sha1`, for this model and hardware, not older than what runs, and
+    without a boot loader. A script, list of models, or version of the boot loader that is not as in 1.00.16 needs
+    `--accept` with its SHA-256, by somebody who read all of it: the switch runs the scripts as root. To look at one,
+    never running it: `tail -c +65 FILE.imag | tar -xO image/NAME`.
+*   **It is known which partition runs:** this tool made the last start, the same partition was active before and
+    after it, and it did start from there, as its version shows, or as it is the trusted one. Nothing was written or
+    chosen since.
+*   **The settings are saved** to flash by this tool, as they are. Nothing is unfinished.
+*   **It is up for an hour,** and for three days if the partitions differ, as what is overwritten is the way back.
+    Neither an upload nor a write goes on. Enough memory is free, and the way is a cable.
+*   **The other switch** got no firmware within two days, and was found to be good with it twice: after its start, and
+    when it was up for two days. One run installs at a time.
+*   **A copy of the flash and the settings** is stored first, in `data/firmware-backup/` or in `--backup`. The flash
+    has the password.
 
-A partition that was to start, and did not, as the version of the other one ran then, is neither chosen nor started
-again before it was written again.
-
-What is remembered about that is in a file for each Ethernet address, `firmware.ADDRESS.json`. It stays after
-`--new-switch`, and when switches are called something else or change places. It is not known what else the boot loader
-does, nor whether the partition that was active at first was the one that ran. Somebody who chose it on the web page
-before this tool was ever used, and whose choice does not start, cannot be told from that. Nor can a write by somebody
-else after which the switch restarted before this tool looked, or which ended after one of this tool, if the partitions
-show the same then.
-
-**Before anything is sent**, all settings have to be saved to flash, by this tool, as only these survive the restart.
-Nothing may be unfinished, the switch has to be up for an hour, and the image that is to be overwritten has to have had
-three days in which the other one ran, if they differ. No upload and no upgrade may be going on, nor the end of an
-earlier one still be there. The way has to be a cable. The other switch must not have got firmware within the last two
-days, and it has to be found to be good with it twice: after its start, and when it was up for two days. That is looked
-at again directly before the write. Only one run installs firmware at a time, whichever switch it is for. Then the flash
-and the settings are stored in `data/firmware-backup/`, or in `--backup`. The flash has the password.
-
-**Then**, however long that took, the switch has to be as it was, and nobody may have begun to upload or write: an
-upload deletes the file that somebody else's write reads, which is worse than no firmware at all. If somebody did,
-nothing is sent. Otherwise, the file is uploaded, checked by the switch, and its version compared, and the switch
-has to be as it was once more. If anything goes wrong until here, or on Ctrl-C, the switch is told to forget the
-file, and nothing was written. `--upload-only` stops here in any case, and fails if the switch may still have the
-file. The switch holds the file for 12 seconds. The last thing before the write is to look whether that is so, also
-after this computer slept, and whether somebody said to stop. Nothing that could take long comes between this and
-the request.
-
-**From the moment when the switch is told to write**, Ctrl-C, SIGTERM and SIGHUP have no effect, and the tool says
-so. The request is sent once. A lost answer is not a failure. The end only counts if the switch says several times
-in a row, and in both ways, that it is done, and not within 20 seconds. After 45 minutes, the end is called not
-known. What is being written is noted before, so that until the end is known, no other run of the tool changes,
-saves or restarts anything, also if this one was killed. No clock ends that by itself: a restart only counts if the
-uptime fits to this computer's clock, and shows another time of the start by the switch's own clock. Then both
-partitions are read again: the one has to show the version, size and time of the file, the other one what it had,
-and the switch has to say which one the next start is from. If it chose the new partition by itself, that is told,
-with exit code 1.
-
-**`restart`, `cable-test`, `flash save` and `firmware activate`** refuse to work while the switch says anything else
-than that nothing goes on, or how that ended. That it is finished does not count, as that stays so until the next
-start, whoever writes then. Nor do they work while it is too busy to tell. What it says can be left over, for
-example from a download that was given up. `firmware watch` finds that out: if the switch says the same for 45
-minutes without a break, nothing can be going on, and this does not stop these commands any more, until it says
-something else or restarts. `health` reports all of this, and a write by somebody else.
-
-Firmware that does not know these questions can be left again: nothing can be installed then, but `firmware
-activate` and `restart` work. `verify` says whether there is a way back, and all is not good without one, unless the
-other partition has nothing.
+The write has to come within 12 seconds after the switch checked the file. Before it, some of this is looked at once
+more: that it is the same switch, did not restart, and has the same version and partitions, that nobody did anything to
+its firmware, and the other switch. If anything goes wrong until there, or on Ctrl-C, the switch is told to forget the
+file. **From then on, nothing stops it:** Ctrl-C, SIGTERM and SIGHUP have no effect, and no other run changes, saves or
+restarts anything until the end is known. The request is sent once, a lost answer is not a failure, and the end has to
+be seen several times in a row. Then both partitions are read again: the one has to show the file, and the other one
+what it had.
 
 **What the switch shows proves little.** It is from the file that was uploaded, or from the first 100 bytes of the
-partition. The switch says success whatever was written. Only a start tells, and that is why the other partition must
-stay as it is until the new one has run for days.
+partition. The switch says that it is finished whatever was written. Only a start tells, and that is why the other
+partition must stay as it is until the new one has run for days.
 
 ### The Safe Order for Two Switches
 
 1.  **Is it worth it?** Read the release notes in the .zip. Take the file and its SHA-1 from TRENDnet's support page,
-    and `firmware check` it. Also keep the .zip of the version that runs, as no image can be read back from the switch.
+    and `firmware check` it. Also keep the .zip of the version that runs, as no image can be read back from the
+    switch.
 2.  **Prepare.** Close all pages of both switches' web interface. A page with an uploaded file writes it by itself
     after ten seconds, into the active partition. Stop `monitor`, and anything else that talks to the switches. No
-    cable tests. Keep this computer from sleeping, and work over the cable. Have the passwords, this file, and somebody
-    who can walk to the switch. Run everything detached (`setsid nohup`), with a copy of the tool, as for tier 5: a
-    restart of either switch can cut off an AI agent.
+    cable tests. Keep this computer from sleeping, and work over the cable. Have the passwords, this file, and
+    somebody who can walk to the switch. Run everything detached (`setsid nohup`), with a copy of the tool, as for
+    tier 5: a restart of either switch can cut off an AI agent.
 3.  **The second switch first.** All commands with `-s switch2`. `flash save --yes --compare`, `settings save`,
-    `health`, `firmware status`. Both partitions have the same version now, so the tool has to see a start first:
-    `restart --yes` when an outage is no problem. That also shows that the saved settings survive one. Wait for an hour,
-    and `firmware verify`. Then `firmware install --dry-run`, `--upload-only`, and in earnest.
+    `health`, `firmware status`. If that asks for a start, as the tool never made one: `restart --yes` when an outage
+    is no problem, which also shows that the saved settings survive one, wait for an hour, and `firmware verify`. Then
+    `firmware install --dry-run`, `--upload-only`, and in earnest. That takes about two and a half minutes.
 4.  **Start it** when an outage is no problem: `firmware activate 2`, `flash status`, `restart --yes`, and `firmware
-    verify`, still with `-s switch2`. The first start can take longer than others. `flash save` is refused before
-    `verify` says that all is good. Change nothing on the web page, which saves by itself: both partitions use the same
-    settings.
-5.  **Wait for days.** At least two, with a look at `health` and `logs`, and then `-s switch2 firmware verify` again. The
-    tool insists on that. Run tiers 2 and 3 of the tests again, see below.
+    verify`, still with `-s switch2`. The first start can take longer than the usual 82 seconds. No `flash save` before
+    `verify` says that all else is good. Change nothing on the web page, which saves by itself: both partitions use the
+    same settings.
+5.  **Wait for days.** At least two, with a look at `health` and `logs`, and then `-s switch2 firmware verify` again.
+    The tool insists on that. Run tiers 2 and 3 of the tests again, see below.
 6.  **The first switch** in the same way, with `-s switch`. All Nest units are at it, and it has to be the root of
-    spanning tree. While it restarts, the second one is. Before that, pull all cables of Nest units but one, or be ready
-    to: if it came up with the settings of the factory, spanning tree would be **off**, and the mesh a loop. Restart the
-    Nest network afterwards.
+    spanning tree. While it restarts, the second one is. Before that, pull all cables of Nest units but one, or be
+    ready to: if it came up with the settings of the factory, spanning tree would be **off**, and the mesh a loop.
+    Restart the Nest network afterwards.
 7.  **Leave the old image where it is.** The next version goes there. Do not write the second partition "to have it in
     both".
 
 Both switches are never updated at the same time, nor on the same day. The tool insists on that for all runs of one
 user. Other users and computers do not know about each other.
-
-### If Something Goes Wrong
-
-Name the switch with `-s` in all of these commands.
-
-*   **"no firmware was written":** nothing was. If the switch may still have the file, a restart clears that. If
-    `restart` refuses, as the switch says that it is writing: `firmware watch` first.
-*   **"SOMEBODY ELSE IS WRITING FIRMWARE", or "the switch says that it is writing firmware":** do not restart the
-    switch, and do not pull its plug. `firmware watch` waits for the end, or finds out that there is none, which
-    takes 45 minutes. Find out who it was. After its end, `firmware status` says what can be done.
-*   **"firmware may be being written":** do not touch the switch, and do not pull its plug. `firmware watch`. If
-    there is no end for two hours, there will be none: pull the plug, wait for ten minutes, and look at `firmware
-    status`. The tool notices the restart by the uptime, and by the switch's clock, and allows changes again. The
-    partition that was written is not good then. If the tool does not notice it, as the clock happened to go on from
-    where it was at the last start: `firmware trust` the active one.
-*   **"PARTITION 1 CHANGED, WHICH WAS NOT TO BE WRITTEN"** (or 2), or "neither is known to start": do not restart
-    the switch, and do not pull its plug. Neither partition is known to start. What runs, runs from the memory, and
-    may be all that is left. The tool refuses to restart it, or to choose a partition, as long as it knows of no
-    start since then. Keep it running, and ask TRENDnet, or somebody who knows more. Writing both again with the web
-    page may be the only way, and the one who does it has to know that it may be the end. If the switch was
-    restarted nevertheless, and runs, and the tool does not notice that: `firmware trust` the active one, and
-    `restart --yes`.
-*   **"somebody else wrote firmware, and that did not end well":** the next start may be from the partition that it
-    was about. Find out who it was, and which one. Have it written again, or choose the other one. Only then, `restart
-    --yes` works.
-*   **"somebody else wrote firmware":** with the web page, or another account or computer. `restart --yes` when an
-    outage is no problem, or if it did restart already, and `firmware verify`. If the new version is only in the
-    partition that is active, that shows which one runs, and all is as after an installation by this tool. If both
-    have it, it cannot be shown. Do not install anything, or `firmware trust` the active one if you know that it was
-    started and runs.
-*   **The file "is damaged, so it is not known what was done to the firmware":** there may have been an open write
-    in it. Wait for two hours after the last installation, look at what the switch says (`show firmware`, the web
-    page), and `firmware trust` the active partition. That replaces the file.
-*   **The partition is not good** (any other end than good): the switch still starts from the other one, unless the
-    tool says that the choice moved. Then `firmware activate` the other one first, before anything restarts. Then
-    `restart --yes`, wait for an hour, `firmware verify`, and write it again.
-*   **"IT IS NOT KNOWN WHICH PARTITION THE NEXT START IS FROM":** do not restart the switch. `firmware status` until it
-    tells, then as above. If it goes on not telling, `firmware activate` cannot be used either, and only the web page is
-    left.
-*   **It comes up with other settings:** `firmware verify` shows the differences. Save nothing. Go back to the other
-    partition, or `settings restore` with the file from before, look at `settings diff`, and then `flash save --yes
-    --unverified`, which puts them into the flash. `firmware verify` again. It may have the address and the password of
-    the factory, see [Recovery](#recovery).
-*   **`verify` says that it is not known which partition runs:** both have the same version, and the tool was told to
-    start the one that is not known to. It may have fallen back. Nothing can be installed then. Choose the other one
-    again, and restart.
-*   **"which was to start before, with the same contents, and did not":** the switch took the other partition. Go on
-    with that one (`firmware activate`, `restart --yes`, `firmware verify`), or write the bad one again.
-*   **It comes up and is bad:** `firmware activate` the other one, `restart --yes`, `firmware verify`. If the tool
-    cannot log in any more, the web page can do the same (Tools, Firmware, Dual Image), and it may be at `https://`.
-*   **It does not come up.** Wait for 15 minutes: the power LED blinks while it starts. Look for its Ethernet address
-    at its address and at `192.168.10.200`, through its own adapter. Pull the plug once, for ten seconds. Then press
-    the reset button for 1 to 3 seconds, which restarts. As a last resort, press it for more than 5 seconds. That
-    erases the settings, and is not known to choose the other partition. The switch has no console port outside. Then
-    it has to be sent in. The network goes on with the cables in the other switch, and that is why only one of them
-    gets firmware at a time.
-
-There is more about the format, the requests and the traps in `docs/switch-analysis.md`.
 
 ## Testing
 
@@ -481,10 +426,9 @@ out, but the addresses of everybody's devices are in them. Never copy them into 
 **Tier 5** is for what resets links, changes paths, or restarts, and for what cannot be undone exactly. From harmless
 to risky:
 
-1.  `clock set` on the second switch. Read `clock`, `show status` and `logs` before and after, and what the tool notes:
-    whether the session ended, and whether the uptime went along. `settings diff` may show `time.timezone_state` and
-    nothing else. Once more, it has to say that the clock is right. Read `clock` again after a minute, and after the
-    power cycle and the restart below.
+1.  `clock set` on the second switch. Read `clock`, `show status` and `logs` before and after, and what the tool
+    notes. `settings diff` may show `time.timezone_state` and nothing else. Once more, it has to say that the clock is
+    right.
 2.  EEE on and off on an unused port without a link, on the second switch. This tests jobs.
 3.  Not `cable-test`. It crashed the switch, see below.
 4.  A forced speed of this computer's own port on the second switch, with `--force-own-port`.
@@ -493,36 +437,42 @@ to risky:
 6.  `restart` of the second switch.
 7.  EEE off on a port of a Nest unit, if it is on at all. Spanning tree settings.
 
-**Firmware** was not tried at all. What could be, on the second switch, from harmless to risky, and one step a day:
+For each, also for [firmware](#firmware-trials): store the settings, read `sw health`, and tell the user what will
+be interrupted. Put everything into a script that runs detached (`setsid nohup`) with its output in a file, and that
+does not need the Internet. Use a copy of the tool, so that building does not replace it. Have the script check for
+**the effect that the change is meant to have**, and fall back by itself. Compare `sw settings diff` and `sw health`
+at the end, and save to flash only after it has held for a day.
 
-1.  `firmware status` of both switches (tier 3 does that as well). It asks two things that were not asked before:
-    whether an upload or a write is going on. If the answers are not the expected ones, nothing can be installed, and
-    the fake switch has to learn them.
-2.  `firmware check` of the file, also `--with-switch --same-version`.
-3.  `firmware install --upload-only --same-version` with the version that runs. The switch gets the file into its
-    memory, unpacks it and forgets it. Nothing is written. Learn how long it takes, what the switch calls the version,
-    what it says about uploads and about upgrades before and afterwards, how the memory is (`system`), and whether it is
-    clean 20 seconds later. A text about upgrades that stays (`Firmware Check`) is in the way of `restart` until
-    `firmware watch` waited for 45 minutes. While the file is there, it is in the way of any installation.
-4.  `firmware install --same-version` into the partition that does not run. This erases and writes 20 MB of flash.
-    Learn what the switch says while it writes and at the end, when it answers, how long it takes, whether it goes on
-    forwarding frames, and whether the choice moves. Both partitions have the same version, so that the start is the
-    only proof.
-5.  `firmware activate 2`, `restart --yes`, `firmware verify`: the first start from partition 2, which was never
-    seen to start. Learn how long it takes, whether the settings are there, and whether the switch forgot the end of
-    the write (`firmware status`): if not, the tool takes it for somebody else's. Both have the same version, so
-    that a switch that falls back to partition 1 looks the same: this shows that it comes up, and not that partition
-    2 is good. Then go back in the same way. Nothing can be installed before that.
-6.  The new version, when there is one. Its start from partition 2 shows itself.
+### Firmware Trials
 
-Steps 4 to 6 can end with a switch that has to be sent in. Nothing is gained by them without a new version, other than
-knowing. Ask the user each time.
+On the second switch, from harmless to risky. Both switches have v1.00.16 in both partitions. Steps 1 to 5 were made
+on 30 November and 1 December 2026, and step 1 on both switches.
 
-For each: store the settings, read `sw health`, and tell the user what will be interrupted. Put everything into a
-script that runs detached (`setsid nohup`) with its output in a file, and that does not need the Internet. Use a copy
-of the tool, so that building does not replace it. Have the script check for **the effect that the change is meant to
-have**, and fall back by itself. Compare `sw settings diff` and `sw health` at the end, and save to flash only after it
-has held for a day.
+1.  **`firmware status`.** Idle, the switch says "None, not finished" about upgrades, and code 0, 0%, without a
+    message, about uploads.
+2.  **`firmware check`** of the file, also `--with-switch --same-version`: nothing speaks against it.
+3.  **`firmware install --upload-only --same-version`:** it took 107 seconds, and the switch was clean afterwards. A
+    ping to the switch got no answers for 54 of them. That was probably the measurement, for a reason that is not known:
+    in step 4, pings to the switch and through it both got none for 23 seconds. That began before the installation, and
+    the switch answered the tool in the meantime.
+4.  **`firmware install --same-version`** into partition 2, which erases and writes 20 MB of flash. 5 seconds for the
+    backup, 88 for the upload, 5 for the check. The request to write was answered at once. The switch said "Image
+    Writing, not finished" from 2 seconds on, "Upgrade Success, not finished" after 35, and "None, finished" after 37
+    and from then on. The choice did not move, nothing restarted, and partition 2 was shown as expected, which is as
+    before. Health and settings were the same. The log had nothing, as it only has what is "critical" and above. No
+    ping to the switch or through it got lost while it wrote, and it answered all requests.
+5.  **`firmware activate 2`, `restart --yes`, `firmware verify`.** The choice was read back at once, and took back
+    that the write is finished. The switch was back after 86 seconds, with the same settings and health. `verify` said
+    that nothing is wrong that can be seen, and that it is not known which partition runs: the version is the same.
+    From the request to the start of the kernel took 57 seconds, as always, so there is no sign that it fell back, and
+    no proof that it did not. Then `firmware activate 1`, `restart --yes`, back after 82 seconds, and `verify`
+    said that all is good, and that partition 1 runs.
+6.  **The new version,** when there is one. Its start from partition 2 shows itself.
+
+**Not measured:** what the switch says about a write after a restart without `firmware activate` in between (if it
+still says that it is finished, the tool takes that for somebody else's write), a write of another version, a write of
+partition 1, a write that fails, a power cut, and what the boot loader does with a bad image. Steps 4 and 5 can end
+with a switch that has to be sent in, and there is nothing to gain by doing them again. Ask the user each time.
 
 ### What was tested on the real switches
 
@@ -557,15 +507,16 @@ session. The backup and the seven-minute test of a session pass, too.
 *   The counters of a port were cleared.
 *   **`cable-test` of a port without a cable crashed the switch.** Its links went down 32 seconds later, and it restarted.
     The tool did not notice at that time. It does now, and wants `--i-know`. Do not try it on a switch that is in use.
-*   `clock set`, on both switches: the session went on, and the uptime did not go along. `settings diff` showed
-    `time.timezone_state`.
+*   `clock set`, on both switches, by 26 years: the session went on, and the uptime did not go along. `settings diff`
+    showed `time.timezone_state`.
 *   `flash save --compare`, on both switches: the contents changed, as they should. Nothing else happened.
-*   `restart`: the switch answered again after 82 seconds, with the same settings. The clock was 76 s behind. When this was
-    done again four hours later, it was four hours behind: it goes back to when the settings were last saved to flash.
+*   `restart`, six times: the switch answered again after 82 seconds (once 86, which was the polling), up for 25 to 29
+    seconds, with the same settings. Its uptime begins 57 seconds after the request. Traffic through it stopped for 75
+    seconds. The clock goes back to when the settings were last saved to flash, each time.
+*   A write of firmware, and two starts from other partitions, see [Firmware Trials](#firmware-trials).
 
 **Not tested:** links that are reset where devices are, frame sizes, spanning tree, power cycles, changes of the password
-and the address, and **everything that writes or chooses firmware**. On the first switch, only the clock was set and the
-settings were saved.
+and the address, and firmware other than that. On the first switch, only the clock was set and the settings were saved.
 
 | Request | What is known |
 | :--- | :--- |
@@ -665,9 +616,9 @@ else as worth two more tries.
 *   **A new version of the firmware** needs a look at what `firmware check` says about its file, and `KNOWN_FIRMWARE` in
     `src/health.rs`. Once it has run for long, its scripts can take the place of those in `src/firmware/image.rs`: their
     SHA-256, and those of their blocks about the boot loader, never their text, as TRENDnet's files are copyrighted.
-*   **Nothing about firmware may rely on one clock.** The uptime may go along with the switch's clock, and this
-    computer's can be wrong, or stand still while it sleeps. `Moment` in `src/firmware/memory.rs` has what counts as a
-    restart, and what as none, and `Event` what is remembered since when.
+*   **This computer's clock can be wrong,** or stand still while it sleeps. Nothing about firmware may rely on it
+    alone. The uptime is right, as setting the switch's clock does not move it. `Moment` in `src/firmware/memory.rs`
+    has what counts as a restart, and what as none, and `Event` what is remembered since when.
 *   **Whoever asks whether firmware is being written uses `Switch::look_at_firmware`,** which also notes what others
     did. What it says once may be gone with the next start.
 *   **A text that advises a restart** must not be shown while `FirmwareStatus::danger` says something.

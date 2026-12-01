@@ -99,7 +99,7 @@ pub struct Facts {
     pub writer_is_there: bool,
     /// Why the switch must not be restarted.
     pub no_restart: Option<String>,
-    /// What the switch said about a write by somebody else since the last start.
+    /// What the switch said about a write by somebody else since the last start that this tool knows of.
     pub foreign_write: Option<String>,
     /// Whether this tool remembers what it changed.
     pub remembers: bool,
@@ -184,12 +184,15 @@ impl Switch {
             // A damaged memory is told once.
             if facts.remembers {
                 facts.unfinished = keep("memory", self.unfinished().await, &mut unread).flatten();
-                facts.writing = keep("memory", self.writing().await, &mut unread).flatten();
+                let memory = keep("memory", self.firmware_memory(None).await, &mut unread);
+                let is_known = memory.is_some();
+                facts.writing = memory.and_then(|memory| memory.writing);
                 facts.writer_is_there =
                     facts.writing.is_some() && matches!(self.lock_writer(), Err(Error::Busy));
-                if facts.writing.is_none() {
+                if is_known && facts.writing.is_none() {
                     let refusal = self.why_not_restart().await;
                     facts.no_restart = keep("firmware", refusal, &mut unread).flatten();
+                    // That may have noted something.
                     let memory = keep("memory", self.firmware_memory(None).await, &mut unread);
                     let foreign = memory
                         .as_ref()
@@ -198,6 +201,8 @@ impl Switch {
                 }
             }
         }
+        let not_stored = self.not_stored.take();
+        unread.extend(not_stored.map(|why| format!("memory: {why}")));
         facts.unread = unread;
         Ok(facts)
     }
@@ -369,8 +374,8 @@ fn judge_system(facts: &Facts, report: &mut Report) {
     }
     if let Some(said) = &facts.foreign_write {
         let text = format!(
-            "somebody else wrote firmware since the last start ({said}), so it is not known what the next one is from. See \
-             {}",
+            "somebody else wrote firmware since the last start that this tool knows of ({said}), so it is not known what the \
+             next one is from. See {}",
             command_for(&facts.key, "firmware status")
         );
         report.add(Severity::Notice, "firmware", text);
@@ -1297,7 +1302,7 @@ mod tests {
             ),
             (
                 Notice,
-                "somebody else wrote firmware since the last start (x)",
+                "somebody else wrote firmware since the last start that this tool knows of (x)",
                 |facts| {
                     facts.foreign_write = Some("x".to_owned());
                 },

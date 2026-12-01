@@ -69,7 +69,6 @@ async fn read_firmware_is_understood() {
             status.obstacles()
         );
         assert!(status.unread.is_empty(), "{key}: {:?}", status.unread);
-        assert!(status.own_start.is_some(), "{key}");
         assert!(status.upgrade.says().unwrap().is_idle(), "{key}");
         assert!(status.upload.says().unwrap().is_idle(), "{key}");
     }

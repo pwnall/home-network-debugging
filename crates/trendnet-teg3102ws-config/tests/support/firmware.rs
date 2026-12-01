@@ -1,7 +1,7 @@
 //! What the fake switch does with firmware.
 //!
-//! Nothing of this was seen on a real switch. It is from the code of the web page, and from reading the firmware, and
-//! what the page would not survive has a knob: `docs/switch-analysis.md` has the details.
+//! What it does by default is what was seen once on a real switch, with version 1.00.16 in both partitions. What was not
+//! seen, or is only a guess, has a knob: `docs/switch-analysis.md` has the details.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -144,7 +144,7 @@ pub fn make_older(memory: &mut FirmwareMemory, seconds: u64) {
 /// How a write ends.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ends {
-    /// Both values say so.
+    /// As 1.00.16 does, whatever came of it: that it is finished, and that nothing goes on.
     Finishes,
     /// `upgradeFinish` with another status. The page takes that for a success.
     FinishesAs(&'static str),
@@ -220,7 +220,7 @@ pub struct Firmware {
     pub keeps_files: bool,
     /// For how long a file is held after it was checked.
     pub hold: Duration,
-    /// Does not know the requests that ask about uploads and writes.
+    /// Does not know the questions about uploads and writes.
     pub does_not_tell: bool,
     /// Somebody else writes or changes something while the file is checked.
     pub active_moves_at_check: bool,
@@ -231,6 +231,8 @@ pub struct Firmware {
     pub says_first: VecDeque<String>,
     /// Answers the question whether firmware is being written with an HTTP status.
     pub upgrade_status_fails: Option<u16>,
+    /// Does not answer it at all.
+    pub upgrade_status_hangs_up: bool,
     /// A partition that does not start, so that the other one does. What is active stays. A guess.
     pub does_not_start: Option<u8>,
 
@@ -286,6 +288,7 @@ impl Firmware {
             slow_look: None,
             says_first: VecDeque::new(),
             upgrade_status_fails: None,
+            upgrade_status_hangs_up: false,
             does_not_start: None,
             looked: false,
             is_slow: false,
@@ -339,10 +342,13 @@ impl Firmware {
         };
         let elapsed = write.began.elapsed();
         let half = self.write_time / 2;
-        self.status = if elapsed < half {
+        // Of 37 seconds, the first was over after 2, and the last was there after 35.
+        self.status = if elapsed < self.write_time / 20 {
             "Image Erasing"
-        } else {
+        } else if elapsed < self.write_time * 19 / 20 {
             "Image Writing"
+        } else {
+            "Upgrade Success"
         }
         .to_owned();
         if self.ends == Ends::Restarts && elapsed >= half {
@@ -357,7 +363,7 @@ impl Firmware {
             return false;
         }
         match self.ends.clone() {
-            Ends::Finishes => self.finish_write("Upgrade Finish"),
+            Ends::Finishes => self.finish_write("None"),
             Ends::FinishesAs(status) => self.finish_write(status),
             Ends::Says(status) => {
                 self.write = None;
@@ -432,7 +438,7 @@ impl Firmware {
         match self.uploading {
             Some(percent) => json!({"errCode": 0, "rec_percent": percent}),
             None if held => {
-                json!({"errCode": 2, "rec_percent": 100, "message": "Before Firmware Upgrade"})
+                json!({"errCode": 1, "rec_percent": 101, "message": "Before Firmware Upgrade"})
             }
             None => json!({"errCode": 0, "rec_percent": 0}),
         }
@@ -501,12 +507,16 @@ impl Firmware {
         if body.get("reboot").is_some_and(|reboot| reboot != false) {
             self.harm.push(format!("a restart: {body}"));
         }
+        // Whatever it is about, and before it is looked at.
+        self.finish = false;
+        if self.is_writing() {
+            self.harm
+                .push(format!("another one during a write: {body}"));
+            return Err(607);
+        }
         if let Some(active) = body.get("activePartition") {
             return match active.as_u64() {
                 Some(active @ (1 | 2)) => {
-                    if self.is_writing() {
-                        self.harm.push("a choice during a write".to_owned());
-                    }
                     self.active = active as u8;
                     Ok(())
                 }
@@ -516,9 +526,6 @@ impl Firmware {
         let Some(partition) = body.get("upgradePartition").and_then(Value::as_u64) else {
             return Err(4300);
         };
-        if self.is_writing() {
-            self.harm.push("a second write".to_owned());
-        }
         let checked = self
             .staged
             .as_ref()

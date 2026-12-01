@@ -363,8 +363,7 @@ async fn one_run_changes_a_switch_at_a_time() {
     let error = set(&mut switch).await.unwrap_err();
     assert!(matches!(error, Error::Busy), "{error}");
     drop(lock);
-    // A run that ended in the middle comes first. If the uptime goes along with the clock, it could not be told any
-    // more whether the switch restarted since then.
+    // A run that ended in the middle comes first.
     store
         .update(|memory| {
             let mut left = trendnet_teg3102ws_config::store::Unsaved {
@@ -706,19 +705,14 @@ async fn a_switch_that_goes_away_leaves_an_unknown_clock() {
     assert!(matches!(error, Error::NotChecked { .. }), "{error}");
 }
 
-/// A switch that starts over while its clock is set has no clock, and an uptime that also went back.
 #[tokio::test]
 async fn a_restart_is_not_taken_for_a_clock_that_jumped() {
-    for loses_clock in [true, false] {
-        let fake = FakeSwitch::start().await;
-        fake.state().loses_clock_at_restart = loses_clock;
-        let mut switch = fake.client();
-        let error = set_while(&mut switch, |_| fake.state().power_cycle())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::Harm { .. }), "{error}");
-        assert!(error.reason().contains("restarted"), "{error}");
-    }
+    let fake = FakeSwitch::start().await;
+    let error = set_while(&mut fake.client(), |_| fake.state().power_cycle())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Harm { .. }), "{error}");
+    assert!(error.reason().contains("restarted"), "{error}");
 }
 
 async fn set_contact(switch: &mut Switch) {
@@ -753,157 +747,36 @@ async fn events(switch: &mut Switch, before: &Sample) -> Vec<String> {
     Interval::between(before, &after, Wide::default()).events
 }
 
+/// Whichever way it jumps, also if nobody could look at what became of it.
 #[tokio::test]
 async fn a_clock_that_jumps_is_not_a_restart() {
-    for follows in [false, true] {
+    for (ahead, checked) in [(None, true), (Some(1800), true), (Some(200_000), false)] {
         let fake = FakeSwitch::start().await;
-        fake.state().uptime_follows_clock = follows;
+        if let Some(ahead) = ahead {
+            fake.state().set_clock(now() + ahead);
+        }
         let directory = tempfile::tempdir().unwrap();
         let mut switch = fake.client_in(directory.path());
         let store = Store::open(directory.path(), "switch").unwrap();
         remember(&mut switch, &store, 4000).await;
         let before = switch.sample().await.unwrap();
-        let done = set(&mut switch).await.unwrap();
-        let told = done.notes.iter().any(|note| note.contains("uptime"));
-        assert_eq!(told, follows, "{:?}", done.notes);
-        assert_eq!(events(&mut switch, &before).await, [""; 0]);
-        assert!(is_remembered(&mut switch).await);
-    }
-}
-
-/// A switch that is up for `uptime` seconds, and whose clock is ahead by `ahead` seconds.
-async fn fake_with_clock_ahead(uptime: u64, ahead: u64, follows: bool) -> FakeSwitch {
-    let fake = FakeSwitch::start().await;
-    let mut state = fake.state();
-    state.uptime_follows_clock = follows;
-    state.uptime_base = uptime;
-    state.set_clock(now() + ahead);
-    state.clock_moved = 0;
-    // So that the settings do not change.
-    state.set(PATH, "", "timezone_state", json!(1));
-    drop(state);
-    fake
-}
-
-/// Has everything that is remembered happen some time ago, as if that time had passed.
-fn pass(fake: &FakeSwitch, store: &Store, seconds: u64) {
-    fake.state().uptime_base += seconds;
-    let update = |memory: &mut trendnet_teg3102ws_config::store::Memory| {
-        memory.unsaved.as_mut().unwrap().unix_time -= seconds;
-        *memory.save_in_doubt.as_mut().unwrap() -= seconds;
-        if let Some(uptime) = &mut memory.uptime {
-            uptime.started -= seconds;
-        }
-    };
-    store.update(update).unwrap();
-}
-
-/// If the uptime goes along, the switch looks as if it had started after the change was made. It is 0 for a while if
-/// the clock goes back by more than that.
-#[tokio::test]
-async fn a_clock_that_goes_back_is_not_a_restart() {
-    for (ahead, follows) in [(1800, false), (1800, true), (9000, false), (9000, true)] {
-        let fake = fake_with_clock_ahead(5000, ahead, follows).await;
-        let directory = tempfile::tempdir().unwrap();
-        let mut switch = fake.client_in(directory.path());
-        let store = Store::open(directory.path(), "switch").unwrap();
-        remember(&mut switch, &store, 4000).await;
-        assert!(is_remembered(&mut switch).await);
-        let before = switch.sample().await.unwrap();
-        let done = set(&mut switch).await.unwrap();
-        let told = done.notes.iter().any(|note| note.contains("uptime"));
-        assert_eq!(told, follows, "{ahead}: {:?}", done.notes);
-        assert!(is_remembered(&mut switch).await, "{ahead} {follows}");
-        assert_eq!(events(&mut switch, &before).await, [""; 0]);
-        // Whatever the switch shows, the uptime is known.
-        for seconds in [0, 300, 3000, 4000] {
-            pass(&fake, &store, seconds);
-            assert!(is_remembered(&mut switch).await, "{ahead} {follows}");
-        }
-        let uptime = switch.system().await.unwrap().uptime_s.unwrap();
-        assert!(close(uptime, 5000 + 7300), "{ahead} {follows}: {uptime}");
-        // After a real restart, it is gone.
-        fake.state().power_cycle();
-        pass(&fake, &store, 1200);
-        assert!(!is_remembered(&mut switch).await, "{ahead} {follows}");
-        let uptime = switch.system().await.unwrap().uptime_s.unwrap();
-        assert!(close(uptime, 1200), "{ahead} {follows}: {uptime}");
-    }
-}
-
-/// An uptime that went along is the sum of what the clock did.
-#[tokio::test]
-async fn the_uptime_is_known_however_often_the_clock_is_set() {
-    let fake = fake_with_clock_ahead(5000, 1800, true).await;
-    let directory = tempfile::tempdir().unwrap();
-    let mut switch = fake.client_in(directory.path());
-    for time in [None, Some(1_500_000_000), Some(2_000_000_000), None] {
-        let target = time.map_or_else(Target::now, Target::at).unwrap();
-        let plan = switch.plan_clock(&target).await.unwrap();
-        let done = switch.set_clock(&plan, |_| {}).await.unwrap();
-        assert!(done.notes[0].contains("uptime"), "{:?}", done.notes);
-        let uptime = switch.system().await.unwrap().uptime_s.unwrap();
-        // The times are only known by the second.
-        assert!(uptime.abs_diff(5000) <= 12, "{time:?}: {uptime}");
-    }
-}
-
-/// Also if nobody could look at what became of it.
-#[tokio::test]
-async fn a_clock_that_goes_back_without_being_checked_is_not_a_restart() {
-    for follows in [false, true] {
-        let fake = fake_with_clock_ahead(5000, 1800, follows).await;
-        fake.state().ends_sessions_at_clock_jump = true;
-        let directory = tempfile::tempdir().unwrap();
-        let mut switch = fake.client_in(directory.path());
-        let store = Store::open(directory.path(), "switch").unwrap();
-        remember(&mut switch, &store, 4000).await;
-        fake.state().login_answers = vec![(500, None); 2].into();
-        let error = set(&mut switch).await.unwrap_err();
-        assert!(matches!(error, Error::NotChecked { .. }), "{error}");
-        let mut next = fake.client_in(directory.path());
-        assert!(is_remembered(&mut next).await, "{follows}");
-        let uptime = next.system().await.unwrap().uptime_s.unwrap();
-        assert!(close(uptime, 5000), "{follows}: {uptime}");
-    }
-}
-
-/// The uptime and the clock both tell of a restart then.
-#[tokio::test]
-async fn a_restart_is_not_taken_for_a_clock_that_goes_back() {
-    let fake = fake_with_clock_ahead(1000, 3600, true).await;
-    let error = set_while(&mut fake.client(), |_| fake.state().power_cycle())
-        .await
-        .unwrap_err();
-    assert!(error.reason().contains("restarted"), "{error}");
-}
-
-/// After a real restart, all of it is gone, whatever the clock was.
-#[tokio::test]
-async fn restarts_after_the_clock_was_set_are_noticed() {
-    for (follows, loses_clock) in [(false, false), (false, true), (true, true)] {
-        let fake = FakeSwitch::start().await;
-        {
+        if !checked {
             let mut state = fake.state();
-            state.uptime_follows_clock = follows;
-            state.loses_clock_at_restart = loses_clock;
+            state.ends_sessions_at_clock_jump = true;
+            state.login_answers = vec![(500, None); 2].into();
         }
-        let directory = tempfile::tempdir().unwrap();
-        let mut switch = fake.client_in(directory.path());
-        set(&mut switch).await.unwrap();
-        let before = switch.sample().await.unwrap();
+        let done = set(&mut switch).await;
+        assert_eq!(done.is_ok(), checked, "{done:?}");
+        let mut next = fake.client_in(directory.path());
+        assert!(is_remembered(&mut next).await, "{ahead:?}");
+        assert_eq!(events(&mut next, &before).await, [""; 0]);
+        // After a real restart, all of it is gone, and the clock is what it was when something was saved.
         fake.state().power_cycle();
-        let events = events(&mut switch, &before).await;
+        let events = events(&mut next, &before).await;
         assert!(events[0].contains("restarted"), "{events:?}");
-        let store = Store::open(directory.path(), "switch").unwrap();
-        store
-            .update(|memory| memory.unsaved.as_mut().unwrap().unix_time -= 120)
-            .unwrap();
-        assert_eq!(switch.unsaved().await.unwrap(), None);
-        // The clock is what it is.
-        let clock = switch.clock().await.unwrap();
-        assert_eq!(clock.is_set, !loses_clock);
-        assert_eq!(close(clock.unix_time, now()), !loses_clock);
+        assert!(!is_remembered(&mut next).await, "{ahead:?}");
+        let clock = next.clock().await.unwrap();
+        assert!(!clock.is_set && close(clock.unix_time, YEAR_2000 + 90_000));
     }
 }
 

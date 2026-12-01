@@ -156,15 +156,16 @@ impl Switch {
     /// # Errors
     ///
     /// When this is another switch than before, when it refuses, or when a change is being guarded or was not
-    /// finished. When the switch may have started with other firmware, and nobody looked whether all is good
-    /// ([`Error::FirmwareUnverified`]). When the flash did not change although there was something to save.
+    /// finished. When the switch may have started with other firmware, its settings are not what was saved before, and
+    /// nobody found all to be good ([`Error::FirmwareUnverified`]). When the flash did not change although there was
+    /// something to save.
     /// [`Error::NotChecked`] means that it may be saved.
     pub async fn save_to_flash(&mut self, compare: bool) -> Result<Saved> {
         self.save(compare, false).await
     }
 
-    /// The same, also if nobody looked whether all is good after a start with other firmware. The settings may be what is
-    /// left of the ones that were saved.
+    /// The same, also if settings may have got lost in a start with other firmware. Both partitions use the same ones, and
+    /// what is saved is what they are compared with.
     ///
     /// # Errors
     ///
@@ -178,11 +179,17 @@ impl Switch {
         let _lock = self.begin_writing().await?;
         self.refuse_unfinished().await?;
         self.refuse_busy().await?;
-        if !unverified {
-            self.refuse_unverified().await?;
-        }
         let memory = self.memory().await?;
         let snapshot = self.snapshot().await?;
+        let is_lost = |saved: &Snapshot| saved.is_lost(&snapshot, memory.unsaved.as_ref());
+        if !unverified
+            && memory.saved.as_deref().is_none_or(is_lost)
+            && self.is_unverified().await?
+        {
+            return Err(Error::FirmwareUnverified {
+                switch: self.key().to_owned(),
+            });
+        }
         let differences = memory.saved.map(|saved| saved.compare(&snapshot));
         let before = match compare {
             true => Some(self.backup().await?),
@@ -318,16 +325,5 @@ mod tests {
         assert!(!restarted_since(1000, 2000, 950));
         assert!(restarted_since(1000, 2000, 900));
         assert!(restarted_since(1000, 2000, 0));
-    }
-
-    /// If the uptime goes along with a clock that was set, it is 26 years.
-    #[test]
-    fn a_clock_that_jumped_is_not_a_restart() {
-        let (then, now) = (1_795_000_000, 1_795_000_100);
-        let years = now - 946_684_800;
-        assert!(!restarted_since(then, now, years));
-        assert!(!restarted_since(then, now, u64::MAX));
-        // A restart after that is one.
-        assert!(restarted_since(then, now, 10));
     }
 }

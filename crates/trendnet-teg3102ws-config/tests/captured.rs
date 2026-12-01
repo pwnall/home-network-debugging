@@ -158,7 +158,6 @@ async fn the_status_is_understood() {
         assert!(system.mac.is_some(), "{switch}");
         assert!(system.uptime_s.is_some(), "{switch}");
         // Restarts are noticed by it.
-        assert!(system.own_start.is_some(), "{switch}");
         let fiber = [PortId::Physical(9), PortId::Physical(10)];
         assert_eq!(system.fiber_ports(), fiber, "{switch}");
         let load = Load::parse(value(&answers, Area::Load).unwrap());

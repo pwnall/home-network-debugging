@@ -361,6 +361,8 @@ pub struct Switch {
     pub(crate) presences: BTreeMap<PortId, Presence>,
     /// Whether the switch may still make a change that it did not say that it finished.
     pub(crate) job_open: bool,
+    /// Why something that was seen could not be remembered.
+    pub(crate) not_stored: Option<String>,
 }
 
 impl fmt::Debug for Switch {
@@ -569,6 +571,7 @@ impl Switch {
             default_password: None,
             presences: BTreeMap::new(),
             job_open: false,
+            not_stored: None,
         })
     }
 
@@ -1466,7 +1469,7 @@ fn http_client(route: &Route, connect: Duration, answer: Duration) -> Result<req
 }
 
 /// Error codes of `GET`s which mean that there is nothing to read, as opposed to something being wrong.
-pub(crate) fn means_unavailable(code: i64) -> bool {
+fn means_unavailable(code: i64) -> bool {
     matches!(code, -1 | 1 | 2711..=2715 | 6000..=6004 | 6100)
 }
 

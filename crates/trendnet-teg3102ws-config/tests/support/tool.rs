@@ -3,10 +3,12 @@
 //! It runs in a directory of its own, with its own configuration and memory, so that no test can find the real ones.
 //! `--fake` makes it refuse addresses that are not this computer's.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
+use std::sync::Mutex;
 
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
@@ -70,7 +72,11 @@ impl Tool {
     }
 
     pub async fn run(&self, args: &[impl AsRef<OsStr>]) -> Output {
-        self.command(args).output().await.unwrap()
+        let output = self.command(args).output().await.unwrap();
+        for said in [&output.stdout, &output.stderr] {
+            check_commands(&String::from_utf8_lossy(said));
+        }
+        output
     }
 
     /// Runs a command that has to succeed. Returns its output.
@@ -100,6 +106,38 @@ impl Tool {
         let _ = stdin.write_all(input.as_bytes()).await;
         drop(stdin);
         child.wait_with_output().await.unwrap()
+    }
+}
+
+/// The commands in a text.
+pub fn commands(text: &str) -> Vec<&str> {
+    let quoted = text.split('`').skip(1).step_by(2);
+    quoted.filter(|part| part.contains(" -s ")).collect()
+}
+
+/// Makes sure that the commands in a text can be copied as they are: they are complete, and do what they are for. Not for
+/// tests that lock files themselves, as a program that starts has them as well for a moment.
+fn check_commands(text: &str) {
+    static CHECKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    for command in commands(text) {
+        if !CHECKED.lock().unwrap().insert(command.to_owned()) {
+            continue;
+        }
+        let starts = |words: &[&str]| words.iter().any(|word| command.starts_with(word));
+        let installs = starts(&["firmware install", "firmware activate", "firmware trust"]);
+        let changes = installs || starts(&["restart", "flash save", "settings restore"]);
+        assert!(!changes || command.contains(" --yes"), "{command}: {text}");
+        assert!(
+            !installs || command.contains(" --i-know"),
+            "{command}: {text}"
+        );
+        // Without a configuration, it fails as soon as it is understood.
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_trendnet-teg3102ws-config"))
+            .args(["--fake", "--config", "/nonexistent/network.json"])
+            .args(command.split(' '))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
     }
 }
 

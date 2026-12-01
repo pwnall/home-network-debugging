@@ -9,7 +9,6 @@ use std::time::Duration;
 use serde_json::json;
 use support::{FakeSwitch, State, nest_mac};
 use tokio::net::TcpListener;
-use trendnet_teg3102ws_config::clock::Target;
 use trendnet_teg3102ws_config::guard::{ConnectionCheck, UndoReason};
 use trendnet_teg3102ws_config::{
     Aftermath, Change, Consent, Error, Guard, Guarded, Plan, Store, Switch, Timing,
@@ -493,31 +492,6 @@ async fn a_few_errors_again_and_again_undo_a_change() {
     })
     .await;
     assert!(why.contains("port 1 had"), "{why}");
-}
-
-/// A cable that was as bad before. If the uptime goes along with the clock, it does not tell how long.
-#[tokio::test]
-async fn usual_errors_stay_usual_after_the_clock_was_set() {
-    let fake = FakeSwitch::start().await;
-    {
-        let mut state = fake.state();
-        state.uptime_follows_clock = true;
-        state.uptime_base = 1000;
-        state.errors.insert(1, 1_000_000);
-        state.errors_per_look.insert(1, 10);
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let (_listener, address) = listener().await;
-    let mut switch = fake.client_in(directory.path());
-    let clock = switch.plan_clock(&Target::now().unwrap()).await.unwrap();
-    let done = switch.set_clock(&clock, |_| {}).await.unwrap();
-    assert!(done.notes[0].contains("uptime"), "{:?}", done.notes);
-    let plan = plan(&mut switch, "igmp", "enable=on").await;
-    let result = switch
-        .apply_guarded(&plan, &guard(address, SHORT, LONG), pending(), |_| {})
-        .await
-        .unwrap();
-    assert!(matches!(result, Guarded::Kept(..)), "{result:?}");
 }
 
 /// Harm that is never there for as long as the grace.

@@ -6,13 +6,11 @@
 //!   (SNTP) need a router and name servers, which the switches of this project do not have.
 //! * It is in the area `time`, as `manualTime`. The web page sets it together with the zone, with the request that
 //!   this library sends as well. It leaves out the values for time servers and daylight saving time.
-//! * When the switch restarts, a clock that was set goes back to when the settings were last saved to flash, as far as
-//!   was seen.
+//! * At each start, it goes back to when the settings were last saved to flash.
+//! * The uptime does not go along when it is set.
 //! * Tokens of sessions are JSON Web Tokens, which expire at a time. So a clock that jumps may end all sessions at
 //!   once. Reading back logs in again then. A login that is not taken at that moment is tried again later, and is not
 //!   taken for a wrong password.
-//! * It is not known whether the uptime goes along with the clock. If it does, a clock that is set back looks like a
-//!   restart. [`Switch::set_clock`] finds out, says so, and remembers by how much.
 //!
 //! The switch says success about things that it ignores. So the clock has to be close to what it was set to, and it has
 //! to have jumped. That also tells a small correction from none.
@@ -32,8 +30,7 @@ use crate::client::{Identity, Switch};
 use crate::error::{Aftermath, Error, Result};
 use crate::json::{Lenient, one_line};
 use crate::settings::{AreaSettings, Diff, Key, READ_BACKS};
-use crate::status::{CLOCK_IS_SET, SystemInfo};
-use crate::store::{MovedUptime, UPTIME_TOLERANCE};
+use crate::status::CLOCK_IS_SET;
 
 /// 1 January 2000, 2026 and 2036. The web page offers the years from 2000 to 2035.
 const YEAR_2000: u64 = 946_684_800;
@@ -456,71 +453,6 @@ pub struct ClockSet {
     pub notes: Vec<String>,
 }
 
-/// The uptime before the clock is set.
-#[derive(Debug, Clone, Copy)]
-struct OldUptime {
-    /// What the switch shows.
-    shown: u64,
-    at: Instant,
-    /// By how many seconds the clock has to jump.
-    jump: i64,
-    /// What the uptime is if it goes along.
-    along: MovedUptime,
-}
-
-/// What became of the uptime when the clock was set.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Uptime {
-    /// It went on, or is not known.
-    GoesOn,
-    /// It went along with the clock.
-    WentAlong,
-    /// The same for a clock that went back by more than the switch was up. The uptime does not get less than 0.
-    StartsOver,
-    /// It started over, and not because of the clock.
-    Restarted,
-}
-
-impl Uptime {
-    /// `usual` is what it is if the clock has nothing to do with it, and `along` if it goes along. `is_set` is whether
-    /// the clock is as it was set.
-    ///
-    /// An uptime that starts over looks like a restart. But a clock that got lost in a restart is not as it was set.
-    /// For one that does not get lost, the next look at the uptime tells.
-    fn judge(now: u64, usual: u64, along: u64, is_set: bool) -> Self {
-        if now.abs_diff(usual) <= UPTIME_TOLERANCE {
-            Self::GoesOn
-        } else if is_set && now.abs_diff(along) <= UPTIME_TOLERANCE {
-            if along <= UPTIME_TOLERANCE {
-                Self::StartsOver
-            } else {
-                Self::WentAlong
-            }
-        } else if now < usual {
-            Self::Restarted
-        } else {
-            // Odd, and not a restart in any case.
-            Self::GoesOn
-        }
-    }
-
-    /// What a person should know about a clock that jumped by so many seconds.
-    fn note(self, jump: i64) -> Option<String> {
-        match self {
-            Self::GoesOn | Self::Restarted => None,
-            Self::WentAlong => Some(format!(
-                "the switch's uptime went along with its clock, by {jump} seconds. What it shows is not the time since \
-                 the last restart any more"
-            )),
-            Self::StartsOver => Some(format!(
-                "the switch's uptime starts over, as its clock went back by {} seconds, and it was not up for longer. \
-                 A restart looks the same. After one, what was not saved to flash is lost",
-                jump.unsigned_abs()
-            )),
-        }
-    }
-}
-
 fn aftermath(left: Vec<Diff>) -> Aftermath {
     if left.is_empty() {
         Aftermath::Unchanged
@@ -565,8 +497,6 @@ impl Switch {
     ) -> Result<ClockSet> {
         let _lock = self.begin_writing().await?;
         self.check_still(plan.switch.mac).await?;
-        // This also forgets what was lost in a restart. If the uptime goes along with the clock, it cannot be told
-        // later that there was one.
         self.refuse_unfinished().await?;
         let before = self.look_at_clock().await?;
         let diffs = before.left_since(&plan.before);
@@ -586,7 +516,7 @@ impl Switch {
             return Ok(set);
         }
         let logins = self.logins();
-        let old_uptime = self.uptime_before(-before.off(target)).await?;
+        let uptime = self.system().await?.uptime_s;
         // So that a login, if one is needed, does not come between taking the time and sending it.
         self.check_still(plan.switch.mac).await?;
         progress("setting the clock");
@@ -604,24 +534,25 @@ impl Switch {
             .await
         {
             Ok(after) => after,
-            Err(error) => return Err(self.clock_not_checked(plan, old_uptime, failure, error)),
+            Err(error) => return Err(self.clock_not_checked(plan, failure, error)),
         };
-        let uptime = match self.uptime_after(old_uptime, after.is_at(target)).await {
-            Ok(uptime) => uptime,
+        let restarted = match self.system().await {
+            Ok(system) => {
+                let mut both = uptime.zip(system.uptime_s).into_iter();
+                both.any(|(before, now)| now < before)
+            }
             Err(error) => {
                 let note = format!("the uptime could not be read again: {}", error.chain());
                 set.notes.push(note);
-                Uptime::GoesOn
+                false
             }
         };
-        // Whatever is different now, and also if that is an error.
+        // Whatever is different now, and also if that is an error. After a restart, it is what is in the flash.
         let changed = before.settings.diff(&after.settings);
-        if let Err(error) = self.remember_clock(&changed, uptime, old_uptime) {
+        if !restarted && let Err(error) = self.remember_clock(&changed) {
             set.notes.push(error.chain());
         }
-        check_after(&before, &after, target, uptime, failure, &mut set)?;
-        set.notes
-            .extend(old_uptime.and_then(|old| uptime.note(old.jump)));
+        check_after(&before, &after, target, restarted, failure, &mut set)?;
         if self.logins() > logins {
             set.notes
                 .push("the session ended, and there was another login".to_owned());
@@ -697,17 +628,9 @@ impl Switch {
     }
 
     /// What to say when the clock could not be read again.
-    fn clock_not_checked(
-        &self,
-        plan: &ClockPlan,
-        old: Option<OldUptime>,
-        failure: Option<Error>,
-        error: Error,
-    ) -> Error {
-        // It may well have changed. Not being able to remember that is not worse than that. An uptime that is
-        // remembered to have gone along only counts if it is what the switch shows.
-        self.remember_clock(&plan.diffs, Uptime::WentAlong, old)
-            .ok();
+    fn clock_not_checked(&self, plan: &ClockPlan, failure: Option<Error>, error: Error) -> Error {
+        // It may well have changed. Not being able to remember that is not worse than that.
+        self.remember_clock(&plan.diffs).ok();
         match failure {
             Some(failure @ (Error::Api { .. } | Error::Forbidden { .. })) => {
                 rejected(failure, Aftermath::Unknown(error.chain()))
@@ -721,64 +644,12 @@ impl Switch {
         }
     }
 
-    /// Remembers what is not in the flash, and what became of the uptime.
-    fn remember_clock(&self, diffs: &[Diff], uptime: Uptime, old: Option<OldUptime>) -> Result<()> {
-        if uptime == Uptime::Restarted {
-            // What is running now is what is in the flash.
+    /// Remembers what is not in the flash.
+    fn remember_clock(&self, diffs: &[Diff]) -> Result<()> {
+        if diffs.is_empty() {
             return Ok(());
         }
-        if !diffs.is_empty() {
-            self.note_unsaved(|unsaved| diffs.iter().for_each(|diff| unsaved.add(diff)))?;
-        }
-        let old = old.filter(|_| matches!(uptime, Uptime::WentAlong | Uptime::StartsOver));
-        match (self.store(), old) {
-            (Some(store), Some(old)) => store.update(|memory| memory.uptime = Some(old.along)),
-            _ => Ok(()),
-        }
-    }
-
-    /// The uptime as the switch shows it. [`Switch::system`] has the real one.
-    async fn shown_uptime(&mut self) -> Result<Option<u64>> {
-        Ok(SystemInfo::parse(&self.read_value(Area::Status).await?).uptime_s)
-    }
-
-    /// The uptime before the clock is set, so that it jumps by so many seconds. `None` if the switch does not tell.
-    async fn uptime_before(&mut self, jump: f64) -> Result<Option<OldUptime>> {
-        let jump = jump.round() as i64;
-        Ok(self.shown_uptime().await?.map(|shown| OldUptime {
-            shown,
-            at: Instant::now(),
-            jump,
-            along: self.known_uptime(shown).and_by(jump),
-        }))
-    }
-
-    /// What became of it. `is_set` is whether the clock is as it was set.
-    async fn uptime_after(&mut self, old: Option<OldUptime>, is_set: bool) -> Result<Uptime> {
-        let (Some(old), Some(now)) = (old, self.shown_uptime().await?) else {
-            return Ok(Uptime::GoesOn);
-        };
-        let usual = old.shown.saturating_add(old.at.elapsed().as_secs());
-        let along = old.along.shown(crate::unix_time());
-        Ok(Uptime::judge(now, usual, along, is_set))
-    }
-
-    /// What is known about an uptime that the switch shows.
-    fn known_uptime(&self, shown: u64) -> MovedUptime {
-        let now = crate::unix_time();
-        let remembered = self.store().and_then(|store| store.load().ok()?.uptime);
-        remembered
-            .filter(|moved| moved.real(shown, now).is_some())
-            .unwrap_or(MovedUptime {
-                started: now.saturating_sub(shown),
-                moved: 0,
-            })
-    }
-
-    /// The seconds since the last restart, from an uptime that the switch shows.
-    pub(crate) fn real_uptime(&self, shown: u64) -> u64 {
-        let known = self.known_uptime(shown);
-        known.real(shown, crate::unix_time()).unwrap_or(shown)
+        self.note_unsaved(|unsaved| diffs.iter().for_each(|diff| unsaved.add(diff)))
     }
 }
 
@@ -804,12 +675,12 @@ fn check_after(
     before: &Reading,
     after: &Reading,
     target: &Target,
-    uptime: Uptime,
+    restarted: bool,
     failure: Option<Error>,
     set: &mut ClockSet,
 ) -> Result<()> {
     let outcome = || aftermath(after.left_since(before));
-    if uptime == Uptime::Restarted {
+    if restarted {
         return Err(Error::Harm {
             what:
                 "the switch restarted while its clock was set. What was not saved to flash is lost"
@@ -1141,35 +1012,5 @@ mod tests {
 
         let ahead = plan(area("2030-01-01T00:00:00+00:00", "+00:00"));
         assert!(ahead.notes[1].contains("goes back"), "{:?}", ahead.notes);
-    }
-
-    #[test]
-    fn a_clock_that_jumps_is_not_a_restart() {
-        let years = YEAR_2026 - YEAR_2000;
-        let judge = |now, usual, along| Uptime::judge(now, usual, along, true);
-        assert_eq!(judge(1002, 1002, years + 1002), Uptime::GoesOn);
-        assert_eq!(judge(1040, 1002, years + 1002), Uptime::GoesOn);
-        assert_eq!(judge(years + 1001, 1002, years + 1002), Uptime::WentAlong);
-        // Back again.
-        assert_eq!(judge(1002, years + 1002, 1002), Uptime::WentAlong);
-        assert_eq!(judge(5, 1060, years + 1060), Uptime::Restarted);
-        assert_eq!(judge(5, 100_060, 96_460), Uptime::Restarted);
-        assert_eq!(judge(9000, 1002, years + 1002), Uptime::GoesOn);
-        assert!(Uptime::GoesOn.note(5).is_none());
-        let note = Uptime::WentAlong.note(-5).unwrap();
-        assert!(note.contains("by -5 seconds"), "{note}");
-    }
-
-    /// It does not get less than 0.
-    #[test]
-    fn an_uptime_that_starts_over_with_the_clock_is_not_a_restart() {
-        let judge = |now, is_set| Uptime::judge(now, 1002, 0, is_set);
-        assert_eq!(judge(0, true), Uptime::StartsOver);
-        assert_eq!(judge(1002, true), Uptime::GoesOn);
-        // The clock was lost, and the uptime started over for the same reason.
-        assert_eq!(judge(0, false), Uptime::Restarted);
-        assert_eq!(judge(400, true), Uptime::Restarted);
-        let note = judge(0, true).note(-3600).unwrap();
-        assert!(note.contains("went back by 3600 seconds"), "{note}");
     }
 }

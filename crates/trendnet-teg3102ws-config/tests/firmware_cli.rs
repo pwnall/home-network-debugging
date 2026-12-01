@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use support::firmware::{Ends, Shown, make_older};
 use support::made_up::{Firmware, Member, sha1};
-use support::tool::{Tool, signal};
+use support::tool::{Tool, commands, signal};
 use support::{
     CHECK_CODE, COMMUNITY, FakeSwitch, OTHER_SWITCH_MAC, PASSWORD, SERIAL, SWITCH_MAC, State,
 };
@@ -188,7 +188,12 @@ fn succeeded(output: &Output) -> String {
 
 #[track_caller]
 fn failed(output: &Output) -> String {
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    failed_with(output, 1)
+}
+
+#[track_caller]
+fn failed_with(output: &Output, code: i32) -> String {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
     text(output)
 }
 
@@ -393,6 +398,123 @@ async fn commands_to_go_on_with_name_the_switch() {
     }
 }
 
+/// All other tests look whether what they print can be copied. Here, it is done.
+#[tokio::test]
+async fn commands_that_are_copied_do_what_is_meant() {
+    let mut bench = Bench::new().await;
+    let tool = &bench.tool;
+    bench.firmware = Firmware::version("1.00.16");
+    bench.file = bench.write("fw.zip", &bench.firmware);
+    succeeded(&bench.install(&["--same-version"]).await);
+    succeeded(&bench.activate("2").await);
+    tool.ok(&["restart", "--yes"]).await;
+    bench.let_pass("switch", 3600);
+    let said = tool.ok(&["-s", "switch", "firmware", "verify"]).await;
+    let line = said.lines().find(|line| line.contains("For certainty"));
+    let commands = commands(line.unwrap());
+    assert_eq!(commands.len(), 2, "{said}");
+    for command in commands {
+        let args: Vec<_> = command.split(' ').collect();
+        tool.ok(&args).await;
+    }
+    let state = tool.fake.state();
+    assert_eq!((state.firmware.active, state.firmware.running), (1, 1));
+}
+
+/// It is printed right below what is wrong, so that somebody in trouble copies it.
+#[tokio::test]
+async fn what_never_started_is_not_called_the_way_back() {
+    let bench = Bench::new().await;
+    let tool = &bench.tool;
+    let verify = ["-s", "switch", "firmware", "verify"];
+    for installed in [false, true] {
+        if installed {
+            succeeded(&bench.install(&[]).await);
+            tool.ok(&["restart", "--yes"]).await;
+            bench.let_pass("switch", 3600);
+        }
+        let contact = |contact: &str| {
+            let mut state = tool.fake.state();
+            state.set("/system/settings", "", "systemContact", json!(contact));
+        };
+        contact("x");
+        let said = failed(&tool.run(&verify).await);
+        assert!(!said.contains("way back:"), "{said}");
+        assert!(said.contains("2 was never seen to start"), "{said}");
+        contact("Default Contact");
+    }
+    // Nor is another one than before for somebody who chose what was chosen.
+    let said = succeeded(&bench.activate("1").await);
+    assert!(
+        said.contains("already") && !said.contains("activate 2"),
+        "{said}"
+    );
+}
+
+/// What was written waits for a good moment to be started.
+#[tokio::test]
+async fn settings_can_be_saved_after_a_power_cut_before_the_first_start() {
+    let bench = Bench::new().await;
+    let tool = &bench.tool;
+    succeeded(&bench.install(&[]).await);
+    bench.let_pass("switch", 20 * 86400);
+    tool.fake.state().power_cycle();
+    bench.let_pass("switch", 3 * 3600);
+    tool.ok(&["set", "system", "systemContact=mine", "--yes"])
+        .await;
+    let verify = ["-s", "switch", "firmware", "verify"];
+    let said = failed(&tool.run(&verify).await);
+    let save = commands(&said)
+        .into_iter()
+        .find(|command| command.starts_with("flash save"));
+    let save: Vec<_> = save.unwrap().split(' ').collect();
+    tool.ok(&save).await;
+    tool.ok(&verify).await;
+    tool.ok(&["restart", "--yes"]).await;
+    let contact = tool
+        .fake
+        .state()
+        .get("/system/settings", "", "systemContact");
+    assert_eq!(contact, "mine");
+}
+
+/// As with a full disk. Nothing has to be remembered for these.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_memory_that_cannot_be_written_stops_nothing_that_needs_none() {
+    use std::os::unix::fs::PermissionsExt;
+    let bench = Bench::new().await;
+    let tool = &bench.tool;
+    tool.ok(&["health"]).await;
+    bench.let_pass("switch", 3600);
+    let allow = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        let directory = tool.path("state/trendnet-teg3102ws-config");
+        std::fs::set_permissions(directory, mode).unwrap();
+    };
+    allow(0o500);
+    let health = tool.run(&["health"]).await;
+    let mut outputs = Vec::new();
+    for args in [
+        &["clear-counters", "1", "--yes"][..],
+        &["flash", "save", "--yes"],
+        &["-s", "switch", "restart", "--yes"],
+        &["health"],
+    ] {
+        outputs.push((args, tool.run(args).await));
+    }
+    let chosen = bench.activate("2").await;
+    allow(0o700);
+    let said = failed_with(&health, 3);
+    assert_eq!(said.matches("PROBLEM").count(), 1, "{said}");
+    for (args, output) in outputs {
+        let health = args == ["health"];
+        assert!(output.status.success() || health, "{args:?}: {output:?}");
+    }
+    let said = failed(&chosen);
+    assert!(said.contains("cannot use the file"), "{said}");
+}
+
 /// Not with one of the two, either.
 #[tokio::test]
 async fn nothing_is_written_without_consent() {
@@ -461,7 +583,8 @@ async fn firmware_is_installed_started_and_taken_back() {
         "uploading",
         "WRITING PARTITION 2",
         "SIGTERM",
-        "the switch says: Upgrade Finish",
+        "the switch says: Image Writing, not finished",
+        "the switch says: None, finished",
         "firmware activate 2 --yes --i-know",
     ] {
         assert!(said.contains(text), "{text}: {said}");
@@ -471,7 +594,7 @@ async fn firmware_is_installed_started_and_taken_back() {
         "wrote version 1.00.17 to partition 2. the switch says that it was written",
         "cannot be told which partition runs: partition 2 was written",
         "An installation is not possible now",
-        "Upgrade Finish",
+        "writing: the switch says \"None, finished\"",
     ] {
         assert!(said.contains(text), "{text}: {said}");
     }
@@ -601,8 +724,8 @@ async fn a_trial_that_leaves_something_fails_the_command() {
     assert!(said.contains("`firmware watch -s switch`"), "{said}");
 }
 
-/// Both switches as they are now: the same version in both partitions, a clock that somebody set and saved, and a tool
-/// that never restarted them. In the order of the README, with days in between.
+/// Two switches with the same version in both partitions, a clock that somebody set, and a tool that never restarted them.
+/// In the order of the README, with days in between.
 #[tokio::test]
 async fn the_documented_order_can_be_followed_to_its_end() {
     let mut bench = Bench {
@@ -626,16 +749,6 @@ async fn the_documented_order_can_be_followed_to_its_end() {
             let args = bench.with_file(&["-s", key, "firmware", "install"], more);
             args.into_iter().map(str::to_owned).collect()
         };
-        // The clock is behind after a restart, and somebody sets it.
-        let after_restart = async || {
-            {
-                let mut state = bench.switch(key).state();
-                let clock = state.clock();
-                state.set_clock(clock - 76);
-            }
-            bench.let_pass(key, 60);
-            tool.ok(&on(&["clock", "set", "--yes"])).await;
-        };
         tool.ok(&on(&["flash", "save", "--yes", "--compare"])).await;
         let settings = tool.path(&format!("before-{key}.json"));
         tool.ok(&["-s", key, "settings", "save", settings.to_str().unwrap()])
@@ -648,7 +761,6 @@ async fn the_documented_order_can_be_followed_to_its_end() {
         );
         failed(&tool.run(&install(&["--dry-run"])).await);
         tool.ok(&on(&["restart", "--yes"])).await;
-        after_restart().await;
         bench.let_all_pass(3600);
         tool.ok(&on(&["firmware", "verify"])).await;
         let said = tool.ok(&install(&["--dry-run"])).await;
@@ -664,7 +776,6 @@ async fn the_documented_order_can_be_followed_to_its_end() {
             .await;
         tool.ok(&on(&["flash", "status"])).await;
         tool.ok(&on(&["restart", "--yes"])).await;
-        after_restart().await;
         let said = tool.ok(&on(&["firmware", "verify"])).await;
         assert!(said.contains("All is good"), "{said}");
         tool.ok(&on(&["flash", "save", "--yes"])).await;
@@ -696,7 +807,7 @@ async fn the_documented_order_can_be_followed_to_its_end() {
     }
 }
 
-/// The steps with which all of this could be tried on a real switch, with the version that it runs.
+/// The steps with which all of this was tried on a real switch, with the version that it runs.
 #[tokio::test]
 async fn the_documented_trials_can_be_made() {
     let mut bench = Bench::new().await;
@@ -731,11 +842,7 @@ async fn the_documented_trials_can_be_made() {
 async fn somebody_can_say_what_starts() {
     let bench = Bench::new().await;
     let tool = &bench.tool;
-    {
-        let mut state = tool.fake.state();
-        state.firmware.finish = true;
-        state.firmware.status = "Upgrade Finish".to_owned();
-    }
+    tool.fake.state().firmware.finish = true;
     let trust = ["firmware", "trust", "1"];
     // Not before it restarted, which can be because of that.
     let said = failed(&tool.run(&[&trust[..], &["--dry-run"]].concat()).await);
@@ -822,12 +929,63 @@ async fn danger_is_told_first() {
             "Restart it first",
             "Restart the switch",
             "way back:",
+            "Restarting",
         ] {
             assert!(!said.contains(advice), "{advice}: {said}");
         }
     }
     let is_risky = |line: &String| line.contains("system/reboot") || line.contains("cablediag");
     assert!(!bench.sent().iter().any(is_risky));
+}
+
+/// With what helps, as it can be copied.
+#[tokio::test]
+async fn a_damaged_memory_is_told_once() {
+    let bench = Bench::new().await;
+    let tool = &bench.tool;
+    let path = bench.store("switch").firmware_path(bench.mac("switch"));
+    std::fs::write(&path, "{").unwrap();
+    for args in [
+        &["firmware", "status"][..],
+        &["-s", "switch", "firmware", "verify"],
+        &["health"],
+        &["status"],
+    ] {
+        let said = text(&tool.run(args).await);
+        assert_eq!(said.matches("is damaged").count(), 1, "{args:?}: {said}");
+        let command = "`firmware trust 1 --yes --i-know -s switch`, or 2";
+        assert!(said.contains(command), "{args:?}: {said}");
+    }
+    tool.ok(&[&["firmware", "trust", "1"][..], &CONSENT, &ON_SWITCH].concat())
+        .await;
+    tool.ok(&["firmware", "status"]).await;
+}
+
+/// Somebody chose it on the web page, or the switch could not start from it.
+#[tokio::test]
+async fn both_ways_on_are_told_if_another_version_runs_than_the_active_one() {
+    for activates in [false, true] {
+        let bench = Bench::new().await;
+        let tool = &bench.tool;
+        succeeded(&bench.install(&[]).await);
+        tool.ok(&["restart", "--yes"]).await;
+        tool.fake.state().firmware.active = 2;
+        let said = tool.ok(&["firmware", "status"]).await;
+        let line = said.lines().find(|line| line.contains("cannot be told"));
+        let commands = commands(line.unwrap());
+        let [activate, restart] = commands[..] else {
+            panic!("{said}");
+        };
+        assert_eq!(restart, "restart --yes -s switch");
+        assert_eq!(activate, "firmware activate 1 --yes --i-know -s switch");
+        if activates {
+            tool.ok(&activate.split(' ').collect::<Vec<_>>()).await;
+        }
+        tool.ok(&restart.split(' ').collect::<Vec<_>>()).await;
+        tool.ok(&["-s", "switch", "firmware", "verify"]).await;
+        let running = tool.fake.state().firmware.running;
+        assert_eq!(running, if activates { 1 } else { 2 });
+    }
 }
 
 /// Which switch is meant only has to be said then.
@@ -1111,7 +1269,7 @@ async fn others_do_not_restart_a_switch_that_says_that_it_writes() {
             received.any(|request| request.path.ends_with("upgrade_status"))
         })
         .await;
-    tool.fake.state().firmware.status = "Upgrade Finish".to_owned();
+    tool.fake.state().firmware.status = "None".to_owned();
     let said = failed(&child.wait_with_output().await.unwrap());
     assert!(
         said.contains("is writing firmware: Image Writing"),
@@ -1416,11 +1574,12 @@ async fn lost_settings_do_not_become_the_saved_ones() {
     tool.ok(&["restart", "--yes"]).await;
     let verify = ["-s", "switch", "firmware", "verify"];
     let said = failed(&tool.run(&verify).await);
-    assert!(said.contains("`settings restore FILE -s switch`"), "{said}");
+    let restore = "`settings restore FILE --yes -s switch`";
+    assert!(said.contains(restore), "{said}");
     let saves = tool.fake.state().saves;
     let said = failed(&tool.run(&["flash", "save", "--yes", "--compare"]).await);
     assert!(
-        said.contains("`flash save --unverified -s switch`"),
+        said.contains("`flash save --yes --unverified -s switch`"),
         "{said}"
     );
     assert_eq!(tool.fake.state().saves, saves);
@@ -1430,7 +1589,7 @@ async fn lost_settings_do_not_become_the_saved_ones() {
         .await;
     let said = failed(&tool.run(&verify).await);
     assert!(said.contains("not saved to flash"), "{said}");
-    tool.ok(&["flash", "save", "--yes", "--unverified"]).await;
+    tool.ok(&["flash", "save", "--yes"]).await;
     tool.ok(&verify).await;
     tool.fake.state().power_cycle();
     tool.ok(&verify).await;

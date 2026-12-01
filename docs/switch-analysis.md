@@ -13,8 +13,9 @@ Where a statement is from is marked like this:
 - *(measured)*: seen on the real switches, in November 2026 unless noted.
 - *(page)*: from the code of the web page, which is for a whole family of products. What it sends is strong evidence.
   What it expects to get can differ on this model.
-- *(firmware)*: from reading TRENDnet's file with version 1.00.16: its format, its scripts, and the texts in its programs.
-  Nothing of it was run. What a text stands for, and when it is reached, is a conclusion.
+- *(firmware)*: from reading TRENDnet's file with version 1.00.16: its format, its scripts, the texts in its programs, and
+  some of the machine code of its main program. Nothing of it was run. What a text stands for, and when it is reached, is a
+  conclusion.
 - *(guess)*: none of these.
 
 ## The API
@@ -128,12 +129,12 @@ How long jobs can take is not known.
 - The page does not save the first change to flash. A power cycle may bring the default password back.
 
 ### Clock
-- A clock that nobody set began at 1 January 2000, some time ago *(measured)*. It seems to be stored when the settings are
-  saved to flash, and goes on from there after a restart: two restarts of the same switch, 13 seconds and 4 hours after the
-  same save, both came back at the time of that save *(measured)*. When a switch crashed, its clock came back about 45 hours
-  behind, probably for the same reason. So the uptime can be less than the clock has counted, and the clock is wrong after
-  each restart. The time servers (SNTP) need a router and name servers, which the switches do not have. `clock set` of the
-  tool sets the clock.
+- A clock that nobody set began at 1 January 2000, some time ago *(measured)*. At each start, it goes back to the time
+  when the settings were last saved to flash *(measured: after six restarts in seven hours, all after the same save,
+  the time of the start by that clock was the same within 3 seconds)*. When a switch crashed, its clock came back
+  about 45 hours behind, probably for the same reason. So the clock is wrong after each restart, and does not tell
+  starts apart. The time servers (SNTP) need a router and name servers, which the switches do not have. `clock set` of
+  the tool sets the clock.
 - `GET /api/system/settings/time` has it in `manualTime`, as in `2026-11-30T12:00:00+00:00`, and it runs *(measured)*.
   The end is the zone, `sntpTimeZone`. The rest is settings: time servers, daylight saving time, and how the page shows
   the zone.
@@ -146,8 +147,10 @@ How long jobs can take is not known.
   port that reads as 0 is shown as 123.
 - The log has seconds since 1970, and the page adds the zone to them *(page)*. So they are in UTC.
 - A jump by 26 years did nothing to the session, nor to `upTime` *(measured, both switches)*. `timezone_state` went from 0
-  to 1. Nothing else changed.
-- Power cycles were not tried.
+  to 1. Nothing else changed. So an uptime that is less than before is a restart.
+- A restart takes 82 seconds until the switch answers, up for 25 to 29 seconds then: the kernel starts 57 seconds after the
+  request. Traffic through the switch stopped for 75 seconds *(measured: the second switch, six times)*. Power cycles were
+  not tried.
 - Code 1823 to 1828 and 1842 are about the time, and 1818 to 1822 and 1839 about the zone *(page)*.
 
 ### Address
@@ -159,8 +162,11 @@ How long jobs can take is not known.
 
 ## Firmware
 
-Nothing of this was tried on a switch, other than reading what it shows. `firmware` of the tool has what follows from
-it.
+`firmware` of the tool has what follows from this. What is measured here is from the second switch, on 30 November and 1
+December 2026, with version 1.00.16 in both partitions: an upload that was not written, a write of the same version to
+partition 2, and starts from there and back. The tool's README has the
+[steps and results](../crates/trendnet-teg3102ws-config/README.md#firmware-trials). Not tried: another version, writing
+partition 1, a write that fails, a power cut.
 
 ### Versions and Partitions
 
@@ -171,11 +177,11 @@ it.
   the size and the time in the header of the kernel in TRENDnet's file *(measured: the same)*. So the time is when it
   was made, and not when it was written, unlike what the manual says.
 - They are read from the first 100 bytes of a partition at each start. After a write, they are from the file that was
-  uploaded *(firmware)*. They say nothing about the rest of a partition.
-- `activePartition` is a variable of the boot loader, `bootpartition` *(firmware)*. The page changes its own copy of it
-  before any restart *(page)*. So it is probably the choice for the next start, and not what runs *(guess)*. The manual
-  says that it is what runs. What runs is only told by `firmwareVersion` in `/system/status`, whose form is another
-  one: `v1.00.16`.
+  uploaded *(firmware; measured: the same text before the write, after it, and after a start)*. They say nothing about the
+  rest of a partition.
+- `activePartition` is a variable of the boot loader, `bootpartition` *(firmware)*. It changes at once when a partition is
+  chosen, before any restart *(measured)*. So it is the choice for the next start, and not what runs, unlike what the manual
+  says. What runs is only told by `firmwareVersion` in `/system/status`, whose form is another one: `v1.00.16`.
 - `/system/boardinfo` has `flashType` `"NOR16_NAND128"` and `fwPartitionNo` 2 *(measured)*. There are several layouts
   of the flash. With this one, the partitions for firmware have 30 MiB each, are in NAND, and are `mtd8` and `mtd9`.
   `mtd5` has an image for rescue, in NOR. How to start that is not known. The boot loader is in `mtd0`, and its
@@ -211,7 +217,7 @@ The answers are `{"cgi_res": {"errCode": 0, "message": "..."}}`. In the order of
 
 | Request | What it does |
 | :--- | :--- |
-| `GET /cgi-bin/data.cgi?upload_status` | `rec_percent` of an upload that goes on. Another `errCode` than 0 has a `message` |
+| `GET /cgi-bin/data.cgi?upload_status` | `rec_percent` of an upload that goes on. `errCode` 1 while a checked file is held, and 2 while one is being uploaded, with a `message` *(firmware)* |
 | `GET /api/system/firmware/upgrade_status` | `upgradeStatusConf` with `upgradeFinish` and `upgradeStatus` |
 | `POST /cgi-bin/data.cgi?image_upload` | Puts a file into the memory. `multipart/form-data` with one part, `file`. Names no partition |
 | `POST /cgi-bin/data.cgi?image_check`, without a body | Unpacks it, and has the version in the `message`. The switch holds it for 12 seconds then *(firmware)* |
@@ -223,23 +229,34 @@ The answers are `{"cgi_res": {"errCode": 0, "message": "..."}}`. In the order of
 | `POST /api/system/reboot` with `{"factoryReset": false}` | Restarts |
 
 - The numbers of partitions are numbers, and not texts *(page)*.
+- `data.cgi` answers what it does not know with `errCode` 0, as if it were a success, and the message `Query not exist`
+  *(firmware)*. So an answer without `rec_percent` says nothing about uploads.
 - **An upload deletes `/tmp/upgrade`** once it arrived, which is where a write reads its file from. The program that takes
   it refuses that while another upload goes on, or for 12 seconds after a check (`/tmp/Firmware_uploading.txt` and
   `/tmp/Firmware_holding.txt`), but does not look whether something is being written *(firmware)*. A write waits for 20
   seconds between erasing and writing. So an upload at that time leaves an empty partition, and the one that the page
   suggests is the one that runs.
 - The page extends the session before the `PATCH`, and while it waits. It has no time limit for the `PATCH` *(page)*.
-- `upgradeStatus` is `None` while nothing goes on *(page)*. Other texts are `Downloading`, `Download Fail`, `Firmware
-  Check`, `Firmware Check Fail`, `Image Erasing`, `Image Writing`, `Image Write Fail`, `Upgrade Success` and `Upgrade
-  Finish` *(firmware)*. Which of them the API shows is not known.
+- `upgradeStatus` is `None` while nothing goes on, and `upgradeFinish` is false *(measured)*. Other texts are `Downloading`,
+  `Download Fail`, `Firmware Check`, `Firmware Check Fail`, `Image Erasing`, `Image Writing`, `Image Write Fail`, `Upgrade
+  Success` and `Upgrade Finish` *(firmware)*.
+- **How a write goes** *(measured, once)*: the `PATCH` is answered at once. From 2 seconds on, when it was first
+  asked, the text is `Image Writing`. After 35 seconds, it is `Upgrade Success`, still with `upgradeFinish` false.
+  After 37 seconds, it is `None`, with `upgradeFinish` true, and stays so. All requests are answered in the meantime,
+  and no ping to the switch or through it gets lost. Nothing is in the log, which only has what is "critical" and
+  above.
+- `upgradeFinish` and `upgradeStatus` are two variables. `Upgrade Finish` is there for microseconds, together with
+  true, and then the text is set to `None`, also if the program could not open the file. A start sets both back
+  *(firmware)*. **Every `PATCH` of `/system/firmware/advanced`** first sets `upgradeFinish` to false *(firmware;
+  measured for a choice)*. So what is finished ended since the last one.
+- `reboot: false` is obeyed, and the write does not choose the partition *(measured)*. A second `PATCH` during a write is
+  refused with code 607 *(firmware)*.
 - Codes 4300 to 4314 are about the `PATCH`, and 600 to 615 about an older request *(page)*.
-- Whether a write also chooses the partition, whether `reboot: false` is obeyed, when the `PATCH` answers, and how long
-  all of that takes is not known. Nor is what the switch calls the version in the answer to `image_check`.
 
 ### Traps
 
 - **"Success" means nothing.** The program that writes sets `Upgrade Success` also when it failed, reads nothing back,
-  and shows the version of the uploaded file *(firmware)*. Only a start tells.
+  ends in the same way whatever came of it, and shows the version of the uploaded file *(firmware)*. Only a start tells.
 - **`upgradePartition` 0 writes both partitions**, and then sets `bootpartition` to a number that nothing else uses
   *(firmware)*. The same is a command of the CLI, `upgrade_all_partition`.
 - **`POST /api/system/firmware` is another request.** Its `activePartition` is the one that is erased and written, and
@@ -252,24 +269,88 @@ The answers are `{"cgi_res": {"errCode": 0, "message": "..."}}`. In the order of
   start. With the same version in both, as on both switches, `firmwareVersion` does not tell, either, and a switch that
   falls back to the other partition looks like one that does not *(follows from the above)*. The partition that is not
   active can be the one that runs. So the tool wants to have made the last start itself.
-- **`upgradeFinish` stays true until the next start** *(guess)*. The page does not look whether it was true before,
-  takes it for a success whatever `upgradeStatus` says, and waits forever for a failure that does not set it *(page)*.
-  With a second write since the start, it is true while the text says `Image Erasing`. So only the text counts.
+- **`upgradeFinish` stays true** until the next start or `PATCH`, see above. The page does not look whether it was
+  true before, takes it for a success whatever `upgradeStatus` says, and waits forever for a failure that does not set
+  it *(page)*. So the text counts more. After a write by somebody else, a choice on the web page takes away all that
+  there is to see of it.
 - **The switch may not hold a file for longer than 12 seconds** after `image_check`, while `upgradeImageChecked` says
   that it was checked *(firmware)*. What is written after that may be another upload's.
-- **The uptime may go along with the clock** when somebody sets that (see `clock`). A lower one is not a restart. But the
-  time of the start by the switch's own clock, which is the clock less the uptime, stays the same then, and does not
-  after a restart.
 - **A lost answer to the `PATCH` is not a failure.** The page takes it for one, and stops looking *(page)*. A second
   one would erase what the first one writes. While it writes, the main program may not answer for a minute, and its
-  watchdog is off *(firmware)*.
+  watchdog is off *(firmware)*. It did answer all the time, the one time that it was asked *(measured)*.
 - **Any restart can bring other settings.** If mounting their partition fails or prints anything, the switch erases it,
   and unpacks an older copy, or takes the settings of the factory *(firmware)*. In these, spanning tree is off.
 - Restoring a configuration is another request (`cfg_upload`, then `/system/config/restore`), which the tool does not
   send.
 - What the boot loader does with a bad image is not known. Other products of the same maker start the other one, and
-  what `activePartition` shows then is not known. The CLI has texts about `boot system image1` *(firmware)*, which the
-  manual does not have. Nobody tried that.
+  what `activePartition` shows then is not known. A start from partition 2 took as long as one from partition 1 *(measured)*,
+  which shows nothing for certain. The CLI has texts about `boot system image1` *(firmware)*, which the manual does not have.
+  Nobody tried that.
+
+### What the Tool Insists On
+
+The README of the tool has the rules in short. This is why they are so.
+
+**A file** has to be TRENDnet's .zip, with the SHA-1 that TRENDnet publishes. Files for other models of the family
+look the same inside, and list this model as well, and the switch does not refuse them. So the names, which have to be
+in the forms that TRENDnet used, the release history in the .zip, and its hardware version count. A script that
+changed is a problem until somebody read all of it and compared it with that of the version that runs, as no tool can
+tell what it does. The same goes for a list with models that 1.00.16's does not have, and for another version of the
+boot loader that goes with the file. Not to be accepted are: damage, also such that other programs would find
+something else in the .zip, a file that is not for this model or hardware, boot loaders under any name, in the .zip or
+in the file in it, lines of scripts that are about the boot loader and not under the conditions that 1.00.16 has for
+them, anything but text next to the kernel, and older versions. If a good file has such things one day, the code has
+to be changed, with care. What else is in the .zip is told, as it may be a notice.
+
+**The partition** that is written is neither active nor running. The switch only tells which one is for the next
+start. Somebody may have chosen that one on the web page since the last start. And if the switch cannot start from it,
+it may run the other one. So:
+
+- **The tool made the last start,** and the same partition was active before and after it, and still is. A power cut,
+  a restart from the web page, and a clock of this computer that jumped since then end that. So does a long time in
+  which nobody used the tool, as clocks drift apart by more than a restart takes.
+- **It really started from there.** If the version that runs is only in that partition, and `firmware verify` found
+  all to be good, that is certain. If both have that version, it is not: a switch that fell back looks the same. Then
+  it has to be the trusted one: the one that was active when the tool first restarted the switch, if it did nothing to
+  its firmware before, or the one that was known to run when the tool last installed something, or from which a
+  version that only this one had ran since. Any other one has to be given up first: `firmware activate` the trusted
+  one, and `restart --yes`.
+- **Nothing was written or chosen since,** whoever did it, as far as can be seen. The end of somebody else's write is
+  all that there is to see of it: if the switch tells of one, or of one that goes on, no partition is trusted any
+  more. What it says is taken for the end of the tool's own write only if that one may be from the same start, did not
+  end in another way, and is not finished after a choice, which takes that back.
+
+**Where the tool cannot know, a person can say so** with `firmware trust`: after somebody else wrote firmware, after a
+first choice that came before any restart by the tool, after a start that nothing shows, and if its memory is damaged.
+It is refused while the switch may not have restarted since the last write or choice, and if the other one is known to
+start, which can be chosen then.
+
+**A restart** shows in the uptime: it is less than before. Nobody can tell one if nobody looked until it was more than
+before. But then, more time passed since what was done than the switch is up, unless this computer's clock was set by
+more than that, so that `trust` is possible.
+
+**The way back** is the other partition, if it is trusted, or was before the one that runs was, and shows the same
+since. A partition that was to start, and did not, as the version of the other one ran then, is neither chosen
+nor started again before it was written again. The other one is trusted then, whatever came of its last write. Nor is
+one started that somebody else did not write well, once the other one is known to have started. Until then, somebody
+has to say which one it is not, by choosing that one after the write.
+
+**A write** is noted before the request is sent, with both partitions, so that another run goes on if this one is
+killed. It has ended if the switch says so three times in a row, in both ways, not within 20 seconds, and not while
+the request is unanswered. After 45 minutes, the end is called not known. A request that was refused is no write if
+the switch says that nothing goes on, and both partitions are as before. A restart ends it as well, and what the switch
+says after that is about somebody else's.
+
+**Saving to flash** is refused after a start that was, or may have been, with other firmware, if a setting is not what was
+saved last, unless this tool changed it since. That another version has more settings is no reason. `firmware verify`
+ends that, once it found all to be good.
+
+**What is not noticed:** a write by somebody else after which the switch restarted, or somebody chose a partition,
+before the tool looked; or which ended after one of the tool, with no choice by the tool in between, if the partitions
+show the same then; or which failed as one before it did that was seen; and a choice on the web page before the tool was
+ever used, of a partition that does not start. The memory is in a file for each
+Ethernet address, `firmware.ADDRESS.json`. It stays after `--new-switch`, and when switches are called something else
+or change places. Other users and computers have another one.
 
 ## Feature Relevance Analysis
 

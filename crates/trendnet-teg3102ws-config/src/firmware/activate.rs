@@ -9,7 +9,10 @@ use super::memory::{
 };
 use super::partition::{Partition, PartitionId, Partitions};
 use super::problem::{Problem, ProblemKind};
-use super::state::{FirmwareStatus, Told, command_for, harmed_both, moment, why_not_restart};
+use super::state::{
+    FAILED, FirmwareStatus, Told, command_for, harmed_both, is_failed_write, moment, trust_command,
+    why_not_restart,
+};
 use super::version::Version;
 use crate::api::Request;
 use crate::client::{Failure, Identity, Switch};
@@ -59,7 +62,7 @@ impl ActivationPlan {
         if let Some(harm) = harmed_both(key, memory, &status.partitions, status.moment()) {
             problem(ProblemKind::Partitions, harm);
         } else if let Some((_, end)) = memory
-            .bad_write(&status.partitions)
+            .bad_write()
             .filter(|(written, _)| written.partition == partition)
         {
             problem(
@@ -69,9 +72,7 @@ impl ActivationPlan {
         } else if memory.failed_in(partition, &status.partitions) {
             problem(
                 ProblemKind::Partitions,
-                format!(
-                    "partition {partition} was to start before, with the same contents, and did not. Write it again first"
-                ),
+                format!("partition {partition} is the one {FAILED}. Write it again first"),
             );
         }
         if let Some(writing) = &memory.writing {
@@ -81,7 +82,7 @@ impl ActivationPlan {
             );
         }
         // As on the web page, the end of an earlier write is no obstacle. Nor is it one if the switch does not know the
-        // questions, as nobody could go back from firmware that does not.
+        // question about uploads, as nobody could go back from firmware that does not.
         if let Some(busy) = status.why_busy() {
             problem(ProblemKind::Busy, busy);
         }
@@ -122,11 +123,17 @@ impl ActivationPlan {
                 status.command("flash status")
             ));
         }
+        if let Some(foreign) = memory.foreign_failure() {
+            notes.push(format!(
+                "somebody else wrote firmware, and that did not end well ({}). It may be in this partition",
+                foreign.said
+            ));
+        }
         if memory.is_new() {
             notes.push(format!(
                 "this tool made no start so far, so it does not know what starts. After this, nothing can be installed \
                  before somebody says so ({}). If partition {} is the one that runs, rather {} first",
-                status.command("firmware trust"),
+                trust_command(key, partition),
                 partition.other(),
                 status.command("restart --yes")
             ));
@@ -184,7 +191,7 @@ pub struct FirmwareVerification {
     pub status: FirmwareStatus,
     /// The partition that runs. `None` if that cannot be told.
     pub runs_from: Option<PartitionId>,
-    /// The other one, if it can be chosen.
+    /// The other one, if it can be chosen, and is known to start.
     pub way_back: Option<PartitionId>,
     /// How the settings differ from what was saved.
     pub differences: Option<Differences>,
@@ -266,12 +273,16 @@ impl Switch {
             sent: false,
             partitions: before.clone(),
         };
-        if !plan.needed {
-            return Ok(done);
-        }
         let Some(mac) = done.switch.mac else {
             return Err(Error::MacUnknown);
         };
+        if !plan.needed {
+            // Nobody but a person can know that it is not this one that somebody else did not write well.
+            if plan.status.memory.foreign.is_some() {
+                self.change_firmware_memory(mac, FirmwareMemory::note_chosen)?;
+            }
+            return Ok(done);
+        }
         let record = ActivationRecord {
             partition,
             before: active,
@@ -316,6 +327,7 @@ impl Switch {
                     if let Some(activated) = &mut memory.activated {
                         activated.seen = true;
                     }
+                    memory.note_chosen();
                 });
                 if only_that == before {
                     remembered?;
@@ -449,27 +461,28 @@ impl Switch {
             if is_first {
                 memory.trusted = Image::running(&found.partitions, running);
             }
-            let has = |partition| found.partitions.get(partition).parsed_version();
-            if running.is_some() && has(partition) != running && has(partition.other()) == running {
-                memory.failed = Some(Image::of(partition, &found.partitions));
+            let runs = |partition| found.partitions.get(partition).parsed_version() == running;
+            let bad = match (runs(partition), runs(partition.other())) {
+                _ if running.is_none() => None,
+                (false, true) => Some(partition),
+                // It was the other one, as this one does start.
+                (true, false) if memory.foreign_failure().is_some() => Some(partition.other()),
+                _ => None,
+            };
+            if let Some(bad) = bad {
+                memory.failed = Some(Image::of(bad, &found.partitions));
+                memory.note_started(Image::of(bad.other(), &found.partitions));
             }
         })
     }
 
-    /// Refuses to save settings to flash that may be what a start with other firmware made of them. Both partitions use the
-    /// same ones, and what is saved is what they are compared with.
-    pub(crate) async fn refuse_unverified(&mut self) -> Result<()> {
+    /// Whether the switch may have started with other firmware, and nobody found all to be good since.
+    pub(crate) async fn is_unverified(&mut self) -> Result<bool> {
         let memory = self.firmware_memory(None).await?;
         if memory.is_new() {
-            return Ok(());
+            return Ok(false);
         }
-        let now = moment(&self.system().await?);
-        if memory.is_unverified(now) {
-            return Err(Error::FirmwareUnverified {
-                switch: self.key().to_owned(),
-            });
-        }
-        Ok(())
+        Ok(memory.is_unverified(moment(&self.system().await?)))
     }
 
     /// Reads the partitions until one is active, or until that is not expected any more.
@@ -505,13 +518,12 @@ impl Switch {
         switches: &[Mac],
     ) -> Result<FirmwareVerification> {
         let status = self.firmware_status().await?;
-        // Only what is in the flash survives the next start.
-        let mut problems = status.not_in_flash();
+        let mut problems = Vec::new();
         let mut notes = Vec::new();
         let started_from = match status.started_from() {
             Ok(partition) => Some(partition),
             Err(why) => {
-                problems.insert(0, why);
+                problems.push(why);
                 None
             }
         };
@@ -530,17 +542,17 @@ impl Switch {
         let runs_from = started_from.filter(|_| known.is_some_and(|known| known.is_ok()));
         // Not if somebody may have chosen and written one since the last start.
         let proven = shown.is_some_and(|partition| seen(partition).is_ok());
-        if status.upgrade == Told::DoesNotKnow {
-            notes.push(
-                "the switch does not know the question whether firmware is being written, so nothing can be installed, and \
-                 nothing is noticed of what others do"
-                    .to_owned(),
-            );
-        }
         let other = status.partitions.active.map(PartitionId::other);
         let back = other.map(|other| ActivationPlan::new(other, status.clone()));
         let way_back = back.as_ref().filter(|plan| plan.is_possible());
         let way_back = way_back.map(|plan| plan.partition);
+        let is_known = |other: &PartitionId| status.memory.is_way_back(*other, &status.partitions);
+        if let Some(other) = way_back.filter(|other| !is_known(other)) {
+            notes.push(format!(
+                "partition {other} was never seen to start with what it has, so it is no way back"
+            ));
+        }
+        let way_back = way_back.filter(is_known);
         for problem in back.iter().flat_map(|plan| &plan.problems) {
             match problem.kind {
                 // Told already.
@@ -569,7 +581,27 @@ impl Switch {
                 problems.push("the stored settings are not of this switch".to_owned());
                 None
             }
-            Some(saved) => Some(saved.compare(&self.snapshot().await?)),
+            Some(saved) => {
+                let now = self.snapshot().await?;
+                let differences = saved.compare(&now);
+                let is_lost = saved.is_lost(&now, status.flash.unsaved.as_ref());
+                if is_lost {
+                    problems.push(format!(
+                        "the settings are not what was saved. Do not save to flash, and change nothing on the switch's web \
+                         page, which saves by itself. {} puts them back. If somebody looked at all that differs, and it is \
+                         only called something else by this version: {}",
+                        status.command("settings restore FILE --yes"),
+                        status.command("flash save --yes --unverified")
+                    ));
+                } else if !differences.is_empty() {
+                    notes.push(
+                        "no setting got lost: what differs is what this tool changed, or what this version has more than \
+                         the one that saved"
+                            .to_owned(),
+                    );
+                }
+                Some(differences)
+            }
             None => {
                 problems.push(
                     "there are no stored settings to compare with. Give a file with --settings"
@@ -578,13 +610,6 @@ impl Switch {
                 None
             }
         };
-        if differences.as_ref().is_some_and(|diffs| !diffs.is_empty()) {
-            problems.push(format!(
-                "the settings are not what was saved. Do not save to flash, and change nothing on the switch's web page, \
-                 which saves by itself. {} puts them back",
-                status.command("settings restore FILE")
-            ));
-        }
         let mut facts = self.facts(switches).await?;
         // Told already.
         facts.no_restart = None;
@@ -595,6 +620,12 @@ impl Switch {
                 .map(|finding| format!("{}: {}", finding.area, finding.text)),
         );
         problems.extend(self.bad_log_entries().await?);
+        // Only what is in the flash survives the next start. That does not speak against saving it, if nothing else does.
+        let mut unsaved = status.not_in_flash();
+        if !unsaved.is_empty() && problems.is_empty() {
+            let save = status.command("flash save --yes");
+            unsaved.push(format!("all else is good, so this can be saved: {save}"));
+        }
         if let Some(version) = status.running_version().filter(|_| problems.is_empty())
             && let (Some(partition), Some(when)) = (started_from, status.moment())
             && let Some(mac) = status.switch.mac
@@ -610,16 +641,23 @@ impl Switch {
                 if !memory.did_the_same(&status.memory) {
                     return false;
                 }
+                memory.note_verified();
+                if !unsaved.is_empty() {
+                    return true;
+                }
                 if let Some(earlier) = memory.verified.take().filter(|earlier| {
                     earlier.version == version && earlier.partitions == record.partitions
                 }) {
                     record.first_unix_time = earlier.first_unix_time.min(when.unix_time);
                 }
                 if proven {
-                    memory.trusted = Image::running(&status.partitions, Some(version));
+                    if let Some(old) = memory.trusted.take_if(|old| old.partition != partition) {
+                        memory.ran = Some(old);
+                    }
+                    memory.note_started(Image::of(partition, &status.partitions));
                     memory.foreign = None;
                 }
-                memory.note_verified(record);
+                memory.verified = Some(record);
                 true
             })?;
             if !is_same {
@@ -628,6 +666,7 @@ impl Switch {
                 );
             }
         }
+        problems.extend(unsaved);
         Ok(FirmwareVerification {
             way_back,
             status,
@@ -648,12 +687,12 @@ impl Switch {
         Ok(self.judge_trust(switch, partition).await?.0)
     }
 
-    /// What speaks against it, and the memory with it.
+    /// What speaks against it, and the memory and the partitions with it.
     async fn judge_trust(
         &mut self,
         switch: Identity,
         partition: PartitionId,
-    ) -> Result<(TrustPlan, FirmwareMemory)> {
+    ) -> Result<(TrustPlan, FirmwareMemory, Partitions)> {
         let mut problems = Vec::new();
         let mut problem = |kind, text: &str| problems.push(Problem::new(kind, text));
         // This is the only thing that goes on without the file, as it replaces it.
@@ -700,7 +739,10 @@ impl Switch {
                 ProblemKind::Partitions,
                 &format!(
                     "partition {other} is known to start, so choose that one: {}, and then {}",
-                    command_for(self.key(), &format!("firmware activate {other}")),
+                    command_for(
+                        self.key(),
+                        &format!("firmware activate {other} --yes --i-know")
+                    ),
                     command_for(self.key(), "restart --yes")
                 ),
             );
@@ -724,7 +766,7 @@ impl Switch {
                 ),
             ],
         };
-        Ok((plan, memory))
+        Ok((plan, memory, partitions))
     }
 
     /// Takes somebody's word for it that the switch restarted since anything was done to its firmware, and that the active
@@ -735,7 +777,7 @@ impl Switch {
     /// [`Error::FirmwareRefused`] if something speaks against it.
     pub async fn trust(&mut self, partition: PartitionId) -> Result<TrustPlan> {
         let (_lock, switch) = self.lock_and_recognize().await?;
-        let (plan, mut memory) = self.judge_trust(switch, partition).await?;
+        let (plan, mut memory, partitions) = self.judge_trust(switch, partition).await?;
         if !plan.is_possible() {
             return Err(refused(&plan.problems));
         }
@@ -747,17 +789,13 @@ impl Switch {
             memory.written = Some(writing);
         }
         memory.note_restart();
-        memory.trusted = Some(Image {
-            partition,
-            contents: plan.contents.clone(),
-        });
-        memory.foreign = None;
-        if memory
-            .failed
-            .as_ref()
-            .is_some_and(|failed| failed.partition == partition)
-        {
-            memory.failed = None;
+        memory.note_started(Image::of(partition, &partitions));
+        // What somebody else did not write well is the other one then.
+        match memory.foreign.take() {
+            Some(foreign) if is_failed_write(&foreign.said) => {
+                memory.failed = Some(Image::of(partition.other(), &partitions));
+            }
+            _ => memory.failed = memory.failed.filter(|failed| failed.partition != partition),
         }
         store.replace_firmware(mac, &memory)?;
         Ok(plan)
@@ -812,13 +850,10 @@ mod tests {
         newer.partitions.second = partition("1.00.17");
         let back = plan(PartitionId::One, newer);
         assert!(back.is_possible() && back.notes.iter().any(|note| note.contains("older")));
-        // Firmware that does not know the questions can be left.
+        // Firmware that does not know the question about uploads can be left.
         let mut odd = ready();
-        odd.upgrade = Told::DoesNotKnow;
-        for upload in [Told::DoesNotKnow, Told::DoesNotSay("x".to_owned())] {
-            odd.upload = upload;
-            assert!(plan(PartitionId::Two, odd.clone()).is_possible());
-        }
+        odd.upload = Told::DoesNotSay("x".to_owned());
+        assert!(plan(PartitionId::Two, odd).is_possible());
         // Nothing would show that the same version started.
         let shows = |plan: &ActivationPlan| {
             let mut notes = plan.notes.iter();
@@ -832,7 +867,6 @@ mod tests {
         for end in [
             WriteEnd::NotAsExpected("x".to_owned()),
             WriteEnd::Failed("x".to_owned()),
-            WriteEnd::Refused("x".to_owned()),
             WriteEnd::Restarted,
             WriteEnd::Unclear("x".to_owned()),
         ] {
@@ -868,7 +902,7 @@ mod tests {
         status.memory.failed = Some(Image::of(PartitionId::Two, &status.partitions));
         let refused = plan(PartitionId::Two, status.clone());
         assert!(
-            refused.problems[0].text.contains("and did not"),
+            refused.problems[0].text.contains("did not start"),
             "{refused:?}"
         );
         status.partitions.second = partition("1.00.17");

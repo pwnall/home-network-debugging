@@ -11,7 +11,7 @@
 //!   old settings back if something goes wrong. [`Switch::apply_guarded`] also undoes changes that do harm.
 //!   [`settings`] explains how the switch takes changes.
 //! * [`flash`] saves to the switch's flash, which is a step of its own.
-//! * [`firmware`] looks at files with firmware, and installs them. Nothing of it was tried on a real switch.
+//! * [`firmware`] looks at files with firmware, and installs them. The README has what was tried on a real switch.
 //! * [`clock`] reads and sets the clock.
 //! * [`actions`] restarts the switch, runs tests, and changes its password and address.
 //!

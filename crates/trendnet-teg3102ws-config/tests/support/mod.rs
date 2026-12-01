@@ -147,8 +147,8 @@ pub struct State {
     pub uptime_base: u64,
     /// What the clock showed, in seconds since 1970, and when that was.
     clock: (u64, Instant),
-    /// By how many seconds the clock was changed since the start.
-    pub clock_moved: i64,
+    /// What it showed when the settings were last saved. It goes back to that at each start.
+    saved_clock: u64,
     /// The address that the switch has now.
     pub address: IpAddr,
     stale: BTreeMap<String, (Value, u32)>,
@@ -229,12 +229,8 @@ pub struct State {
     pub ignores_time: bool,
     /// Forgets the zone that comes with a new time. A guess.
     pub ignores_zone: bool,
-    /// Whether the clock starts over at a restart. The real one goes on from where it stopped, or from some time before.
-    pub loses_clock_at_restart: bool,
     /// Whether a cable test makes the switch restart, like the real one did.
     pub cable_test_crashes: bool,
-    /// Whether the uptime goes along with the clock when it is set. A guess.
-    pub uptime_follows_clock: bool,
     /// Makes this many changes, ends all sessions, and answers as if there had not been one. A guess.
     pub unauthorized_changes: u32,
     /// What the next logins are answered with: an HTTP status, and an error code if there is one. A guess.
@@ -539,7 +535,7 @@ impl State {
             started: Instant::now(),
             uptime_base: 100_000,
             clock: (YEAR_2000 + 100_000, Instant::now()),
-            clock_moved: 0,
+            saved_clock: YEAR_2000 + 90_000,
             address: Ipv4Addr::LOCALHOST.into(),
             stale: BTreeMap::new(),
             down_looks: 0,
@@ -580,9 +576,7 @@ impl State {
             no_sessions_after_clock_jump: false,
             ignores_time: false,
             ignores_zone: false,
-            loses_clock_at_restart: false,
             cable_test_crashes: false,
-            uptime_follows_clock: false,
             unauthorized_changes: 0,
             login_answers: VecDeque::new(),
             odd_names: BTreeSet::new(),
@@ -716,10 +710,7 @@ impl State {
         self.wrong_tries = 0;
         self.started = Instant::now();
         self.uptime_base = 0;
-        self.clock_moved = 0;
-        if self.loses_clock_at_restart {
-            self.clock = (YEAR_2000, Instant::now());
-        }
+        self.clock = (self.saved_clock, Instant::now());
         self.counters.clear();
         self.errors.clear();
         self.jobs.clear();
@@ -730,15 +721,11 @@ impl State {
     pub fn web_page_saves(&mut self) {
         self.saved = self.running.clone();
         self.saved_password = self.password.clone();
+        self.saved_clock = self.clock();
     }
 
     fn uptime(&self) -> u64 {
-        let uptime = self.uptime_base + self.started.elapsed().as_secs();
-        if self.uptime_follows_clock {
-            uptime.saturating_add_signed(self.clock_moved)
-        } else {
-            uptime
-        }
+        self.uptime_base + self.started.elapsed().as_secs()
     }
 
     /// What the clock shows, in seconds since 1970.
@@ -750,7 +737,6 @@ impl State {
     pub fn set_clock(&mut self, unix_time: u64) {
         let old = self.clock();
         self.clock = (unix_time, Instant::now());
-        self.clock_moved += unix_time.cast_signed() - old.cast_signed();
         if unix_time.abs_diff(old) > JUMP {
             if self.ends_sessions_at_clock_jump || self.no_sessions_after_clock_jump {
                 self.tokens.clear();
@@ -833,10 +819,10 @@ impl State {
                 return Reply::Text(503, "busy".to_owned());
             }
             let delay = self.firmware.delay(path);
+            let asks_about_writes = path == "/system/firmware/upgrade_status";
             let reply = match self.firmware.upgrade_status_fails {
-                Some(status) if path == "/system/firmware/upgrade_status" => {
-                    Reply::Text(status, "busy".to_owned())
-                }
+                _ if asks_about_writes && self.firmware.upgrade_status_hangs_up => Reply::HangUp,
+                Some(status) if asks_about_writes => Reply::Text(status, "busy".to_owned()),
                 _ => self.read(path),
             };
             return match delay {
@@ -862,10 +848,9 @@ impl State {
             return Reply::Text(401, String::new());
         }
         let contents = match (request.method.as_str(), query) {
-            ("GET", "upload_status") if self.firmware.does_not_tell => {
-                return Reply::Text(404, "<html>not found</html>".to_owned());
+            ("GET", "upload_status") if !self.firmware.does_not_tell => {
+                self.firmware.upload_status()
             }
-            ("GET", "upload_status") => self.firmware.upload_status(),
             ("POST", "image_upload") => {
                 if self.firmware.upload_unauthorized {
                     self.tokens.clear();
@@ -883,10 +868,13 @@ impl State {
             ("POST", "image_check") => self.firmware.check(),
             ("POST", "cancel_proc") => self.firmware.cancel_upload(),
             ("POST", "cancel_upgrade_prepare") => self.firmware.cancel_prepare(),
-            _ => {
-                let what = format!("an unknown request: {}", request.line());
-                self.firmware.harm.push(what);
-                json!({"errCode": 9, "message": "Query not exist"})
+            (method, query) => {
+                if (method, query) != ("GET", "upload_status") {
+                    let what = format!("an unknown request: {}", request.line());
+                    self.firmware.harm.push(what);
+                }
+                // Yes, as if it were a success.
+                json!({"errCode": 0, "message": "Query not exist"})
             }
         };
         Reply::Json(200, json!({ "cgi_res": contents }))
