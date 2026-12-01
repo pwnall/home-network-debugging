@@ -1013,13 +1013,13 @@ pub fn unfinished(switch: &Identity, unfinished: Option<&Unfinished>, as_json: b
     }
     out!("switch: {}", identity(switch));
     match unfinished {
-        Some(unfinished) => unfinished_rows(unfinished),
+        Some(unfinished) => unfinished_rows(switch, unfinished),
         None => out!("No run was ended in the middle of a change."),
     }
     Ok(())
 }
 
-fn unfinished_rows(unfinished: &Unfinished) {
+fn unfinished_rows(switch: &Identity, unfinished: &Unfinished) {
     if unfinished.running {
         out!("Another run is making or guarding these changes:");
     } else {
@@ -1029,9 +1029,10 @@ fn unfinished_rows(unfinished: &Unfinished) {
         out!("  {change}");
     }
     if !unfinished.running {
+        let key = &switch.key;
         out!(
-            "`unfinished undo --yes` puts the old values back. `unfinished accept --yes` leaves them as they are. \
-             Nothing else is changed or saved until then."
+            "`unfinished undo --yes -s {key}` puts the old values back. `unfinished accept --yes -s {key}` leaves them as \
+             they are. Nothing else is changed or saved until then."
         );
     }
 }
@@ -1042,7 +1043,7 @@ pub fn flash_status(switch: &Identity, status: &FlashStatus, as_json: bool) -> R
     }
     out!("switch: {}", identity(switch));
     if let Some(unfinished) = &status.unfinished {
-        unfinished_rows(unfinished);
+        unfinished_rows(switch, unfinished);
     }
     unsaved_rows(status.unsaved.as_ref());
     if let Some(time) = status.save_in_doubt_unix_time {

@@ -1,13 +1,16 @@
 //! What consecutive runs of the tool remember about the firmware of a switch.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::older::OtherStart;
 use super::partition::{Partition, PartitionId, Partitions};
-use super::state::is_failed_write;
-use super::version::Version;
+use super::state::{QUIET, is_failed_write};
+use super::version::{Version, is_older};
 use crate::flash::restarted_since;
+use crate::health::KNOWN_FIRMWARE;
 use crate::mac::Mac;
 
 /// How far, in seconds, two clocks can be apart for a switch that did not restart, at first. They drift apart by up to a
@@ -42,9 +45,15 @@ pub struct FirmwareMemory {
     /// When everything was last found to be good after a start. Forgotten when something is written or chosen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified: Option<VerificationRecord>,
+    /// The start at which everything was last found to be good, whatever was written or chosen since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub good: Option<GoodStart>,
     /// The last start that this tool made and saw.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started: Option<StartRecord>,
+    /// What the switch showed right after that one, whatever was seen since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen: Option<SeenStart>,
     /// The partition that is taken for one that starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted: Option<Image>,
@@ -57,6 +66,9 @@ pub struct FirmwareMemory {
     /// What the switch says although nothing goes on, until it restarts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left_over: Option<SaidRecord>,
+    /// The versions that were seen to say that nothing goes on.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub quiet: BTreeSet<Version>,
 }
 
 impl FirmwareMemory {
@@ -77,8 +89,11 @@ impl FirmwareMemory {
             failed,
             ran: _,
             verified: _,
+            good: _,
             started: _,
+            seen: _,
             left_over: _,
+            quiet: _,
         } = self;
         writing.is_none()
             && written.is_none()
@@ -117,17 +132,100 @@ impl FirmwareMemory {
             || self.activated_since_start().is_some()
     }
 
-    /// Whether a partition is taken for one that starts, with what it has.
-    pub(crate) fn trusts(&self, partition: PartitionId, partitions: &Partitions) -> bool {
-        self.trusted
-            .as_ref()
-            .is_some_and(|image| image.is_there(partition, partitions))
+    /// Whether a partition is known to start with what it has, also if another one did since. The version that runs now may
+    /// show that in other words than the one that ran then.
+    pub(crate) fn is_way_back(&self, partition: PartitionId, partitions: &Partitions) -> bool {
+        let now = partitions.get(partition);
+        let mut known = self.trusted.iter().chain(&self.ran);
+        !self.is_bad(partition, partitions)
+            && known.any(|image| image.partition == partition && image.contents.is_same_image(now))
     }
 
-    /// Whether a partition is known to start with what it has, also if another one did since.
-    pub(crate) fn is_way_back(&self, partition: PartitionId, partitions: &Partitions) -> bool {
-        let mut known = self.trusted.iter().chain(&self.ran);
-        known.any(|image| image.is_there(partition, partitions))
+    /// Whether a partition ran when this tool wrote the other one, and shows the same since, whatever the switch said.
+    pub(crate) fn ran_before_write(&self, partition: PartitionId, partitions: &Partitions) -> bool {
+        let written = self.written.as_ref();
+        let written =
+            written.filter(|written| written.partition != partition && !written.harmed_both());
+        !self.is_bad(partition, partitions)
+            && written.is_some_and(|written| {
+                let before = written.before.get(partition);
+                before.is_same_image(partitions.get(partition))
+            })
+    }
+
+    /// Whether something is known that speaks against a partition: it may be being written, was not written well, changed
+    /// with a write of the other one, or did not start.
+    fn is_bad(&self, partition: PartitionId, partitions: &Partitions) -> bool {
+        let writing = self.writing.as_ref();
+        let written = self.bad_write().map(|(written, _)| written);
+        let mut writes = writing.into_iter().chain(written);
+        let is_written = writes.any(|record| record.partition == partition);
+        let is_harmed = self
+            .written_since_start()
+            .is_some_and(WriteRecord::harmed_both);
+        is_written || is_harmed || self.failed_in(partition, partitions)
+    }
+
+    /// What the switch showed right after its last start, if this tool certainly made that one.
+    fn seen_start(&self, now: Option<Moment>) -> Option<&SeenStart> {
+        let seen = self.seen.as_ref()?;
+        seen.event.is_same_start(now?).then_some(seen)
+    }
+
+    /// Whether the switch says the same about writes since its last start. Then, that is about none.
+    pub(crate) fn says_since_start(&self, said: &str, now: Option<Moment>) -> bool {
+        let seen = self.seen_start(now);
+        seen.is_some_and(|seen| seen.said.as_deref() == Some(said))
+    }
+
+    /// Whether a version is known to say that nothing goes on if that is so. Others may have other words for it.
+    pub(crate) fn knows_words(&self, version: Version) -> bool {
+        Version::parse(KNOWN_FIRMWARE) == Some(version) || self.quiet.contains(&version)
+    }
+
+    /// Whether both partitions probably had what they show when the switch started, whatever it said since: they showed the
+    /// same right after a start that this tool made, or after its last write, which a start came after.
+    pub(crate) fn explains(&self, partitions: &Partitions, now: Option<Moment>) -> bool {
+        if let Some(seen) = self.seen_start(now) {
+            let mut all = PartitionId::ALL.into_iter();
+            return all.all(|id| seen.partitions.get(id).is_same_image(partitions.get(id)));
+        }
+        let written = self.written.as_ref();
+        let written = written.filter(|written| written.event.restarted);
+        written.is_some_and(|written| {
+            let shown = partitions.get(written.partition);
+            written.expected.is_same_image(shown)
+                && self.ran_before_write(written.partition.other(), partitions)
+        })
+    }
+
+    /// Whether that is certain. What somebody else wrote before a start that this tool did not see may have been written back
+    /// after it.
+    pub(crate) fn proves(&self, partitions: &Partitions, now: Option<Moment>) -> bool {
+        let is_seen = self.seen_start(now).is_some() || self.foreign.is_none();
+        is_seen && self.explains(partitions, now)
+    }
+
+    /// The start for which this tool chose a partition, unless somebody found all to be good since. That does not count for a
+    /// version that is older than the one that saved the settings, which is `saved_by`: it reads them at each start.
+    pub(crate) fn chosen_start(&self, saved_by: Option<Version>) -> Option<OtherStart> {
+        let chosen = self.activated.as_ref()?;
+        let start = OtherStart {
+            partition: chosen.partition,
+            version: self.version_in(chosen.partition),
+            other: self.version_in(chosen.partition.other()),
+        };
+        let is_open = !chosen.event.verified || is_older(start.version, saved_by);
+        is_open.then_some(start)
+    }
+
+    /// The version that a partition has, as far as this is remembered.
+    fn version_in(&self, partition: PartitionId) -> Option<Version> {
+        let written = self.written.as_ref()?;
+        match written.partition == partition {
+            true => Some(written.version),
+            false => written.before.get(partition).parsed_version(),
+        }
     }
 
     /// The last write of this tool, and its end, if that was not good, and the partition is not known to start nevertheless.
@@ -151,6 +249,12 @@ impl FirmwareMemory {
     pub(crate) fn foreign_failure(&self) -> Option<&SaidRecord> {
         let foreign = self.foreign.as_ref();
         foreign.filter(|foreign| is_failed_write(&foreign.said))
+    }
+
+    /// Whether somebody else did not write a partition well, for certain. It may also only have been a version with other
+    /// words that said so.
+    pub(crate) fn is_failure_certain(&self) -> bool {
+        self.foreign_failure().is_some_and(|said| said.certain)
     }
 
     /// Whether the switch says this although nothing goes on.
@@ -182,11 +286,12 @@ impl FirmwareMemory {
         for event in self.events_mut() {
             event.look(now);
         }
-        if let Some(started) = &mut self.started {
-            started.event.look(now);
-        }
-        if let Some(left_over) = &mut self.left_over {
-            left_over.event.look(now);
+        let started = self.started.iter_mut().map(|record| &mut record.event);
+        let seen = self.seen.iter_mut().map(|record| &mut record.event);
+        let good = self.good.iter_mut().map(|record| &mut record.event);
+        let left_over = self.left_over.iter_mut().map(|record| &mut record.event);
+        for event in started.chain(seen).chain(good).chain(left_over) {
+            event.look(now);
         }
     }
 
@@ -195,8 +300,23 @@ impl FirmwareMemory {
         for event in self.events_mut() {
             event.restarted = true;
         }
+        if let Some(good) = &mut self.good {
+            good.event.restarted = true;
+        }
         self.started = None;
+        self.seen = None;
         self.left_over = None;
+    }
+
+    /// Notes what the switch showed right after a start that this tool made, and the version that ran. What it said before,
+    /// and says again, was about no write.
+    pub(crate) fn note_seen(&mut self, seen: Option<SeenStart>, running: Option<Version>) {
+        let said = seen.as_ref().and_then(|seen| seen.said.as_ref());
+        self.foreign = self.foreign.take().filter(|it| Some(&it.said) != said);
+        if said.is_some_and(|said| said == QUIET) {
+            self.quiet.extend(running);
+        }
+        self.seen = seen;
     }
 
     /// Notes that a partition starts, whatever its last write seemed to come to.
@@ -209,6 +329,24 @@ impl FirmwareMemory {
         self.trusted = Some(image);
     }
 
+    /// The same, and remembers the one that was trusted before, against which nothing speaks.
+    pub(crate) fn note_another(&mut self, image: Image) {
+        let trusted = self.trusted.take();
+        if let Some(old) = trusted.filter(|old| old.partition != image.partition) {
+            self.ran = Some(old);
+        }
+        self.note_started(image);
+    }
+
+    /// Notes that a partition is about to be written, while the other one is known to run. That one says that nothing goes
+    /// on, or nothing would be written.
+    pub(crate) fn note_writing(&mut self, record: WriteRecord, runs: Image) {
+        self.quiet.extend(runs.contents.parsed_version());
+        self.writing = Some(record);
+        self.trusted = Some(runs);
+        self.verified = None;
+    }
+
     /// Notes that this tool chose a partition for the next start, so that it is not from what somebody else wrote before.
     pub(crate) fn note_chosen(&mut self) {
         if let Some(foreign) = &mut self.foreign {
@@ -217,10 +355,12 @@ impl FirmwareMemory {
     }
 
     /// Notes that everything was found to be good after a start, but for what this tool changed since.
-    pub(crate) fn note_verified(&mut self) {
+    pub(crate) fn note_verified(&mut self, version: Version, now: Moment) {
         for event in self.events_mut() {
             event.verified = true;
         }
+        let event = Event::at(now);
+        self.good = Some(GoodStart { version, event });
     }
 
     /// Notes that somebody else wrote firmware, so that nothing is known any more about what starts.
@@ -232,10 +372,22 @@ impl FirmwareMemory {
         self.foreign = Some(record);
     }
 
-    /// Whether firmware was written or chosen, the switch may have started with it since, and nobody found that to be good.
-    pub(crate) fn is_unverified(&self, now: Option<Moment>) -> bool {
+    /// Whether the switch may have started with other firmware, and nobody found all to be good since: something was written or
+    /// chosen, another version runs than the one that was good, or it may have started since and `differ`, as the partitions
+    /// do. It can have been the other one then, also if that one does not run any more.
+    pub(crate) fn is_unverified(
+        &self,
+        now: Option<Moment>,
+        running: Option<Version>,
+        differ: bool,
+    ) -> bool {
+        let is_this_start = |event: &Event| now.is_some_and(|now| event.is_same_start(now));
+        let is_another = |good: &GoodStart| {
+            running != Some(good.version) || differ && !is_this_start(&good.event)
+        };
         let mut events = self.events();
-        events.any(|event| !event.verified && !now.is_some_and(|now| event.is_same_start(now)))
+        events.any(|event| !event.verified && !is_this_start(event))
+            || self.good.as_ref().is_some_and(is_another)
     }
 
     /// Whether the same was done as in another memory, whatever was seen since.
@@ -373,6 +525,28 @@ impl WriteRecord {
         self.end.as_ref().filter(|end| **end != WriteEnd::Good)
     }
 
+    /// What to know before it is started, if it is older than what ran when it was written: the other partition.
+    pub(crate) fn risk(&self) -> Option<String> {
+        let newer = self.ran().filter(|ran| self.version < *ran)?;
+        Some(format!(
+            "version {} IS OLDER than the {newer} that ran when it was written. If it is started, save nothing to flash, \
+             change nothing on the switch's web page, and go back after the test",
+            self.version
+        ))
+    }
+
+    /// The version that ran when it was written, which is the one of the other partition.
+    pub(crate) fn ran(&self) -> Option<Version> {
+        self.before.get(self.partition.other()).parsed_version()
+    }
+
+    /// Whether the other partition shows what it had. Another version than the one that ran then may have other words for it.
+    pub(crate) fn other_stayed(&self, partitions: &Partitions, running: Option<Version>) -> bool {
+        let other = self.partition.other();
+        let (before, now) = (self.before.get(other), partitions.get(other));
+        before == now || self.ran() != running && before.is_same_image(now)
+    }
+
     /// Whether the other partition changed as well, so that none is known to start.
     #[must_use]
     pub fn harmed_both(&self) -> bool {
@@ -441,6 +615,9 @@ pub struct SaidRecord {
     /// Whether this tool chose a partition since.
     #[serde(default)]
     pub chosen: bool,
+    /// Whether it is certainly about a write: the version that said it is known to say that nothing goes on otherwise.
+    #[serde(default)]
+    pub certain: bool,
 }
 
 impl SaidRecord {
@@ -449,6 +626,7 @@ impl SaidRecord {
             said,
             event: Event::at(when),
             chosen: false,
+            certain: false,
         }
     }
 }
@@ -489,6 +667,28 @@ pub struct StartRecord {
     /// The partition.
     pub partition: PartitionId,
     /// When it was seen.
+    #[serde(flatten)]
+    pub event: Event,
+}
+
+/// What the switch showed right after a start that this tool made. Nobody can have written anything since that start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenStart {
+    /// The partitions.
+    pub partitions: Partitions,
+    /// What it said about writes, if it did. That was about none.
+    pub said: Option<String>,
+    /// When it was seen.
+    #[serde(flatten)]
+    pub event: Event,
+}
+
+/// A start at which everything was good.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoodStart {
+    /// The version that ran.
+    pub version: Version,
+    /// When that was seen.
     #[serde(flatten)]
     pub event: Event,
 }
@@ -723,29 +923,60 @@ mod tests {
 
     #[test]
     fn starts_that_nobody_looked_at_are_known() {
+        let version = Version::parse("1.00.17");
+        let unverified = |memory: &FirmwareMemory, now| memory.is_unverified(now, version, false);
         let same = Some(at(1_000_600, 5600));
         let mut memory = FirmwareMemory::default();
-        assert!(!memory.is_unverified(None));
+        assert!(!unverified(&memory, None));
         memory.written = Some(write(Some(WriteEnd::Good)));
         // It did not start yet.
-        assert!(!memory.is_unverified(same));
+        assert!(!unverified(&memory, same));
         // Perhaps it did.
-        assert!(memory.is_unverified(None));
-        assert!(memory.is_unverified(Some(at(1_020_000, 8000))));
+        assert!(unverified(&memory, None));
+        assert!(unverified(&memory, Some(at(1_020_000, 8000))));
         memory.note_restart();
-        assert!(memory.is_unverified(same));
-        memory.note_verified();
-        assert!(!memory.is_unverified(same) && !memory.is_unverified(None));
+        assert!(unverified(&memory, same));
+        memory.note_verified(version.unwrap(), THEN);
+        assert!(!unverified(&memory, same) && !unverified(&memory, None));
         // The next one, with what was before known to be good.
         memory.activated = Some(activation());
-        assert!(!memory.is_unverified(same));
+        assert!(!unverified(&memory, same));
         memory.note_restart();
-        assert!(memory.is_unverified(same));
-        memory.note_verified();
+        assert!(unverified(&memory, same));
+        memory.note_verified(version.unwrap(), THEN);
         memory.note_foreign(said("x"));
-        assert!(!memory.is_unverified(same));
+        assert!(!unverified(&memory, same));
         memory.note_restart();
-        assert!(memory.is_unverified(same));
+        assert!(unverified(&memory, same));
+    }
+
+    /// What was good then says nothing about another one.
+    #[test]
+    fn another_start_than_the_good_one_is_not_verified() {
+        let version = Version::parse("1.00.17");
+        let mut memory = FirmwareMemory::default();
+        memory.note_verified(version.unwrap(), THEN);
+        let (same, later) = (Some(at(1_000_600, 5600)), Some(at(1_000_600, 500)));
+        for (now, running, differ, unverified) in [
+            (same, version, true, false),
+            (same, version, false, false),
+            (same, Version::parse("1.00.16"), false, true),
+            (same, None, false, true),
+            // The other one may have run in the meantime.
+            (later, version, true, true),
+            (None, version, true, true),
+            (later, version, false, false),
+        ] {
+            let found = memory.is_unverified(now, running, differ);
+            assert_eq!(found, unverified, "{now:?} {running:?} {differ}");
+        }
+        // However long that is ago, if somebody looks.
+        for day in 1..=100 {
+            memory.look(at(1_000_000 + day * 86400, 5000 + day * 86410));
+        }
+        assert!(!memory.is_unverified(Some(at(9_640_000, 8_646_000)), version, true));
+        memory.note_restart();
+        assert!(memory.is_unverified(Some(at(9_640_000, 8_646_000)), version, true));
     }
 
     /// Only one after it counts.
@@ -759,9 +990,10 @@ mod tests {
         assert!(memory.foreign.as_ref().unwrap().chosen);
         memory.note_foreign(said("y"));
         assert!(!memory.foreign.unwrap().chosen);
-        // An earlier version of this tool did not note them.
+        // An earlier version of this tool did not note them, nor what is certain.
         let old = r#"{"said": "x", "unix_time": 1, "uptime_s": 1}"#;
-        assert!(!serde_json::from_str::<SaidRecord>(old).unwrap().chosen);
+        let old: SaidRecord = serde_json::from_str(old).unwrap();
+        assert!(!old.chosen && !old.certain);
     }
 
     #[test]
@@ -802,18 +1034,36 @@ mod tests {
             failed: Some(Image::of(PartitionId::Two, &partitions)),
             ..FirmwareMemory::default()
         };
-        assert!(memory.trusts(PartitionId::One, &partitions));
-        assert!(!memory.trusts(PartitionId::Two, &partitions));
-        assert!(memory.is_way_back(PartitionId::One, &partitions));
-        assert!(!memory.is_way_back(PartitionId::Two, &partitions));
+        let ways = |memory: &FirmwareMemory, partitions: &Partitions| {
+            PartitionId::ALL.map(|id| memory.is_way_back(id, partitions))
+        };
+        assert_eq!(ways(&memory, &partitions), [true, false]);
         assert!(memory.failed_in(PartitionId::Two, &partitions));
         assert!(!memory.failed_in(PartitionId::One, &partitions));
-        let memory = FirmwareMemory {
+        // One that did not start is none, whatever it did before.
+        let mut memory = FirmwareMemory {
             trusted: Some(Image::of(PartitionId::Two, &partitions)),
             ran: Some(image.clone()),
             ..memory
         };
-        assert!(PartitionId::ALL.map(|id| memory.is_way_back(id, &partitions)) == [true; 2]);
+        assert_eq!(ways(&memory, &partitions), [true, false]);
+        memory.failed = None;
+        assert_eq!(ways(&memory, &partitions), [true, true]);
+        // Nor is one that is being written, or was not written well. It shows its old contents until the end.
+        memory.writing = Some(write(None));
+        assert_eq!(ways(&memory, &partitions), [true, false]);
+        memory.writing = None;
+        memory.written = Some(write(Some(WriteEnd::Restarted)));
+        assert_eq!(ways(&memory, &partitions), [true, false]);
+        memory.written = Some(write(Some(WriteEnd::Good)));
+        assert_eq!(ways(&memory, &partitions), [true, true]);
+        // Both are none if both got something, until one is known to start.
+        memory.written = Some(write(Some(WriteEnd::OtherChanged(String::new()))));
+        assert_eq!(ways(&memory, &partitions), [false, false]);
+        memory.note_started(Image::of(PartitionId::Two, &partitions));
+        assert_eq!(ways(&memory, &partitions), [true, true]);
+        memory.written = None;
+        memory.failed = Some(Image::of(PartitionId::Two, &partitions));
         partitions.second = partition("1.00.16");
         assert!(image.is_in(&partitions));
         assert!(!memory.failed_in(PartitionId::Two, &partitions));
@@ -822,6 +1072,256 @@ mod tests {
         partitions.first.size = Some(5);
         assert!(!image.is_in(&partitions));
         assert!(!memory.is_way_back(PartitionId::One, &partitions));
+    }
+
+    /// Another version of the firmware says the same in other words.
+    #[test]
+    fn the_way_back_is_found_whatever_version_shows_it() {
+        let then = Partition {
+            version: Some("IMG-1.00.16".to_owned()),
+            size: Some(5),
+            created: Some("2026/4/8_11:36".to_owned()),
+        };
+        let memory = FirmwareMemory {
+            trusted: Some(Image {
+                partition: PartitionId::One,
+                contents: then,
+            }),
+            ..FirmwareMemory::default()
+        };
+        for (version, size, created, known) in [
+            ("IMG-1.00.16", 5, "2026/4/8_11:36", true),
+            ("1.00.16", 5, "08-04-2026", true),
+            ("IMG-1.00.17", 5, "2026/4/8_11:36", false),
+            ("IMG-1.00.16", 6, "2026/4/8_11:36", false),
+            ("new", 5, "2026/4/8_11:36", false),
+        ] {
+            let now = Partitions {
+                first: Partition {
+                    version: Some(version.to_owned()),
+                    size: Some(size),
+                    created: Some(created.to_owned()),
+                },
+                ..Partitions::default()
+            };
+            assert_eq!(memory.is_way_back(PartitionId::One, &now), known, "{now:?}");
+        }
+    }
+
+    #[test]
+    fn what_ran_before_a_write_is_known() {
+        let (one, two) = (PartitionId::One, PartitionId::Two);
+        let mut memory = FirmwareMemory::default();
+        let mut now = partitions(two, "1.00.16", "1.00.17");
+        assert!(!memory.ran_before_write(one, &now));
+        let mut written = write(Some(WriteEnd::Good));
+        written.before = partitions(one, "1.00.16", "1.00.16");
+        memory.written = Some(written);
+        assert!(memory.ran_before_write(one, &now) && !memory.ran_before_write(two, &now));
+        // Both are, once it started.
+        assert!(!memory.explains(&now, None));
+        memory.written.as_mut().unwrap().expected = partition("1.00.17");
+        assert!(!memory.explains(&now, None));
+        memory.note_restart();
+        assert!(memory.explains(&now, None));
+        now.second = partition("1.00.18");
+        assert!(!memory.explains(&now, None));
+        now.second = partition("1.00.17");
+        // Somebody else may have written one before that start, and back after it.
+        assert!(memory.proves(&now, None));
+        memory.note_foreign(said("x"));
+        memory.note_restart();
+        assert!(memory.explains(&now, None) && !memory.proves(&now, None));
+        assert!(memory.ran_before_write(one, &now));
+        memory.foreign = None;
+        now.first = partition("1.00.15");
+        assert!(!memory.ran_before_write(one, &now) && !memory.explains(&now, None));
+        // Nor is one of which both got something.
+        now.first = partition("1.00.16");
+        assert!(memory.ran_before_write(one, &now));
+        memory.written.as_mut().unwrap().end = Some(WriteEnd::OtherChanged("x".to_owned()));
+        assert!(!memory.ran_before_write(one, &now));
+    }
+
+    /// Whatever is said or written after it.
+    #[test]
+    fn what_a_start_showed_is_known() {
+        let mut memory = FirmwareMemory::default();
+        let then = partitions(PartitionId::Two, "1.00.16", "1.00.17");
+        let seen = |text: &str| {
+            Some(SeenStart {
+                partitions: then.clone(),
+                said: Some(text.to_owned()),
+                event: Event::at(THEN),
+            })
+        };
+        let now = Some(at(1_000_600, 5600));
+        let none = None;
+        memory.note_seen(seen("x"), none);
+        memory.note_foreign(said("y"));
+        assert!(memory.proves(&then, now) && memory.says_since_start("x", now));
+        assert!(!memory.says_since_start("y", now));
+        // What is shown now may not be what started.
+        let mut other = then.clone();
+        other.first = partition("1.00.15");
+        assert!(!memory.proves(&other, now) && !memory.explains(&other, now));
+        // Another start may have come since.
+        for now in [None, Some(at(1_000_600, 500)), Some(at(1_020_000, 8000))] {
+            assert!(!memory.explains(&then, now) && !memory.says_since_start("x", now));
+        }
+        memory.look(at(1_000_600, 5600));
+        assert!(memory.proves(&then, Some(at(1_001_200, 6200))));
+        memory.look(at(1_001_200, 500));
+        assert!(!memory.explains(&then, Some(at(1_001_200, 6200))));
+        // What it says again after a start is no write by somebody else.
+        memory.note_restart();
+        assert_eq!(memory.seen, None);
+        memory.note_seen(seen("z"), none);
+        assert!(memory.foreign.is_some());
+        memory.note_seen(seen("y"), none);
+        assert_eq!(memory.foreign, None);
+        memory.note_foreign(said("y"));
+        memory.note_seen(None, none);
+        assert!(memory.foreign.is_some());
+    }
+
+    /// Another version can call it something else that nothing goes on.
+    #[test]
+    fn versions_whose_words_are_known_are_remembered() {
+        let version = |text| Version::parse(text).unwrap();
+        let mut memory = FirmwareMemory::default();
+        // The one that this tool was written for.
+        assert!(memory.knows_words(version("1.00.16")));
+        let (seen, other) = (version("1.00.17"), version("1.00.14"));
+        for (text, known) in [
+            (None, false),
+            (Some("Upgrade Fail"), false),
+            (Some(QUIET), true),
+        ] {
+            let seen_start = SeenStart {
+                partitions: Partitions::default(),
+                said: text.map(str::to_owned),
+                event: Event::at(THEN),
+            };
+            memory.note_seen(Some(seen_start), Some(seen));
+            assert_eq!(memory.knows_words(seen), known);
+            assert!(!memory.knows_words(other));
+        }
+        // Also when it does not run any more.
+        memory.note_restart();
+        memory.note_foreign(said("x"));
+        assert!(memory.knows_words(seen));
+        // Nothing is written while one runs that says something else.
+        let partitions = partitions(PartitionId::One, "1.00.14", "1.00.17");
+        let runs = Image::of(PartitionId::One, &partitions);
+        memory.note_writing(write(None), runs);
+        assert!(memory.knows_words(other));
+    }
+
+    #[test]
+    fn only_a_failure_in_words_that_are_known_is_certain() {
+        let mut memory = FirmwareMemory::default();
+        assert!(!memory.is_failure_certain());
+        for (text, certain, wanted) in [
+            ("Upgrade Fail, not finished", true, true),
+            ("Upgrade Fail, not finished", false, false),
+            ("Firmware Check Fail, not finished", true, false),
+            ("None, finished", true, false),
+        ] {
+            memory.note_foreign(SaidRecord {
+                certain,
+                ..said(text)
+            });
+            assert_eq!(memory.is_failure_certain(), wanted, "{text}");
+        }
+    }
+
+    /// It is the way back then.
+    #[test]
+    fn what_was_trusted_before_is_remembered() {
+        let partitions = partitions(PartitionId::One, "1.00.16", "1.00.17");
+        let image = |id| Image::of(id, &partitions);
+        let (one, two) = (image(PartitionId::One), image(PartitionId::Two));
+        let mut memory = FirmwareMemory::default();
+        memory.note_another(two.clone());
+        assert_eq!((&memory.trusted, &memory.ran), (&Some(two.clone()), &None));
+        memory.note_another(one.clone());
+        assert_eq!(
+            (&memory.trusted, &memory.ran),
+            (&Some(one.clone()), &Some(two.clone()))
+        );
+        // The same once more changes nothing.
+        memory.note_another(one.clone());
+        assert_eq!((memory.trusted, memory.ran), (Some(one), Some(two)));
+    }
+
+    /// Other words are no other contents if another version has them.
+    #[test]
+    fn a_partition_that_stayed_is_known_in_other_words() {
+        let mut record = write(Some(WriteEnd::Good));
+        record.before = partitions(PartitionId::One, "1.00.16", "1.00.16");
+        record.before.first.size = Some(5);
+        let same = record.before.clone();
+        let mut words = same.clone();
+        words.first.version = Some("v1.00.16".to_owned());
+        let mut size = words.clone();
+        size.first.size = Some(6);
+        let (then, other) = (Version::parse("1.00.16"), Version::parse("1.00.14"));
+        assert_eq!(record.ran(), then);
+        for (now, running, stayed) in [
+            (&same, then, true),
+            (&same, other, true),
+            (&words, then, false),
+            (&words, other, true),
+            (&words, None, true),
+            (&size, other, false),
+        ] {
+            assert_eq!(record.other_stayed(now, running), stayed, "{now:?}");
+        }
+    }
+
+    #[test]
+    fn starts_that_were_chosen_are_known() {
+        let mut memory = FirmwareMemory::default();
+        assert_eq!(memory.chosen_start(None), None);
+        memory.activated = Some(activation());
+        let start = memory.chosen_start(None).unwrap();
+        assert_eq!((start.partition, start.version), (PartitionId::Two, None));
+        assert_eq!(start.other, None);
+        let mut written = write(Some(WriteEnd::Good));
+        written.before = partitions(PartitionId::One, "1.00.16", "1.00.16");
+        memory.written = Some(written);
+        let version = |memory: &FirmwareMemory| {
+            let version = memory.chosen_start(None).unwrap().version;
+            version.unwrap().to_string()
+        };
+        assert_eq!(version(&memory), "1.00.17");
+        assert_eq!(
+            memory.chosen_start(None).unwrap().other,
+            Version::parse("1.00.16")
+        );
+        // Also after a restart, until it is known to be good.
+        memory.note_restart();
+        assert_eq!(version(&memory), "1.00.17");
+        memory.activated.as_mut().unwrap().partition = PartitionId::One;
+        assert_eq!(version(&memory), "1.00.16");
+        memory.note_verified(Version::parse("1.00.16").unwrap(), THEN);
+        for (saved_by, is_open) in [("1.00.15", false), ("1.00.16", false), ("1.00.17", true)] {
+            let start = memory.chosen_start(Version::parse(saved_by));
+            assert_eq!(start.is_some(), is_open, "{saved_by}");
+        }
+        assert_eq!(memory.chosen_start(None), None);
+    }
+
+    #[test]
+    fn writes_of_older_versions_are_told() {
+        let mut record = write(Some(WriteEnd::Good));
+        for (other, older) in [("1.00.16", false), ("1.00.17", false), ("1.00.18", true)] {
+            record.before = partitions(PartitionId::One, other, "1.00.19");
+            assert_eq!(record.risk().is_some(), older, "{other}");
+        }
+        record.before = Partitions::default();
+        assert_eq!(record.risk(), None);
     }
 
     /// Unless it is known to start.
@@ -910,6 +1410,15 @@ mod tests {
                 activated: Some(activation()),
                 foreign: Some(said("x")),
                 verified: Some(verification(1_000_600, 5600)),
+                good: Some(GoodStart {
+                    version: Version::parse("1.00.17").unwrap(),
+                    event: Event::at(THEN),
+                }),
+                seen: Some(SeenStart {
+                    partitions: Partitions::default(),
+                    said: Some("x".to_owned()),
+                    event: Event::at(THEN),
+                }),
                 started: Some(StartRecord {
                     partition: PartitionId::One,
                     event: Event::at(THEN),
@@ -918,6 +1427,7 @@ mod tests {
                 ran: Some(image.clone()),
                 failed: Some(image),
                 left_over: Some(said("x")),
+                quiet: [Version::parse("1.00.17").unwrap()].into(),
             };
             memory.look(at(1_006_000, 11_000));
             let text = serde_json::to_string(&memory).unwrap();

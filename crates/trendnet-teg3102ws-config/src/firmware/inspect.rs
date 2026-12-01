@@ -6,6 +6,7 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 
 use super::image::{self, Contents, FILE_LIMIT, SMALLEST_KERNEL, hex};
+use super::older::{Newest, Place};
 use super::problem::{Problem, ProblemKind};
 use super::state::HARDWARE;
 use super::version::Version;
@@ -57,6 +58,16 @@ impl Checks {
             ..Self::default()
         }
     }
+}
+
+/// Which versions are wanted although the switch does not need them. One does not mean the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllowedVersions {
+    /// The one that the switch already runs.
+    pub same: bool,
+    /// Ones that are older than that, than the one that is overwritten, or than the one that saved the settings. Only for
+    /// tests, and for going back: see [`super::older_risks`].
+    pub older: bool,
 }
 
 /// What TRENDnet's .zip says about the firmware in it.
@@ -341,23 +352,22 @@ impl Inspection {
         self.problems.is_empty() && self.contents.version.is_some()
     }
 
-    /// What speaks against this file for a switch with a firmware and a hardware version.
+    /// What speaks against this file for a switch with a firmware and a hardware version. What else the switch has counts as
+    /// well: see [`super::FirmwareStatus::compare`].
     #[must_use]
     pub fn compare(
         &self,
         firmware: Option<&str>,
         hardware: Option<&str>,
-        same_version: bool,
+        allowed: AllowedVersions,
     ) -> Vec<Problem> {
-        let mut problems = Vec::new();
+        let running = firmware.and_then(Version::parse);
+        let newest = Newest::of([(Place::Runs, running)]);
+        let mut problems: Vec<_> = self.older_than(newest, allowed).into_iter().collect();
         let mut problem = |kind, text: String| problems.push(Problem::new(kind, text));
         let shown = |text: Option<&str>| text.map_or_else(|| "unknown".to_owned(), one_line);
-        match (self.contents.version, firmware.and_then(Version::parse)) {
-            (Some(new), Some(old)) if new < old => problem(
-                ProblemKind::Older,
-                format!("the file has version {new}, which is older than the {old} of the switch"),
-            ),
-            (Some(new), Some(old)) if new == old && !same_version => problem(
+        match (self.contents.version, running) {
+            (Some(new), Some(old)) if new == old && !allowed.same => problem(
                 ProblemKind::Same,
                 format!(
                     "the switch already runs version {new}. Writing it again only makes sense for trying it out. \
@@ -388,6 +398,25 @@ impl Inspection {
             );
         }
         problems
+    }
+
+    /// What speaks against this file because it is older than the newest version that counts.
+    pub(crate) fn older_than(
+        &self,
+        newest: Option<Newest>,
+        allowed: AllowedVersions,
+    ) -> Option<Problem> {
+        let newest = newest.filter(|_| !allowed.older)?;
+        let version = self.contents.version?;
+        (version < newest.version).then(|| {
+            Problem::new(
+                ProblemKind::Older,
+                format!(
+                    "the file has version {version}, which is older than the {newest}. That can cost the settings, and is \
+                     only for tests, and for going back. --older-version allows it"
+                ),
+            )
+        })
     }
 
     /// What else has to be known about a file that is written to a switch.
@@ -484,7 +513,7 @@ mod tests {
         assert_eq!(kinds(&inspection.origin()), [ProblemKind::Checksum]);
         assert!(
             inspection
-                .compare(Some("v1.00.16"), Some("v1.0R"), false)
+                .compare(Some("v1.00.16"), Some("v1.0R"), AllowedVersions::default())
                 .is_empty()
         );
     }
@@ -566,7 +595,8 @@ mod tests {
             assert!(!package(&name, odd).0.is_empty(), "{odd}");
         }
         let (_, inspection) = package(&name, &history.replace("v1.0R", "v2.0R"));
-        let found = inspection.compare(Some("v1.00.16"), Some("v1.0R"), false);
+        let newer = AllowedVersions::default();
+        let found = inspection.compare(Some("v1.00.16"), Some("v1.0R"), newer);
         assert_eq!(kinds(&found), [ProblemKind::OtherModel]);
         let data = zip(&[(&name, &imag[..])], false);
         let inspection = Inspection::of("x.zip", &data, &checks(&firmware, &data));
@@ -639,24 +669,45 @@ mod tests {
         let firmware = Firmware::default();
         let data = firmware.package();
         let inspection = Inspection::of("x.zip", &data, &checks(&firmware, &data));
-        for (running, same, problem) in [
-            (Some("v1.00.16"), false, None),
-            (Some("v1.00.17"), false, Some(ProblemKind::Same)),
-            (Some("v1.00.17"), true, None),
-            (Some("v1.00.18"), false, Some(ProblemKind::Older)),
-            (Some("v1.00.18"), true, Some(ProblemKind::Older)),
-            (Some("new"), true, Some(ProblemKind::UnknownVersion)),
-            (None, true, Some(ProblemKind::UnknownVersion)),
+        let allow = |same, older| AllowedVersions { same, older };
+        let (none, same, older, all) = (
+            allow(false, false),
+            allow(true, false),
+            allow(false, true),
+            allow(true, true),
+        );
+        let unknown = Some(ProblemKind::UnknownVersion);
+        for (running, allowed, problem) in [
+            (Some("v1.00.16"), none, None),
+            (Some("v1.00.16"), all, None),
+            (Some("v1.00.17"), none, Some(ProblemKind::Same)),
+            (Some("v1.00.17"), same, None),
+            // One does not mean the other.
+            (Some("v1.00.17"), older, Some(ProblemKind::Same)),
+            (Some("v1.00.18"), same, Some(ProblemKind::Older)),
+            (Some("v1.00.18"), none, Some(ProblemKind::Older)),
+            (Some("v1.00.18"), older, None),
+            (Some("v1.00.18"), all, None),
+            (Some("IMG-1.00.100"), none, Some(ProblemKind::Older)),
+            (Some("new"), all, unknown),
+            (None, all, unknown),
         ] {
-            let found = inspection.compare(running, Some("v1.0R"), same);
+            let found = inspection.compare(running, Some("v1.0R"), allowed);
             assert_eq!(
                 kinds(&found),
                 problem.into_iter().collect::<Vec<_>>(),
-                "{running:?}"
+                "{running:?} {allowed:?}"
             );
+            // What helps is told.
+            let flag = match problem {
+                Some(ProblemKind::Older) => "--older-version",
+                Some(ProblemKind::Same) => "--same-version",
+                _ => "",
+            };
+            assert!(found.iter().all(|found| found.text.contains(flag)));
         }
-        for hardware in [None, Some("v2.0R")] {
-            let found = inspection.compare(Some("v1.00.16"), hardware, false);
+        for (hardware, allowed) in [(None, none), (Some("v2.0R"), none), (None, all)] {
+            let found = inspection.compare(Some("v1.00.16"), hardware, allowed);
             assert_eq!(kinds(&found), [ProblemKind::OtherModel]);
         }
     }

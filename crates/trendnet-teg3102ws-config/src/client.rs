@@ -718,7 +718,10 @@ impl Switch {
     ///
     /// When it is another switch, or when that cannot be told. Nothing must be changed then.
     pub async fn recognize(&mut self) -> Result<Identity> {
-        let identity = self.identity_now().await?;
+        let identity = match self.identity_now().await {
+            Err(error @ Error::Unavailable { .. }) => return Err(self.explain_absence(error)),
+            identity => identity?,
+        };
         let known = self.known_mac()?;
         let found = self.check_identity(&identity, known)?;
         if known.is_none()

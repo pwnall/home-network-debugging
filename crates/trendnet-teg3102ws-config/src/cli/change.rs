@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use trendnet_teg3102ws_config::actions::{AddressChange, check_password};
 use trendnet_teg3102ws_config::area::Risk;
 use trendnet_teg3102ws_config::clock::Target;
-use trendnet_teg3102ws_config::firmware::Version;
+use trendnet_teg3102ws_config::firmware::{Newest, Place, Version, older_risks};
 use trendnet_teg3102ws_config::settings::SnapshotDiff;
 use trendnet_teg3102ws_config::{
     Area, Change, Consent, Error, Guard, Guarded, Identity, Password, Plan, PortId, Snapshot,
@@ -670,14 +670,22 @@ async fn restart(switch: &mut Switch, yes: bool, json: bool) -> Result<ExitCode>
             print::note!("  {change}");
         }
     }
+    let mut is_other = false;
     // The partition for the next start may have been chosen on the web page, by somebody who did not restart.
     if let Ok(partitions) = switch.partitions().await
         && let Some(active) = partitions.active
     {
         let running = identity.firmware.as_deref().unwrap_or("unknown");
         let next = partitions.get(active);
-        if next.parsed_version().is_none() || next.parsed_version() != Version::parse(running) {
+        let version = Version::parse(running);
+        if next.parsed_version().is_none() || next.parsed_version() != version {
             print::note!("THE SWITCH RUNS {running}, AND WOULD START PARTITION {active}: {next}.");
+            is_other = true;
+        }
+        let saved_by = (Place::Saved, switch.saved_by()?);
+        let newest = Newest::of([(Place::Runs, version), saved_by]);
+        for risk in older_risks(next.parsed_version(), newest) {
+            print::note!("WARNING: {risk}.");
         }
     }
     if !yes {
@@ -692,7 +700,14 @@ async fn restart(switch: &mut Switch, yes: bool, json: bool) -> Result<ExitCode>
         .restart(|text| print::note!("{text}."))
         .await?
         .as_secs();
-    let text = format!("The switch restarted, and answers again after {took} s.");
+    let verify = match is_other {
+        true => format!(
+            " Save nothing to flash before `firmware verify -s {}` says that all is good.",
+            identity.key
+        ),
+        false => String::new(),
+    };
+    let text = format!("The switch restarted, and answers again after {took} s.{verify}");
     let value = json!({ "restarted": true, "seconds": took });
     print::done(&identity, json, value, &text)?;
     Ok(ExitCode::SUCCESS)

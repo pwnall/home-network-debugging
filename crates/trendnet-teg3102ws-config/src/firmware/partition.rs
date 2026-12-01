@@ -117,6 +117,12 @@ impl Partition {
         Version::parse(self.version.as_deref()?)
     }
 
+    /// Whether both are about the same image, also if two versions of the firmware say that in other words.
+    pub(crate) fn is_same_image(&self, other: &Self) -> bool {
+        let version = self.parsed_version();
+        version.is_some() && version == other.parsed_version() && self.size == other.size
+    }
+
     /// Whether everything about it is known.
     pub(crate) fn is_complete(&self) -> bool {
         self.parsed_version().is_some()

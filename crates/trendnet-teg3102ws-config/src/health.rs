@@ -393,8 +393,9 @@ fn judge_system(facts: &Facts, report: &mut Report) {
                 Severity::Problem,
                 "changes",
                 format!(
-                    "an earlier run ended in the middle of {count} changes. `unfinished show` lists them, and \
-                     `unfinished undo` puts the old values back"
+                    "an earlier run ended in the middle of {count} changes. {} lists them, and {} puts the old values back",
+                    command_for(&facts.key, "unfinished show"),
+                    command_for(&facts.key, "unfinished undo --yes")
                 ),
             );
         }

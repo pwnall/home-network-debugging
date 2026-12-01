@@ -3,7 +3,7 @@
 //! What it does by default is what was seen once on a real switch, with version 1.00.16 in both partitions. What was not
 //! seen, or is only a guess, has a knob: `docs/switch-analysis.md` has the details.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -126,6 +126,8 @@ pub fn make_older(memory: &mut FirmwareMemory, seconds: u64) {
         .map(|record| &mut record.event)
         .chain(memory.activated.iter_mut().map(|record| &mut record.event))
         .chain(memory.started.iter_mut().map(|record| &mut record.event))
+        .chain(memory.seen.iter_mut().map(|record| &mut record.event))
+        .chain(memory.good.iter_mut().map(|record| &mut record.event))
         .chain(said.map(|record| &mut record.event));
     for event in events {
         for moment in [Some(&mut event.when), event.last_look.as_mut()]
@@ -155,6 +157,30 @@ pub enum Ends {
     /// The switch restarts in the middle.
     Restarts,
 }
+
+/// What a version does that is older than the one that saved the settings. None was tried, so all of it is a guess.
+#[derive(Debug, Clone, Default)]
+pub struct Older {
+    /// Starts with the settings of the factory.
+    pub loses_settings: bool,
+    /// Also saves them, so that the newer version gets them as well.
+    pub resets_saved: bool,
+    /// Also has the address of the factory.
+    pub moves: bool,
+    /// Also has the password of the factory.
+    pub forgets_password: bool,
+    /// Does not know the questions about uploads and writes.
+    pub does_not_tell: bool,
+    /// What it says instead of that nothing is being written.
+    pub says: Option<&'static str>,
+    /// Shows the partitions in other words.
+    pub shows_otherwise: bool,
+    /// Paths that it does not know.
+    pub lacks: BTreeSet<&'static str>,
+}
+
+/// The version that saved the settings.
+const SAVED_BY: &str = "v1.00.16";
 
 #[derive(Debug, Clone)]
 struct Write {
@@ -235,6 +261,8 @@ pub struct Firmware {
     pub upgrade_status_hangs_up: bool,
     /// A partition that does not start, so that the other one does. What is active stays. A guess.
     pub does_not_start: Option<u8>,
+    /// What an older version does.
+    pub older: Older,
 
     // Records.
     /// Whether the partitions were looked at with a file that was checked.
@@ -290,6 +318,7 @@ impl Firmware {
             upgrade_status_fails: None,
             upgrade_status_hangs_up: false,
             does_not_start: None,
+            older: Older::default(),
             looked: false,
             is_slow: false,
             uploads: Vec::new(),
@@ -303,6 +332,21 @@ impl Firmware {
         let index = usize::from(partition) - 1;
         self.shown[index] = shown.clone();
         self.flash[index] = shown;
+    }
+
+    /// Whether an older version runs than the one that saved the settings.
+    pub fn is_old(&self) -> bool {
+        self.version.as_str() < SAVED_BY
+    }
+
+    /// Whether the version that runs knows the questions about uploads and writes.
+    pub fn tells(&self) -> bool {
+        !self.does_not_tell && !(self.older.does_not_tell && self.is_old())
+    }
+
+    /// Whether the version that runs does not know a path.
+    pub fn lacks(&self, path: &str) -> bool {
+        self.is_old() && self.older.lacks.contains(path)
     }
 
     pub fn is_writing(&self) -> bool {
@@ -400,10 +444,15 @@ impl Firmware {
     /// The area `firmware`.
     pub fn show(&self) -> Value {
         let [first, second] = &self.shown;
+        let otherwise = self.older.shows_otherwise && self.is_old();
+        let version = |shown: &Shown| match otherwise {
+            true => shown.version.replace("IMG-", "v"),
+            false => shown.version.clone(),
+        };
         json!({
             "Image1CreatedTime": first.created, "Image1Size": first.size, "Image2CreatedTime": second.created,
-            "Image2Size": second.size, "activePartition": self.active, "partition1Version": first.version,
-            "partition2Version": second.version,
+            "Image2Size": second.size, "activePartition": self.active, "partition1Version": version(first),
+            "partition2Version": version(second),
         })
     }
 
@@ -426,6 +475,11 @@ impl Firmware {
         let first = self.says_first.pop_front();
         let finish = self.finish && first.is_none();
         let status = first.unwrap_or_else(|| self.status.clone());
+        let says = self.older.says.filter(|_| self.is_old());
+        let status = match says {
+            Some(says) if status == "None" => says.to_owned(),
+            _ => status,
+        };
         json!({ "upgradeFinish": finish, "upgradeStatus": status })
     }
 

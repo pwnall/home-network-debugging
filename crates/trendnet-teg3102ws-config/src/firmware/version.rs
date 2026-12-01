@@ -58,6 +58,13 @@ impl Version {
     }
 }
 
+/// Whether a version is older than another one. Not if one of them is not known.
+pub(crate) fn is_older(version: Option<Version>, than: Option<Version>) -> bool {
+    version
+        .zip(than)
+        .is_some_and(|(version, than)| version < than)
+}
+
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{:02}.{:02}", self.major, self.minor, self.patch)
@@ -143,6 +150,11 @@ mod tests {
             ("1.99.99", "2.00.00"),
         ] {
             assert!(version(older) < version(newer), "{older} {newer}");
+            let (older, newer) = (Version::parse(older), Version::parse(newer));
+            assert!(is_older(older, newer) && !is_older(newer, older));
+            assert!(!is_older(older, older));
+            // One that is not known is not older.
+            assert!(!is_older(None, newer) && !is_older(older, None));
         }
     }
 }

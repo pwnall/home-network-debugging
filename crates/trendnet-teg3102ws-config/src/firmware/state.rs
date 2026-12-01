@@ -3,10 +3,12 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use super::inspect::{AllowedVersions, Inspection};
 use super::memory::{Event, FirmwareMemory, Moment, SaidRecord, WriteEnd, WriteRecord};
+use super::older::{Newest, OtherStart, Place};
 use super::partition::{PartitionId, Partitions};
 use super::problem::{Problem, ProblemKind};
-use super::version::Version;
+use super::version::{Version, is_older};
 use crate::api::Request;
 use crate::area::Area;
 use crate::client::{Identity, MODEL, Switch};
@@ -36,6 +38,9 @@ const MEMORY: f64 = 70.0;
 const IDLE: &str = "None";
 const DONE: [&str; 2] = ["Upgrade Success", "Upgrade Finish"];
 
+/// What a write goes on with, before it says that it is done or failed.
+const WRITING: [&str; 2] = ["Image Erasing", "Image Writing"];
+
 /// What it says before it erases anything. Uploads are checked then as well, whether they are written or not.
 const BEFORE_WRITE: [&str; 4] = [
     "Downloading",
@@ -43,6 +48,9 @@ const BEFORE_WRITE: [&str; 4] = [
     "Firmware Check",
     "Firmware Check Fail",
 ];
+
+/// What is shown of a switch on which nothing goes on, and which did not write anything.
+pub(super) const QUIET: &str = "None, not finished";
 
 /// What is wrong with a partition that has the same since.
 pub(super) const FAILED: &str = "which did not start, or was not written well by somebody else, and still has the same contents";
@@ -149,6 +157,15 @@ impl UpgradeStatus {
         status.is_some_and(|status| BEFORE_WRITE.contains(&status))
     }
 
+    /// Whether its text is one that 1.00.16 has. Another version may have others, also while nothing goes on.
+    pub(super) fn is_known(&self) -> bool {
+        let is = |status: &str| {
+            let mut known = DONE.iter().chain(&WRITING);
+            status == IDLE || known.any(|known| status.eq_ignore_ascii_case(known))
+        };
+        self.is_before_write() || self.failure().is_some() || self.status.as_deref().is_some_and(is)
+    }
+
     /// Whether somebody wrote firmware since the last start, or is at it, or may be.
     #[must_use]
     pub fn may_have_written(&self) -> bool {
@@ -233,96 +250,124 @@ pub(super) fn is_failed_write(text: &str) -> bool {
     is_failure(text) && !BEFORE_WRITE.iter().any(|before| text.starts_with(before))
 }
 
-/// What a person can do if the switch restarted since something happened, and only this tool does not know that.
-fn way_out(key: &str, event: &Event, partitions: &Partitions, now: Option<Moment>) -> String {
-    let may_be_over = now.is_some_and(|now| !event.may_be_same_start(now));
-    let active = partitions.active.filter(|_| may_be_over);
-    active.map_or_else(String::new, |active| {
-        format!(
-            ". If it did restart since then, and runs, somebody can say so: {}",
-            trust_command(key, active)
-        )
-    })
+/// What matters for the next start of a switch.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NextStart<'a> {
+    /// What the configuration calls it.
+    pub(super) key: &'a str,
+    /// What this tool did.
+    pub(super) memory: &'a FirmwareMemory,
+    /// What it shows for the partitions.
+    pub(super) partitions: &'a Partitions,
+    /// The version that runs.
+    pub(super) running: Option<Version>,
+    /// When.
+    pub(super) now: Option<Moment>,
 }
 
-/// Why the next start may be from a partition that somebody else did not write well, unless this tool chose one since.
-fn foreign_failure(
-    key: &str,
-    memory: &FirmwareMemory,
-    partitions: &Partitions,
-    now: Option<Moment>,
-) -> Option<String> {
-    let foreign = memory.foreign_failure()?;
-    if foreign.chosen || foreign.event.restarted {
-        return None;
+impl NextStart<'_> {
+    fn command(&self, command: &str) -> String {
+        command_for(self.key, command)
     }
-    Some(format!(
-        "somebody else wrote firmware, and that did not end well ({}). Which partition that was is not known, and the next \
-         start may be from it. Do not restart the switch, and do not pull its plug, before it was written again, with what \
-         wrote it, or before the other one was chosen, if somebody knows which: {}, or 2{}",
-        foreign.said,
-        command_for(key, "firmware activate 1 --yes --i-know"),
-        way_out(key, &foreign.event, partitions, now)
-    ))
-}
 
-/// Why nothing may start after a write of which both partitions may have got something, or after which somebody else wrote
-/// the other one.
-pub(super) fn harmed_both(
-    key: &str,
-    memory: &FirmwareMemory,
-    partitions: &Partitions,
-    now: Option<Moment>,
-) -> Option<String> {
-    let written = memory.written_since_start()?;
-    let other = written.partition.other();
-    let (before, shown) = (written.before.get(other), partitions.get(other));
-    if !written.harmed_both() && before == shown {
-        return None;
+    fn activate(&self, partition: PartitionId) -> String {
+        self.command(&format!("firmware activate {partition} --yes --i-know"))
     }
-    Some(format!(
-        "this tool wrote partition {} only, and partition {other} changed as well since the last start, so that neither is \
-         known to start: it had {before}, and shows {shown}. What runs, runs from the memory, and may be all that is left. \
-         Do not restart the switch, do not pull its plug, and get help{}",
-        written.partition,
-        way_out(key, &written.event, partitions, now)
-    ))
-}
 
-/// Why a switch on which nothing is being written must not be restarted now.
-pub(super) fn why_not_restart(
-    key: &str,
-    memory: &FirmwareMemory,
-    partitions: &Partitions,
-    now: Option<Moment>,
-) -> Option<String> {
-    let harm = harmed_both(key, memory, partitions, now);
-    if let Some(harm) = harm.or_else(|| foreign_failure(key, memory, partitions, now)) {
-        return Some(harm);
+    /// What a person can do if the switch restarted since something happened, and only this tool does not know that.
+    fn way_out(&self, event: &Event) -> String {
+        let may_be_over = self.now.is_some_and(|now| !event.may_be_same_start(now));
+        let active = self.partitions.active.filter(|_| may_be_over);
+        active.map_or_else(String::new, |active| {
+            format!(
+                ". If it did restart since then, and runs, somebody can say so: {}",
+                trust_command(self.key, active)
+            )
+        })
     }
-    let bad = memory.bad_write();
-    if !memory.waits() && bad.is_none() && memory.failed.is_none() {
-        return None;
-    }
-    let Some(active) = partitions.active else {
-        return Some(
-            "the switch does not say which partition the next start is from, after firmware was written or chosen. Do not \
-             restart it, and do not pull its plug until that is known"
-                .to_owned(),
-        );
-    };
-    let why = match bad {
-        Some((written, end)) if written.partition == active => {
-            format!("whose last write did not end well: {end}")
+
+    /// Why the next start may be from a partition that somebody else did not write well, unless this tool chose one since.
+    fn foreign_failure(&self) -> Option<String> {
+        let foreign = self.memory.foreign_failure()?;
+        if foreign.chosen || foreign.event.restarted {
+            return None;
         }
-        _ if memory.failed_in(active, partitions) => FAILED.to_owned(),
-        _ => return None,
-    };
-    let command = format!("firmware activate {} --yes --i-know", active.other());
-    Some(format!(
-        "the switch would start from partition {active}, {why}. Choose the other one first: {}",
-        command_for(key, &command)
-    ))
+        let ran = |id: &PartitionId| self.memory.ran_before_write(*id, self.partitions);
+        let ran = PartitionId::ALL.into_iter().find(ran);
+        let (or_not, choice) = match ran.filter(|_| !foreign.certain) {
+            // The other one is the one that says this, if it is a version with other words.
+            Some(ran) => (
+                ", or the version that runs says this while nothing goes on",
+                format!(
+                    "partition {ran} was chosen, if nobody else wrote that one: {}. It ran before the other one was written, \
+                     and shows the same since",
+                    self.activate(ran)
+                ),
+            ),
+            None => (
+                "",
+                format!(
+                    "the other one was chosen, if somebody knows which: {}, or 2",
+                    self.activate(PartitionId::One)
+                ),
+            ),
+        };
+        Some(format!(
+            "somebody else wrote firmware, and that did not end well ({}){or_not}. Which partition that was is not known, and \
+             the next start may be from it. Do not restart the switch, and do not pull its plug, before it was written \
+             again, with what wrote it, or before {choice}{}",
+            foreign.said,
+            self.way_out(&foreign.event)
+        ))
+    }
+
+    /// Why nothing may start after a write of which both partitions may have got something, or after which somebody else
+    /// wrote the other one.
+    pub(super) fn harmed_both(&self) -> Option<String> {
+        let written = self.memory.written_since_start()?;
+        if !written.harmed_both() && written.other_stayed(self.partitions, self.running) {
+            return None;
+        }
+        let other = written.partition.other();
+        let (before, shown) = (written.before.get(other), self.partitions.get(other));
+        Some(format!(
+            "this tool wrote partition {} only, and partition {other} changed as well since the last start, so that neither \
+             is known to start: it had {before}, and shows {shown}. What runs, runs from the memory, and may be all that is \
+             left. Do not restart the switch, do not pull its plug, and get help{}",
+            written.partition,
+            self.way_out(&written.event)
+        ))
+    }
+
+    /// Why a switch on which nothing is being written must not be restarted now.
+    pub(super) fn why_not_restart(&self) -> Option<String> {
+        if let Some(harm) = self.harmed_both().or_else(|| self.foreign_failure()) {
+            return Some(harm);
+        }
+        let memory = self.memory;
+        let bad = memory.bad_write();
+        if !memory.waits() && bad.is_none() && memory.failed.is_none() {
+            return None;
+        }
+        let Some(active) = self.partitions.active else {
+            return Some(
+                "the switch does not say which partition the next start is from, after firmware was written or chosen. Do \
+                 not restart it, and do not pull its plug until that is known"
+                    .to_owned(),
+            );
+        };
+        let why = match bad {
+            Some((written, end)) if written.partition == active => {
+                format!("whose last write did not end well: {end}")
+            }
+            _ if memory.failed_in(active, self.partitions) => FAILED.to_owned(),
+            _ => return None,
+        };
+        Some(format!(
+            "the switch would start from partition {active}, {why}. Choose the other one first: {}",
+            self.activate(active.other())
+        ))
+    }
 }
 
 /// What is known about the firmware of a switch.
@@ -392,9 +437,66 @@ impl FirmwareStatus {
         if let Some(why) = self.why_busy() {
             return busy(why);
         }
-        let key = &self.switch.key;
-        why_not_restart(key, &self.memory, &self.partitions, self.moment())
-            .map(|why| Problem::new(ProblemKind::Partitions, why))
+        let why = self.next_start().why_not_restart();
+        why.map(|why| Problem::new(ProblemKind::Partitions, why))
+    }
+
+    /// What matters for the next start.
+    pub(super) fn next_start(&self) -> NextStart<'_> {
+        NextStart {
+            key: &self.switch.key,
+            memory: &self.memory,
+            partitions: &self.partitions,
+            running: self.running_version(),
+            now: self.moment(),
+        }
+    }
+
+    /// The version that ran when this tool saved the settings last, if it is understood.
+    #[must_use]
+    pub fn saved_by(&self) -> Option<Version> {
+        Version::parse(self.flash.saved_firmware.as_deref()?)
+    }
+
+    /// Whether an older version runs than that one.
+    pub(super) fn is_saved_by_newer(&self) -> bool {
+        is_older(self.running_version(), self.saved_by())
+    }
+
+    /// The newest of what a file has to be compared with: the version that runs, the one that saved the settings, which both
+    /// partitions use, and the one that an installation would write over. If it is not known which that is, it is either.
+    #[must_use]
+    pub fn newest(&self) -> Option<Newest> {
+        let target = self.target();
+        let others = PartitionId::ALL
+            .into_iter()
+            .filter(|id| target.is_none_or(|target| target == *id))
+            .map(|id| {
+                let version = self.partitions.get(id).parsed_version();
+                (Place::Partition(id), version)
+            });
+        let runs = (Place::Runs, self.running_version());
+        Newest::of([runs].into_iter().chain(others).chain([self.saved()]))
+    }
+
+    fn saved(&self) -> (Place, Option<Version>) {
+        (Place::Saved, self.saved_by())
+    }
+
+    /// The newest of what a partition has to be compared with that is to start: the version that runs, and the one that saved
+    /// the settings.
+    pub(super) fn newest_user(&self) -> Option<Newest> {
+        Newest::of([(Place::Runs, self.running_version()), self.saved()])
+    }
+
+    /// What speaks against a file for this switch: its hardware, and its versions.
+    #[must_use]
+    pub fn compare(&self, file: &Inspection, allowed: AllowedVersions) -> Vec<Problem> {
+        let (version, hardware) = (self.version.as_deref(), self.hardware.as_deref());
+        let mut problems = file.compare(version, hardware, allowed);
+        let is_told = problems.iter().any(|it| it.kind == ProblemKind::Older);
+        problems.extend(file.older_than(self.newest(), allowed).filter(|_| !is_told));
+        problems
     }
 
     /// The partition from which the switch probably started: the active one, if nothing that is known speaks against it.
@@ -449,7 +551,8 @@ impl FirmwareStatus {
         }
         let other = active.other();
         let stay = match self.partitions.get(other).parsed_version() {
-            Some(version) if version == running => format!(
+            // Nobody stays with one that does not know all of the settings.
+            Some(version) if version == running && !self.is_saved_by_newer() => format!(
                 "To stay with the version that runs: {}. ",
                 self.command(&format!("firmware activate {other} --yes --i-know"))
             ),
@@ -501,6 +604,44 @@ impl FirmwareStatus {
         let running = self.running_version();
         let other = self.partitions.get(active.other());
         running.is_some() && other.parsed_version() != running
+    }
+
+    /// The partition whose version runs, if the other one has another version, also while something else may be going on.
+    pub(super) fn shown(&self) -> Option<PartitionId> {
+        // What the switch shows may have changed since the start.
+        let is_known = self.memory.foreign_since_start().is_none() || self.explains();
+        let running = self.running_version();
+        // Not if another version runs than when this tool wrote: a start that nobody saw came after that.
+        let has_started = |written: &WriteRecord| {
+            let ran = written.ran();
+            ran.is_some() && ran != running
+        };
+        let written = self.memory.written_since_start();
+        let is_known = is_known && written.is_none_or(has_started);
+        PartitionId::ALL.into_iter().find(|partition| {
+            let runs = self.partitions.get(*partition).parsed_version() == running;
+            is_known && runs && self.version_shows(*partition)
+        })
+    }
+
+    /// Whether it is certain that this is the partition that runs: this tool saw the start, or knows what both had then.
+    /// Otherwise, somebody may have written one since.
+    pub(super) fn is_certain(&self, shown: PartitionId) -> bool {
+        let memory = &self.memory;
+        memory.proves(&self.partitions, self.moment())
+            || self.started_from() == Ok(shown) && self.saw_start(shown).is_ok()
+    }
+
+    fn explains(&self) -> bool {
+        self.memory.explains(&self.partitions, self.moment())
+    }
+
+    /// The partition that has a newer version than the one that runs.
+    pub(super) fn newer(&self) -> Option<PartitionId> {
+        let running = self.running_version();
+        PartitionId::ALL
+            .into_iter()
+            .find(|id| is_older(running, self.partitions.get(*id).parsed_version()))
     }
 
     /// Whether this tool made the last start, and the active partition was that before and after it.
@@ -587,6 +728,12 @@ impl FirmwareStatus {
         let restart = self.command("restart --yes");
         let save = self.command("flash save --yes");
         match self.flash.unsaved {
+            // The newer version would get what this one saves.
+            Some(_) if self.is_saved_by_newer() => {
+                format!(
+                    "{restart} (what is not saved is better lost, as a newer version saved the settings)"
+                )
+            }
             Some(_) => {
                 format!("save what is not saved ({save}), or put it back, and then {restart}")
             }
@@ -827,7 +974,18 @@ impl Switch {
     ///
     /// When the switch cannot be read, or the memory of this tool is damaged.
     pub async fn firmware_status(&mut self) -> Result<FirmwareStatus> {
-        let switch = self.recognize().await?;
+        let switch = match self.recognize().await {
+            Ok(switch) => switch,
+            Err(error) => return Err(self.explain_absence(error)),
+        };
+        let running = switch.firmware.clone();
+        match self.read_firmware_status(switch).await {
+            Err(error) => Err(self.explain_silence(error, running.as_deref())),
+            status => status,
+        }
+    }
+
+    async fn read_firmware_status(&mut self, switch: Identity) -> Result<FirmwareStatus> {
         let (upgrade, memory) = self.look_at_firmware().await?;
         let upload = Told::of(self.upload_status().await)
             .unwrap_or_else(|error| Told::DoesNotSay(error.chain()));
@@ -858,6 +1016,40 @@ impl Switch {
             unix_time,
             switch,
         })
+    }
+
+    /// The start for which this tool chose a partition, as far as that can be told without the switch.
+    fn chosen_start(&self) -> Option<OtherStart> {
+        let mac = self.known_mac().ok().flatten()?;
+        let memory = self.store()?.firmware_of(mac).ok()?;
+        memory.chosen_start(self.saved_by().ok().flatten())
+    }
+
+    /// Says what may have become of a switch that cannot be looked at, if this tool chose another start for it.
+    pub(crate) fn explain_absence(&self, error: Error) -> Error {
+        match self.chosen_start() {
+            Some(start) => start.explain(error),
+            None => error,
+        }
+    }
+
+    /// Says what is so with a switch that answers, but not all that has to be known, if this tool chose another start for it.
+    fn explain_silence(&self, error: Error, running: Option<&str>) -> Error {
+        let is_answer = matches!(
+            error,
+            Error::Unavailable { .. }
+                | Error::Status {
+                    status: 400..500,
+                    ..
+                }
+                | Error::Answer { .. }
+                | Error::Api { .. }
+                | Error::Forbidden { .. }
+        );
+        match self.chosen_start().filter(|_| is_answer) {
+            Some(start) => start.explain_silence(error, running),
+            None => error,
+        }
     }
 
     /// Asks whether firmware is being written, and notes what that means. Returns that together with what this tool
@@ -892,7 +1084,9 @@ impl Switch {
         if memory.writing.is_some() {
             return Ok((told, memory));
         }
-        let now = moment(&self.system().await?);
+        let system = self.system().await?;
+        let now = moment(&system);
+        let running = system.firmware.as_deref().and_then(Version::parse);
         // What a start ended is not told any more, also if nothing shows that start.
         let may_be_about = |event: &Event| match now {
             Some(now) => event.may_be_same_start(now),
@@ -911,6 +1105,8 @@ impl Switch {
         });
         let is_own = is_own && !is_later;
         let said = status.to_string();
+        // Nobody can have written anything before the start that this tool made was over.
+        let is_about_none = memory.says_since_start(&said, now);
         let finished = UpgradeStatus {
             finished: Some(true),
             ..status.clone()
@@ -919,16 +1115,17 @@ impl Switch {
             let is_same = foreign.said == said || foreign.said == finished.to_string();
             (is_before || is_same) && may_be_about(&foreign.event)
         });
-        if is_own || is_known {
+        if is_own || is_known || is_about_none {
             return Ok((told, memory));
         }
-        let record = SaidRecord::new(
-            said,
-            now.unwrap_or(Moment {
-                unix_time: crate::unix_time(),
-                uptime_s: 0,
-            }),
-        );
+        let when = now.unwrap_or(Moment {
+            unix_time: crate::unix_time(),
+            uptime_s: 0,
+        });
+        let record = SaidRecord {
+            certain: running.is_some_and(|running| memory.knows_words(running)),
+            ..SaidRecord::new(said, when)
+        };
         if let Some(mac) = mac {
             memory = self.change_firmware_memory(mac, |memory| {
                 // Another run of this tool may have begun in the meantime.
@@ -1104,6 +1301,7 @@ pub(crate) mod tests {
                 unsaved: None,
                 save_in_doubt_unix_time: None,
                 saved_unix_time: Some(1),
+                saved_firmware: Some("v1.00.16".to_owned()),
                 since_saved: Some(Differences::default()),
             },
             way: None,
@@ -1293,6 +1491,78 @@ pub(crate) mod tests {
             let why = status.runs_from().unwrap_err();
             let command = "`firmware trust 1 --yes --i-know -s switch`";
             assert!(why.contains(command), "{why}");
+        }
+    }
+
+    #[test]
+    fn files_are_compared_with_all_that_counts() {
+        let newest = |status: &FirmwareStatus| status.newest().map(|newest| newest.to_string());
+        let mut status = ready();
+        assert_eq!(newest(&status).as_deref(), Some("1.00.16 that runs"));
+        // What would be written over, and not what stays.
+        status.partitions.second = partition("1.00.18");
+        status.memory.verified = Some(VerificationRecord {
+            partition: PartitionId::One,
+            version: Version::parse("1.00.16").unwrap(),
+            when: at(NOW, 4 * 86400),
+            first_unix_time: NOW,
+            partitions: status.partitions.clone(),
+        });
+        assert_eq!(status.target(), Some(PartitionId::Two));
+        assert_eq!(newest(&status).as_deref(), Some("1.00.18 in partition 2"));
+        status.flash.saved_firmware = Some("v1.00.19".to_owned());
+        let saved = "1.00.19 that saved the settings";
+        assert_eq!(newest(&status).as_deref(), Some(saved));
+        // Either, if it is not known which one that is.
+        status.flash.saved_firmware = None;
+        status.memory = FirmwareMemory::default();
+        status.partitions.first = partition("1.00.20");
+        assert_eq!(status.target(), None);
+        assert_eq!(newest(&status).as_deref(), Some("1.00.20 in partition 1"));
+        // What is not understood does not count.
+        status.version = None;
+        status.partitions = Partitions::default();
+        status.flash.saved_firmware = Some("new".to_owned());
+        assert_eq!((newest(&status), status.saved_by()), (None, None));
+    }
+
+    /// Both partitions would get what it does not know.
+    #[test]
+    fn nobody_is_told_to_save_with_an_older_version() {
+        let mut status = ready();
+        status.flash.unsaved = Some(Default::default());
+        assert!(status.restart().contains("`flash save --yes -s switch`"));
+        status.flash.saved_firmware = Some("v1.00.17".to_owned());
+        assert!(status.is_saved_by_newer());
+        let text = status.restart();
+        assert!(!text.contains("flash save"), "{text}");
+        assert!(text.starts_with("`restart --yes -s switch`"), "{text}");
+        status.flash.unsaved = None;
+        assert_eq!(status.restart(), "`restart --yes -s switch`");
+    }
+
+    /// The one that ran is the one that is not known to say something else while nothing goes on.
+    #[test]
+    fn words_that_are_not_known_lead_to_the_partition_that_ran() {
+        let mut status = ready();
+        let mut written = write_record(PartitionId::Two, NOW - 5 * 86400);
+        written.event.restarted = true;
+        status.memory.written = Some(written);
+        let mut failure = said("Upgrade Fail, not finished", NOW - 100);
+        for (certain, first, or_two) in [
+            (true, "1.00.16", true),
+            (false, "1.00.16", false),
+            // It is not what it was.
+            (false, "1.00.15", true),
+        ] {
+            failure.certain = certain;
+            status.memory.foreign = Some(failure.clone());
+            status.partitions.first = partition(first);
+            let text = status.danger().unwrap().text;
+            assert_eq!(text.contains("`, or 2"), or_two, "{text}");
+            let command = "`firmware activate 1 --yes --i-know -s switch`";
+            assert!(text.contains(command) && !text.contains("activate 2"));
+            assert!(text.contains("did not end well"));
         }
     }
 
@@ -1565,6 +1835,25 @@ pub(crate) mod tests {
         };
         let idle = status(json!(false), json!("None"));
         assert!(idle.is_idle() && !idle.is_working());
+        assert_eq!(idle.to_string(), QUIET);
+        // Other versions may have other words.
+        for (text, known) in [
+            ("None", true),
+            ("Downloading", true),
+            ("Firmware Check", true),
+            ("Image Erasing", true),
+            ("Image Writing", true),
+            ("Upgrade Success", true),
+            ("Upgrade Fail", true),
+            ("Idle", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                status(json!(false), json!(text)).is_known(),
+                known,
+                "{text}"
+            );
+        }
         let done = status(json!(true), json!("Upgrade Finish"));
         assert!(done.is_success() && !done.is_working());
         for text in ["Download Fail", "Firmware Check Fail", "Image Write Error"] {

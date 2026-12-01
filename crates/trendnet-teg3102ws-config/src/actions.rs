@@ -13,6 +13,7 @@ use crate::api::{Job, NewAddress, Request};
 use crate::area::Area;
 use crate::client::{JobResult, Login, Password, Switch};
 use crate::error::{Aftermath, Error, Result};
+use crate::firmware::{OtherStart, PartitionId};
 use crate::json::Lenient;
 use crate::port::PortId;
 use crate::settings::{AreaSettings, Diff};
@@ -347,13 +348,25 @@ impl Switch {
     /// # Errors
     ///
     /// When this is another switch than before, when it refuses, or when it does not come back in time. When firmware is
-    /// being written, and when the switch would start from a partition that was not written well.
+    /// being written, and when the switch would start from a partition that was not written well. [`Error::NotChecked`] means
+    /// that it was to start another version, and may have come up with another address and password, or does not know what it is
+    /// asked.
     pub async fn restart(&mut self, mut progress: impl FnMut(&str)) -> Result<Duration> {
         let _lock = self.begin_writing().await?;
         let other_firmware = self.check_next_start().await?;
         // What is active before and after a restart is what started. One that does not tell can be restarted nevertheless.
-        let active = self.partitions().await.ok().and_then(|now| now.active);
-        let uptime = self.system().await?.uptime_s;
+        let partitions = self.partitions().await.ok();
+        let active = partitions.as_ref().and_then(|now| now.active);
+        let system = self.system().await?;
+        let before = Before {
+            active,
+            uptime: system.uptime_s,
+            other: partitions.and_then(|now| OtherStart::next(system.firmware.as_deref(), &now)),
+            limit: match other_firmware {
+                true => self.timing().first_start_limit,
+                false => self.timing().restart_limit,
+            },
+        };
         progress(&format!("restarting {}", self.identity().await?));
         let start = Instant::now();
         match self.send(&Request::restart()).await {
@@ -370,14 +383,48 @@ impl Switch {
             }
         }
         self.drop_session();
-        let limit = match other_firmware {
-            true => self.timing().first_start_limit,
-            false => self.timing().restart_limit,
+        match self.wait_until_back(&before, start, &mut progress).await {
+            Err(error @ Error::TimedOut { .. }) => Err(self.explain_timeout(&before, error).await),
+            Err(error) => Err(match before.other {
+                Some(other) => other.explain(error),
+                None => error,
+            }),
+            back => back,
+        }
+    }
+
+    /// Says what may be so with a switch of which no restart was seen. Not if it is there, and did not.
+    async fn explain_timeout(&mut self, before: &Before, error: Error) -> Error {
+        let Some(other) = before.other else {
+            return error;
         };
+        if !self.answers().await {
+            return other.explain(error);
+        }
+        match self.system().await {
+            Ok(_) => error,
+            Err(silence) => other.explain_silence(silence, None),
+        }
+    }
+
+    /// Waits until the switch restarted. Returns how long that took.
+    async fn wait_until_back(
+        &mut self,
+        before: &Before,
+        start: Instant,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<Duration> {
         let mut seen_down = false;
-        while start.elapsed() < limit {
+        // Nobody should have to wait for the end to learn what else can be so.
+        let mut other = before.other;
+        while start.elapsed() < before.limit {
             sleep(self.timing().restart_poll).await;
             if !self.answers().await {
+                if start.elapsed() > self.timing().restart_limit
+                    && let Some(other) = other.take()
+                {
+                    progress(&other.absence());
+                }
                 if !seen_down {
                     progress("the switch went down");
                 }
@@ -387,9 +434,17 @@ impl Switch {
             let now = match self.system().await {
                 Ok(system) => system.uptime_s,
                 Err(error) if error.is_about_login() => return Err(error),
-                Err(_) => continue,
+                Err(error) => {
+                    if start.elapsed() > self.timing().restart_limit
+                        && matches!(error, Error::Unavailable { .. })
+                        && let Some(other) = other.take()
+                    {
+                        progress(&other.silence(None));
+                    }
+                    continue;
+                }
             };
-            if has_restarted(uptime, now, start.elapsed(), seen_down) {
+            if has_restarted(before.uptime, now, start.elapsed(), seen_down) {
                 if let Some(store) = self.store() {
                     // It did restart, whether that can be remembered or not.
                     store
@@ -402,13 +457,13 @@ impl Switch {
                 }
                 let took = start.elapsed();
                 // Only the uptime is certain. If it cannot be noted, nothing can be installed until the next restart.
-                self.note_start(active, now.is_some()).await.ok();
+                self.note_start(before.active, now.is_some()).await.ok();
                 return Ok(took);
             }
         }
         Err(Error::TimedOut {
             what: "the restart".to_owned(),
-            seconds: limit.as_secs(),
+            seconds: before.limit.as_secs(),
         })
     }
 
@@ -733,6 +788,17 @@ impl Switch {
             Err(_) => false,
         }
     }
+}
+
+/// What is known before a restart.
+struct Before {
+    /// The partition for it.
+    active: Option<PartitionId>,
+    uptime: Option<u64>,
+    /// What starts, if it is not what runs.
+    other: Option<OtherStart>,
+    /// How long it can take.
+    limit: Duration,
 }
 
 /// Whether a switch restarted that was up for `before` seconds, and is up for `now` seconds after `elapsed`.

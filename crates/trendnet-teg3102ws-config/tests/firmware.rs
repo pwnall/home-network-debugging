@@ -10,13 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::json;
 use support::firmware::{Ends, Part, Shown, make_older};
 use support::made_up::{self, Firmware, KERNEL_CREATED};
-use support::{FakeSwitch, SWITCH_MAC, State};
+use support::{FACTORY_PASSWORD, FakeSwitch, SWITCH_MAC, State, USER};
 use trendnet_teg3102ws_config::firmware::{
     Checks, FirmwareMemory, FirmwareVerification, Inspection, InstallOptions, Installed,
     OtherSwitch, PartitionId, ProblemKind, Watched, WriteEnd, WriteRecord,
 };
 use trendnet_teg3102ws_config::{
-    Change, Consent, Error, PortId, Result, Store, Switch, Timing, health,
+    Change, Consent, Error, Login, Password, PortId, Result, Store, Switch, Timing, health,
 };
 
 const ADVANCED: &str = "/system/firmware/advanced";
@@ -70,6 +70,14 @@ impl Bench {
         client.firmware_status().await.unwrap();
         bench.fake.state().received.clear();
         bench.fresh = bench.memory();
+        bench
+    }
+
+    /// The same with a file that is older than what the switch runs, and wanted.
+    async fn older() -> Self {
+        let mut bench = Self::new().await;
+        bench.firmware = Firmware::version("1.00.14");
+        bench.options.allowed.older = true;
         bench
     }
 
@@ -375,7 +383,7 @@ async fn firmware_goes_to_the_partition_that_does_not_run() {
 async fn firmware_goes_to_partition_1_if_2_runs() {
     let mut bench = Bench::of(|state| state.firmware.active = 2).await;
     assert_eq!(bench.fake.state().firmware.running, 2);
-    bench.options.same_version = true;
+    bench.options.allowed.same = true;
     let installed = bench.install().await.unwrap();
     assert_eq!(installed.partition, PartitionId::One);
     let state = bench.fake.state();
@@ -812,18 +820,19 @@ async fn answers_that_get_lost_are_not_failures() {
         }),
     ];
     for (what, knob) in knobs {
-        let bench = Bench::new().await;
-        // Not for the backup.
-        let knob_at_check = |said: &str| {
-            if said.contains("WRITING") {
-                knob(&mut bench.fake.state());
-            }
-        };
-        let installed = bench.install_until(pending(), knob_at_check).await;
-        assert!(installed.is_ok(), "{what}: {installed:?}");
-        assert_eq!(bench.sent(), INSTALLING, "{what}");
-        assert_eq!(bench.end(), WriteEnd::Good);
-        assert!(bench.fake.state().firmware.harm.is_empty(), "{what}");
+        for bench in [Bench::new().await, Bench::older().await] {
+            // Not for the backup.
+            let knob_at_check = |said: &str| {
+                if said.contains("WRITING") {
+                    knob(&mut bench.fake.state());
+                }
+            };
+            let installed = bench.install_until(pending(), knob_at_check).await;
+            assert!(installed.is_ok(), "{what}: {installed:?}");
+            assert_eq!(bench.sent(), INSTALLING, "{what}");
+            assert_eq!(bench.end(), WriteEnd::Good);
+            assert!(bench.fake.state().firmware.harm.is_empty(), "{what}");
+        }
     }
 }
 
@@ -1495,6 +1504,626 @@ async fn what_is_wrong_after_a_start_is_told() {
 
 fn fresh_client(bench: &Bench, directory: &Path) -> Switch {
     bench.fake.client_in(directory)
+}
+
+/// With a password that it does not have any more, as the saved settings are lost. The address can be the one of before.
+#[tokio::test]
+async fn a_start_with_the_password_of_the_factory_is_explained() {
+    let bench = Bench::older().await;
+    {
+        let mut state = bench.fake.state();
+        state.firmware.older.loses_settings = true;
+        state.firmware.older.forgets_password = true;
+    }
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    let restarted = client.restart(|_| {}).await.map(drop);
+    // Nothing more is needed to find out what may be so.
+    let mut another = bench.client();
+    let verified = another.verify_firmware(None, &[]).await.map(drop);
+    for error in [restarted.unwrap_err(), verified.unwrap_err()] {
+        let Error::NotChecked { what, source } = &error else {
+            panic!("{error}");
+        };
+        assert!(what.contains("WITH THE SETTINGS OF THE FACTORY"), "{what}");
+        assert!(
+            matches!(**source, Error::PasswordRejected { .. }),
+            "{source}"
+        );
+    }
+    let login = Login {
+        user: USER.to_owned(),
+        password: Password::new(FACTORY_PASSWORD),
+    };
+    let timing = Timing::for_tests();
+    let mut client = Switch::with_timing("switch", bench.fake.route(), Some(login), timing)
+        .unwrap()
+        .allow_changes()
+        .with_store(bench.store());
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert!(!found.is_good());
+    assert_eq!(found.shown, Some(PartitionId::Two));
+    assert!(found.is_certain);
+    assert_eq!(found.way_back, Some(PartitionId::One));
+    bench.let_pass(3600);
+    client.activate(PartitionId::One, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap_err();
+    // It is all as before.
+    let found = bench.looks_good().await;
+    assert_eq!(found.runs_from, Some(PartitionId::One));
+    assert_eq!(bench.fake.state().saves, 1);
+    bench.unharmed();
+}
+
+/// That it was good at first does not mean that a later start is.
+#[tokio::test]
+async fn a_later_start_of_an_older_version_is_explained_as_well() {
+    for saves in [false, true] {
+        let bench = Bench::older().await;
+        let mut client = bench.client();
+        bench.install().await.unwrap();
+        client.activate(PartitionId::Two, |_| {}).await.unwrap();
+        client.restart(|_| {}).await.unwrap();
+        bench.looks_good().await;
+        // Who stays with it saves with it. Nothing older than that runs then.
+        if saves {
+            client.save_unverified_to_flash(false).await.unwrap();
+        }
+        bench.fake.state().dead = true;
+        let error = client.firmware_status().await.unwrap_err();
+        let is_explained = matches!(error, Error::NotChecked { .. });
+        assert_eq!(is_explained, !saves, "{error}");
+        bench.fake.state().dead = false;
+        client.activate(PartitionId::One, |_| {}).await.unwrap();
+        client.restart(|_| {}).await.unwrap();
+        bench.looks_good().await;
+        bench.fake.state().dead = true;
+        let error = client.firmware_status().await.unwrap_err();
+        assert!(!matches!(error, Error::NotChecked { .. }), "{error}");
+    }
+}
+
+/// A newer version can do the same. But a switch that is there needs no such explanation.
+#[tokio::test]
+async fn only_a_switch_that_is_not_there_after_another_start_is_explained() {
+    let bench = Bench::new().await;
+    let mut client = bench.client();
+    bench.fake.state().restarts = false;
+    for installs in [false, true] {
+        if installs {
+            bench.install().await.unwrap();
+            client.activate(PartitionId::Two, |_| {}).await.unwrap();
+        }
+        let error = client.restart(|_| {}).await.unwrap_err();
+        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
+        bench.fake.state().dead = true;
+        let error = client.firmware_status().await.unwrap_err();
+        let is_explained = matches!(error, Error::NotChecked { .. });
+        assert_eq!(is_explained, installs, "{error}");
+        bench.fake.state().dead = false;
+    }
+    // It goes down, and stays so.
+    bench.fake.state().restarts = true;
+    bench.fake.state().restart_looks = 1_000_000;
+    let error = client.restart(|_| {}).await.unwrap_err();
+    assert!(matches!(error, Error::NotChecked { .. }), "{error}");
+    let text = error.to_string();
+    assert!(text.contains("partition 2, with version 1.00.17"), "{text}");
+}
+
+/// Both partitions use the same settings. Who stays with the older version can insist.
+#[tokio::test]
+async fn settings_that_a_newer_version_saved_are_not_replaced() {
+    let bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    for verified in [false, true] {
+        if verified {
+            let found = bench.looks_good().await;
+            assert!(found.saved_by_newer);
+            assert_eq!(found.newer, Some(PartitionId::One));
+        }
+        let error = client.save_to_flash(false).await.unwrap_err();
+        assert!(
+            matches!(error, Error::FirmwareOlder { is_lost: false, .. }),
+            "{error}"
+        );
+    }
+    assert_eq!(bench.fake.state().saves, 1);
+    client.save_unverified_to_flash(false).await.unwrap();
+    client.save_to_flash(false).await.unwrap();
+    assert!(!bench.looks_good().await.saved_by_newer);
+    // The other way around, nothing is different from before.
+    client.activate(PartitionId::One, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    let found = bench.looks_good().await;
+    assert_eq!((found.saved_by_newer, found.newer), (false, None));
+    client.save_to_flash(false).await.unwrap();
+}
+
+/// What was there before counts as newer then, and needs no flag.
+#[tokio::test]
+async fn going_back_needs_no_write() {
+    let bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.looks_good().await;
+    let mut options = InstallOptions::default();
+    for (version, told) in [("1.00.16", true), ("1.00.15", false), ("1.00.17", false)] {
+        options.allowed.older = version == "1.00.15";
+        let file = inspect(&Firmware::version(version));
+        let plan = client.plan_install(&file, &options).await.unwrap();
+        assert_eq!(plan.partition, Some(PartitionId::One));
+        // It is what can be gone back to, so it is not overwritten so soon.
+        let kinds: Vec<_> = plan.problems.iter().map(|problem| problem.kind).collect();
+        assert_eq!(kinds, [ProblemKind::TooEarly], "{:?}", plan.problems);
+        let command = "`firmware activate 1 --yes --i-know -s switch`";
+        let is_told = plan.notes.iter().any(|note| note.contains(command));
+        assert_eq!(is_told, told, "{version}: {:?}", plan.notes);
+        // One that is newer than what runs can be older than what it overwrites.
+        assert_eq!(!plan.risks.is_empty(), version == "1.00.15", "{version}");
+    }
+}
+
+/// The way back, and the version that saved the settings, count as well as the one that runs.
+#[tokio::test]
+async fn what_is_older_than_the_way_back_is_only_written_if_that_is_said() {
+    let mut bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.looks_good().await;
+    bench.let_pass(4 * 86400);
+    bench.looks_good().await;
+    for (version, same, older, possible) in [
+        ("1.00.15", false, false, false),
+        ("1.00.15", true, false, false),
+        ("1.00.15", false, true, true),
+        // One does not mean the other.
+        ("1.00.14", true, false, false),
+        ("1.00.14", false, true, false),
+        ("1.00.14", true, true, true),
+        ("1.00.16", false, false, true),
+        ("1.00.17", false, false, true),
+    ] {
+        bench.options.allowed.same = same;
+        bench.options.allowed.older = older;
+        let file = inspect(&Firmware::version(version));
+        let plan = client.plan_install(&file, &bench.options).await.unwrap();
+        assert_eq!(plan.partition, Some(PartitionId::One));
+        let is_possible = plan.is_possible();
+        assert_eq!(is_possible, possible, "{version}: {:?}", plan.problems);
+        let is_older = version < "1.00.16";
+        let mut kinds = plan.problems.iter().map(|problem| problem.kind);
+        let refused = kinds.any(|kind| kind == ProblemKind::Older);
+        assert_eq!(refused, is_older && !older, "{version}");
+        // All that can go wrong is told, whatever runs.
+        let risks = plan.risks.join("; ");
+        for risk in [
+            "the 1.00.16 in partition 1",
+            "settings of the factory",
+            "reset the saved ones",
+            "security",
+            "the boot loader chooses",
+        ] {
+            assert_eq!(risks.contains(risk), is_older, "{version}, {risk}: {risks}");
+        }
+    }
+    bench.options = InstallOptions::default();
+    bench.firmware = Firmware::version("1.00.15");
+    let error = bench.install().await.unwrap_err();
+    assert!(problems(&error)[0].contains("--older-version"), "{error}");
+    assert_eq!(bench.fake.state().firmware.written.len(), 1);
+    // Who stays with the older version gives up what was saved, and still not the way back.
+    client.save_unverified_to_flash(false).await.unwrap();
+    let plan = client.plan_install(&bench.file(), &bench.options).await;
+    assert!(!plan.unwrap().is_possible());
+    bench.unharmed();
+}
+
+/// Also if what is overwritten is older, as after a write by somebody else.
+#[tokio::test]
+async fn what_is_older_than_what_saved_the_settings_is_only_written_if_that_is_said() {
+    let mut bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.looks_good().await;
+    bench.write_elsewhere(1, "1.00.13");
+    client.restart(|_| {}).await.unwrap();
+    bench.let_pass(4 * 86400);
+    bench.looks_good().await;
+    bench.firmware = Firmware::version("1.00.15");
+    for allowed in [false, true] {
+        bench.options.allowed.older = allowed;
+        let plan = client.plan_install(&bench.file(), &bench.options).await;
+        let plan = plan.unwrap();
+        assert_eq!(plan.partition, Some(PartitionId::One));
+        assert_eq!(plan.is_possible(), allowed, "{:?}", plan.problems);
+        assert!(
+            plan.risks[0].contains("the 1.00.16 that saved the settings"),
+            "{:?}",
+            plan.risks
+        );
+    }
+    bench.unharmed();
+}
+
+/// Its old contents are shown until the end.
+#[tokio::test]
+async fn a_partition_that_is_being_written_is_not_called_the_way_back() {
+    let says_so = |found: &FirmwareVerification| {
+        let mut notes = found.notes.iter();
+        notes.any(|note| note.contains("1 is the way back"))
+    };
+    // By this tool, after it ran once.
+    let mut bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.looks_good().await;
+    bench.let_pass(4 * 86400);
+    bench.firmware = Firmware::version("1.00.17");
+    bench.options = InstallOptions::default();
+    bench.install_without_an_end().await;
+    let writing = bench.memory().writing.unwrap();
+    assert_eq!(writing.partition, PartitionId::One);
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert!(!says_so(&found), "{:?}", found.notes);
+    assert_eq!(found.way_back, None);
+    // With the web page, as somebody may do to go back.
+    for status in [
+        "Image Erasing",
+        "Image Writing",
+        "Upgrade Success",
+        "Downloading",
+    ] {
+        let bench = Bench::older().await;
+        let mut client = bench.client();
+        bench.install().await.unwrap();
+        client.activate(PartitionId::Two, |_| {}).await.unwrap();
+        client.restart(|_| {}).await.unwrap();
+        bench.looks_good().await;
+        bench.fake.state().firmware.status = status.to_owned();
+        let found = client.verify_firmware(None, &[]).await.unwrap();
+        assert!(!says_so(&found), "{status}: {:?}", found.notes);
+        assert_eq!(found.way_back, None);
+    }
+}
+
+/// It saved nothing, and cannot have what the newer one lost.
+#[tokio::test]
+async fn the_older_version_is_no_way_back_for_lost_settings() {
+    let bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    let found = bench.looks_good().await;
+    assert_eq!(found.way_back, Some(PartitionId::One));
+    {
+        let mut state = bench.fake.state();
+        state.firmware.older.loses_settings = true;
+        state.firmware.older.resets_saved = true;
+    }
+    client.restart(|_| {}).await.unwrap();
+    let back = |found: &FirmwareVerification| {
+        let mut problems = found.problems.iter();
+        problems.any(|text| text.contains("Go back to partition"))
+    };
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert!(back(&found) && found.way_back == Some(PartitionId::One));
+    // Once it is chosen, only a restart is needed.
+    client.activate(PartitionId::One, |_| {}).await.unwrap();
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert_eq!(found.way_back, Some(PartitionId::One), "{found:?}");
+    let all = found.problems.join("; ");
+    assert!(!all.contains("Go back to partition 2"), "{all}");
+    client.restart(|_| {}).await.unwrap();
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert!(!back(&found), "{:?}", found.problems);
+    assert_eq!(found.way_back, None);
+}
+
+/// Nor is a newer one, for what the one that saved them lost.
+#[tokio::test]
+async fn nobody_is_sent_to_and_fro_between_versions() {
+    let bench = Bench::new().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    assert!(bench.looks_good().await.way_back.is_some());
+    // Version 1.00.17 loses the saved settings later.
+    {
+        let mut state = bench.fake.state();
+        state.set("/system/settings", "", "systemContact", json!("factory"));
+        state.web_page_saves();
+    }
+    client.restart(|_| {}).await.unwrap();
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    let one = Some(PartitionId::One);
+    assert_eq!((found.is_good(), found.way_back), (false, one));
+    assert!(found.problems[0].contains("Go back to partition 1"));
+    client.activate(PartitionId::One, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert_eq!((found.way_back, found.older_one), (None, None));
+    let all = found.problems.join("; ");
+    assert!(!all.contains("Go back to partition"), "{all}");
+    assert!(all.contains("settings restore"), "{all}");
+    // Once they are back, the other one is one again.
+    let state = || bench.fake.state();
+    state().set(
+        "/system/settings",
+        "",
+        "systemContact",
+        json!("Default Contact"),
+    );
+    let found = bench.looks_good().await;
+    assert_eq!(found.way_back, Some(PartitionId::Two));
+}
+
+/// Somebody may have written something until then.
+#[tokio::test]
+async fn what_is_said_some_time_after_a_start_may_be_about_a_write() {
+    for late in [false, true] {
+        let bench = Bench::older().await;
+        {
+            let mut state = bench.fake.state();
+            state.firmware.older.says = Some("Upgrade Fail");
+            state.restart_looks = 20;
+        }
+        let mut client = bench.client();
+        bench.install().await.unwrap();
+        client.activate(PartitionId::Two, |_| {}).await.unwrap();
+        let passes = async {
+            while bench.fake.state().firmware.running == 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if late {
+                bench.fake.state().let_pass(100);
+            }
+        };
+        let (restarted, ()) = tokio::join!(client.restart(|_| {}), passes);
+        restarted.unwrap();
+        client.verify_firmware(None, &[]).await.unwrap();
+        assert_eq!(bench.memory().foreign.is_some(), late);
+    }
+}
+
+/// Nothing is known about another version than the one that was good, also if this tool did nothing, or cannot tell.
+#[tokio::test]
+async fn settings_are_not_saved_if_another_version_may_have_lost_them() {
+    for (other, unknown, refused) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        let bench = Bench::new().await;
+        bench.change_memory(|memory| *memory = FirmwareMemory::default());
+        let mut client = bench.client();
+        bench.looks_good().await;
+        {
+            let mut state = bench.fake.state();
+            state.set("/system/settings", "", "systemContact", json!("factory"));
+            state.web_page_saves();
+            if other {
+                state.firmware.put(2, Shown::version("1.00.17"));
+                state.firmware.active = 2;
+            }
+        }
+        bench.pull_plug();
+        if unknown {
+            let mut state = bench.fake.state();
+            state.odd_names.insert("/system/firmware".to_owned());
+        }
+        let saved = client.save_to_flash(false).await;
+        assert_eq!(saved.is_err(), refused, "{saved:?}");
+        if let Err(error) = saved {
+            assert!(matches!(error, Error::FirmwareUnverified { .. }), "{error}");
+        }
+    }
+}
+
+/// It saved nothing here.
+#[tokio::test]
+async fn what_another_switch_saved_does_not_count() {
+    let bench = Bench::new().await;
+    let mut client = bench.client();
+    let version = |text: &str| trendnet_teg3102ws_config::firmware::Version::parse(text);
+    for (mac, saved_by) in [
+        (SWITCH_MAC, version("1.00.99")),
+        ("02:00:00:00:00:09", None),
+    ] {
+        bench
+            .store()
+            .update(|memory| {
+                let saved = memory.saved.as_mut().unwrap();
+                saved.firmware = Some("v1.00.99".to_owned());
+                saved.mac = Some(mac.parse().unwrap());
+            })
+            .unwrap();
+        assert_eq!(client.saved_by().unwrap(), saved_by);
+        let status = client.firmware_status().await.unwrap();
+        assert_eq!(status.saved_by(), saved_by);
+    }
+}
+
+/// What both show now need not be what they had when it started.
+#[tokio::test]
+async fn what_somebody_changed_there_and_back_proves_nothing() {
+    let bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    bench.write_elsewhere(1, "1.00.14");
+    client.verify_firmware(None, &[]).await.unwrap();
+    bench.pull_plug();
+    client.verify_firmware(None, &[]).await.unwrap();
+    bench.write_elsewhere(1, "1.00.16");
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert_eq!(bench.fake.state().firmware.running, 1);
+    assert!(!found.is_certain, "{found:?}");
+    // A start that this tool made shows what both have.
+    client.restart(|_| {}).await.unwrap();
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    let one = Some(PartitionId::One);
+    assert_eq!((found.shown, found.is_certain), (one, true));
+}
+
+/// Whatever words the older version has for the partitions, and whoever started it.
+#[tokio::test]
+async fn a_start_that_nobody_saw_into_other_words_can_be_left() {
+    for passed in [600, 2 * UP] {
+        let bench = Bench::older().await;
+        bench.fake.state().firmware.older.shows_otherwise = true;
+        let mut client = bench.client();
+        bench.install().await.unwrap();
+        client.activate(PartitionId::Two, |_| {}).await.unwrap();
+        bench.pull_plug_for(passed);
+        let found = client.verify_firmware(None, &[]).await.unwrap();
+        let all = found.problems.join("; ");
+        assert!(!all.contains("neither is known to start"), "{all}");
+        let one = Some(PartitionId::One);
+        assert_eq!(found.way_back, one, "{passed}: {found:?}");
+        client.activate(PartitionId::One, |_| {}).await.unwrap();
+        client.restart(|_| {}).await.unwrap();
+        let found = bench.looks_good().await;
+        assert_eq!(found.runs_from, one);
+        bench.unharmed();
+    }
+    // Other words of the same version are other contents.
+    let bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    let mut other = Shown::version("1.00.16");
+    other.created = "2026/5/9_11:36".to_owned();
+    bench.fake.state().firmware.put(1, other);
+    let error = client.restart(|_| {}).await.unwrap_err();
+    assert!(problems(&error)[0].contains("neither is known"), "{error}");
+}
+
+/// What an older version says all the time is about no write, whoever says what starts.
+#[tokio::test]
+async fn words_that_are_not_known_do_not_make_the_way_back_bad() {
+    let bench = Bench::older().await;
+    bench.fake.state().firmware.older.says = Some("Upgrade Fail");
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    bench.pull_plug();
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert!(!found.is_good());
+    // It is told as far as the switch tells.
+    let two = Some(PartitionId::Two);
+    assert_eq!((found.shown, found.is_certain), (two, false));
+    assert!(!bench.memory().foreign.unwrap().certain);
+    // It stops saying that.
+    bench.fake.state().firmware.older.says = None;
+    bench.pull_plug_for(3 * UP);
+    client.trust(PartitionId::Two).await.unwrap();
+    assert_eq!(bench.memory().failed, None);
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    let all = found.notes.join("; ");
+    assert!(all.contains("`firmware activate 1 "), "{all}");
+    client.activate(PartitionId::One, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    let found = bench.looks_good().await;
+    assert_eq!(found.runs_from, Some(PartitionId::One));
+    // Nor does a start from either, also if it does not say that any more.
+    for partition in PartitionId::ALL {
+        let bench = Bench::older().await;
+        bench.fake.state().firmware.older.says = Some("Upgrade Fail");
+        let mut client = bench.client();
+        bench.install().await.unwrap();
+        client.activate(PartitionId::Two, |_| {}).await.unwrap();
+        bench.pull_plug();
+        client.verify_firmware(None, &[]).await.unwrap();
+        client.activate(partition, |_| {}).await.unwrap();
+        bench.fake.state().firmware.older.says = None;
+        client.restart(|_| {}).await.unwrap();
+        assert_eq!(bench.memory().failed, None, "{partition}");
+        let found = bench.looks_good().await;
+        assert_eq!(found.runs_from, Some(partition));
+        client.activate(partition.other(), |_| {}).await.unwrap();
+    }
+    // One that was seen to say that nothing goes on is about a write, also after a start that nobody saw.
+    let bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    bench.pull_plug();
+    bench.looks_good().await;
+    bench.fail_elsewhere(1, "1.00.16");
+    client.verify_firmware(None, &[]).await.unwrap();
+    assert!(bench.memory().foreign.unwrap().certain);
+    // So is one that this tool saw start.
+    let bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    bench.fail_elsewhere(1, "1.00.16");
+    client.verify_firmware(None, &[]).await.unwrap();
+    assert!(bench.memory().foreign.unwrap().certain);
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    let failed = bench.memory().failed.unwrap();
+    assert_eq!(failed.partition, PartitionId::One);
+    let error = client.activate(PartitionId::One, |_| {}).await.unwrap_err();
+    assert!(problems(&error)[0].contains("Write it again"), "{error}");
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert_eq!((found.way_back, found.older_one), (None, None));
+}
+
+/// What the switch shows may be what was uploaded, and not what started.
+#[tokio::test]
+async fn what_runs_is_not_told_from_what_may_have_been_written_since() {
+    // Nothing started since this tool wrote it.
+    let bench = Bench::older().await;
+    let mut client = bench.client();
+    bench.install().await.unwrap();
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert_eq!((found.shown, found.is_certain), (None, false));
+    // It started, and then, somebody else may have written something.
+    client.activate(PartitionId::Two, |_| {}).await.unwrap();
+    client.restart(|_| {}).await.unwrap();
+    let two = Some(PartitionId::Two);
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert_eq!((found.shown, found.is_certain), (two, true));
+    bench.write_elsewhere(1, "1.00.15");
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert_eq!((found.shown, found.is_certain), (None, false));
+    assert_eq!((found.runs_from, found.way_back), (None, None));
+    assert!(
+        found
+            .notes
+            .iter()
+            .any(|note| note.contains("1 was never seen to start")),
+        "{:?}",
+        found.notes
+    );
+    // That shows what was there when it started.
+    bench.write_elsewhere(1, "1.00.16");
+    let found = client.verify_firmware(None, &[]).await.unwrap();
+    assert_eq!((found.shown, found.is_certain), (two, true));
+    assert_eq!((found.runs_from, found.way_back), (None, None));
+    // Without a memory, it is what the switch shows, and no more.
+    let fresh = tempfile::tempdir().unwrap();
+    bench.fake.state().firmware.finish = false;
+    let found = fresh_client(&bench, fresh.path())
+        .verify_firmware(None, &[])
+        .await
+        .unwrap();
+    assert_eq!((found.shown, found.is_certain), (two, false));
 }
 
 /// Somebody else may be at it, with the web page or another computer.
@@ -2231,7 +2860,7 @@ async fn old_trust_does_not_make_new_trust() {
     bench.let_pass(4 * 86400);
     client.restart(|_| {}).await.unwrap();
     bench.let_pass(4 * 86400);
-    bench.options.same_version = true;
+    bench.options.allowed.same = true;
     bench.install().await.unwrap();
     assert_eq!(bench.memory().trusted.unwrap().partition, PartitionId::Two);
     bench.unharmed();
@@ -2970,7 +3599,7 @@ async fn a_cable_test_is_a_restart() {
 async fn what_somebody_else_wrote_after_a_power_cut_is_noticed() {
     for up in [0, 3 * UP] {
         let mut bench = Bench::new().await;
-        bench.options.same_version = true;
+        bench.options.allowed.same = true;
         let same = inspect(&Firmware::version("1.00.16"));
         let mut client = bench.client();
         client
@@ -2987,7 +3616,7 @@ async fn what_somebody_else_wrote_after_a_power_cut_is_noticed() {
         bench.let_pass(4 * 86400);
         let found = bench.looks_good().await;
         assert_eq!((found.runs_from, found.way_back), (None, None), "{up}");
-        bench.options.same_version = false;
+        bench.options.allowed.same = false;
         bench.install_newer().await.unwrap_err();
         bench.unharmed();
     }
@@ -3107,7 +3736,7 @@ async fn a_choice_after_a_write_that_failed_counts() {
 async fn what_is_finished_after_a_choice_is_somebody_elses() {
     // The same version as before, which does not start.
     let mut bench = Bench::new().await;
-    bench.options.same_version = true;
+    bench.options.allowed.same = true;
     let same = inspect(&Firmware::version("1.00.16"));
     let mut client = bench.client();
     client
@@ -3126,7 +3755,7 @@ async fn what_is_finished_after_a_choice_is_somebody_elses() {
     bench.let_pass(4 * 86400);
     let found = bench.looks_good().await;
     assert_eq!((found.runs_from, found.way_back), (None, None));
-    bench.options.same_version = false;
+    bench.options.allowed.same = false;
     bench.install_newer().await.unwrap_err();
     bench.unharmed();
     // The old version once more, to be the way back.

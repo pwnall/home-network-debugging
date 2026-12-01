@@ -14,7 +14,7 @@ use support::made_up::Firmware;
 use trendnet_teg3102ws_config::area::{HIDDEN, Use, is_secret};
 use trendnet_teg3102ws_config::clock::parse_time;
 use trendnet_teg3102ws_config::firmware::{
-    Checks, Inspection, PartitionId, Partitions, ProblemKind, Version,
+    AllowedVersions, Checks, Inspection, PartitionId, Partitions, ProblemKind, Version,
 };
 use trendnet_teg3102ws_config::settings::AreaSettings;
 use trendnet_teg3102ws_config::status::{
@@ -265,6 +265,24 @@ fn scripts_that_are_nearly_the_same_have_nothing_new(zip: &[u8]) {
     }
 }
 
+/// Nothing speaks against it but its version.
+fn an_older_file_is_understood(name: &str, data: &[u8]) {
+    let checks = Checks {
+        sha1: Some("89433D1359DBB9B88C9A9FD4BA299AFBD51D5FFC".to_owned()),
+        ..Checks::default()
+    };
+    let file = Inspection::of(name, data, &checks);
+    assert!(file.is_good(), "{:?}", file.problems);
+    let kernel = file.contents.kernel.clone().unwrap();
+    assert_eq!(kernel.name, "IMG-1.00.14");
+    for (older, problems) in [(false, &[ProblemKind::Older][..]), (true, &[])] {
+        let allowed = AllowedVersions { same: false, older };
+        let found = file.compare(Some("v1.00.16"), Some("v1.0R"), allowed);
+        let kinds: Vec<_> = found.iter().map(|problem| problem.kind).collect();
+        assert_eq!(kinds, problems);
+    }
+}
+
 /// TRENDnet's files are copyrighted, so they are not in the repository.
 #[test]
 fn files_of_trendnet_are_understood() {
@@ -280,6 +298,9 @@ fn files_of_trendnet_are_understood() {
     let mut files = 0;
     for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with("v1.00.14.zip") {
+            an_older_file_is_understood(&name, &std::fs::read(entry.path()).unwrap());
+        }
         // The one that the tool was written for. Others may have something to look at.
         if !name.ends_with("v1.00.16.zip") {
             continue;
@@ -305,7 +326,11 @@ fn files_of_trendnet_are_understood() {
                 .iter()
                 .all(|member| member.known != Some(false))
         );
-        assert_eq!(file.compare(Some("v1.00.16"), Some("v1.0R"), true), []);
+        let same = AllowedVersions {
+            same: true,
+            older: false,
+        };
+        assert_eq!(file.compare(Some("v1.00.16"), Some("v1.0R"), same), []);
         scripts_that_are_nearly_the_same_have_nothing_new(&data);
     }
     if files == 0 {

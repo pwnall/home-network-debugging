@@ -336,7 +336,7 @@ enum FlashCommand {
         #[arg(long)]
         compare: bool,
         /// Also saves if settings may have got lost in a start with other firmware, and `firmware verify` did not find all to
-        /// be good since then.
+        /// be good since then, or if an older version runs than the one that saved last.
         #[arg(long)]
         unverified: bool,
     },
@@ -679,10 +679,13 @@ mod tests {
             "firmware check fw.zip --sha1 643CF5346C276044C36A3A4EF059B41D232C605D",
             "firmware check fw.imag --with-switch --json --accept 00 --accept 11",
             "firmware check fw.zip --with-switch --same-version",
+            "firmware check fw.zip --with-switch --older-version",
             "firmware status",
             "firmware install fw.zip --sha1 00 --dry-run",
             "firmware install fw.zip --sha1 00 --upload-only --same-version --yes --i-know",
             "firmware install fw.zip --sha1 00 --backup data/x --yes --i-know -s switch2",
+            "firmware install fw.zip --sha1 00 --older-version --dry-run",
+            "firmware install fw.zip --sha1 00 --older-version --same-version --yes --i-know",
             "firmware watch",
             "firmware activate 2 --yes --i-know",
             "firmware activate 1 --dry-run",
@@ -747,6 +750,8 @@ mod tests {
             "clock show --yes",
             "firmware",
             "firmware check fw.zip --same-version",
+            "firmware check fw.zip --older-version",
+            "firmware activate 2 --older-version --yes --i-know",
             "firmware install",
             "firmware install fw.zip --yes --dry-run",
             "firmware install fw.zip --partition 1 --yes --i-know",
@@ -836,6 +841,9 @@ mod tests {
             ("firmware install x --yes", false),
             ("firmware install x --i-know", false),
             ("firmware install x --i-know --dry-run", false),
+            ("firmware install x --older-version", false),
+            ("firmware install x --older-version --yes", false),
+            ("firmware install x --older-version --i-know", false),
             ("firmware install x --yes --i-know", true),
             ("firmware activate 1", false),
             ("firmware activate 1 --yes", false),

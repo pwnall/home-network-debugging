@@ -401,10 +401,12 @@ pub enum Error {
 
     /// An earlier run of this tool ended in the middle of a change.
     #[error(
-        "an earlier run ended while it made or guarded changes, so nothing was changed now: {}. `unfinished show` \
-         has the details, and `unfinished undo` puts the old values back", .changes.join("; ")
+        "an earlier run ended while it made or guarded changes, so nothing was changed now: {}. `unfinished show -s \
+         {switch}` has the details, and `unfinished undo --yes -s {switch}` puts the old values back", .changes.join("; ")
     )]
     Unfinished {
+        /// What the configuration calls the switch.
+        switch: String,
         /// The changes.
         changes: Vec<String>,
     },
@@ -461,6 +463,27 @@ pub enum Error {
     FirmwareUnverified {
         /// What the configuration calls the switch.
         switch: String,
+    },
+
+    /// An older version runs than the one that saved the settings last.
+    #[error(
+        "the switch runs {runs}, which is older than the {saved} that saved its settings last, so nothing was saved. Both \
+         partitions use the same settings, and the newer version gets what the older one saves. {}", match .is_lost {
+            true => format!("Some got lost already: `firmware verify -s {switch}` tells how to go back"),
+            false => format!(
+                "If it is to stay with the older version: `flash save --yes --unverified -s {switch}`"
+            ),
+        }
+    )]
+    FirmwareOlder {
+        /// What the configuration calls the switch.
+        switch: String,
+        /// The version that runs.
+        runs: String,
+        /// The one that saved.
+        saved: String,
+        /// Whether settings are not what was saved.
+        is_lost: bool,
     },
 
     /// Firmware was not written or chosen like it should be.

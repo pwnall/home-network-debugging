@@ -52,6 +52,8 @@ sw -s switch2 firmware install fw.zip --sha1 0000 --yes --i-know
 sw -s switch2 firmware activate 2 --yes --i-know
 sw -s switch2 restart --yes
 sw -s switch2 firmware verify; sw -s switch2 firmware watch
+# Only for tests, and for going back.
+sw -s switch2 firmware install old.zip --sha1 0000 --older-version --dry-run
 sw -s switch2 firmware trust 1 --dry-run       # only where the tool asks for it
 
 # Tests by the switch itself.
@@ -165,10 +167,10 @@ Some things need a confirmation of their own: `--force-own-port` for the port th
 and `--i-know` for turning spanning tree off, as a guard cannot undo a broadcast storm.
 
 **Not possible with this tool on purpose:** a factory reset, uploads of configurations, writing both firmware
-partitions or the one that runs, older firmware, boot loaders, TFTP, turning DHCP snooping on, and changes of VLANs,
-trunks, HTTP and HTTPS. `{"factoryReset": true}` is one word away from a restart, and erases the switch. The word is a
-constant, and everything that is sent is checked for it. Of the requests about firmware, exactly the ones that are
-needed can be sent, with exactly the values that are needed, and nothing near them.
+partitions or the one that runs, boot loaders, TFTP, turning DHCP snooping on, and changes of VLANs, trunks, HTTP and
+HTTPS. `{"factoryReset": true}` is one word away from a restart, and erases the switch. The word is a constant, and
+everything that is sent is checked for it. Of the requests about firmware, exactly the ones that are needed can be sent,
+with exactly the values that are needed, and nothing near them.
 
 `settings restore` refuses settings of another switch, and leaves SSH and Telnet alone unless `--area cli` is
 given. It goes on with other areas if one cannot be restored, and says so. It stops after a signal, and when an area
@@ -190,7 +192,9 @@ last, and how the settings differ from what it saved. Others can save, too.
 
 After a start with other firmware, or what may have been one, `flash save` refuses to work if the settings are not what
 was saved, but for what this tool changed since, until `firmware verify` found all to be good. Settings that got lost
-would be the saved ones then. `--unverified` insists.
+would be the saved ones then. That counts for the version that ran, and, if the partitions differ, for that start: a
+later one may have been from the other partition. While an older version runs than the one that saved last, it refuses
+in any case: what that one does not know of the settings would be lost for both. `--unverified` insists.
 
 That the switch saved is the word of the switch, which says success about some things that it ignores. `flash save
 --compare` downloads the flash before and after, to see whether it changed. If it did not, although there was something
@@ -235,9 +239,9 @@ of time servers and daylight saving time are left alone. The log has its times i
 
 **Tried on the second switch only**, on 30 November and 1 December 2026: the version that both switches run, v1.00.16,
 was written to partition 2, started from there, and left again, see [Firmware Trials](#firmware-trials). **Not
-tried:** another version, writing partition 1, a write that fails, a power cut. v1.00.16 is the newest there is (November
-2026), and TRENDnet advises against installing anything that does not help with a problem that one has. So this is for
-the next version.
+tried:** a newer or an older version, writing partition 1, a write that fails, a power cut. v1.00.16 is the newest there
+is (November 2026), and TRENDnet advises against installing anything that does not help with a problem that one has. So
+this is for the next version.
 
 A switch that does not come back needs somebody to walk to it, or to send it in. Nobody here knows whether it starts
 from the other partition by itself. So this refuses to work rather too often. If it refuses without need, find out
@@ -277,7 +281,9 @@ means: do not restart the switch, do not pull its plug, and do not touch its web
     the above was said. `restart --yes`, wait for an hour, `firmware verify`, and write it again.
 *   **"somebody else wrote firmware, and that did not end well":** the next start may be from what they wrote. Find
     out who it was, and which partition. Have it written again, or `firmware activate` the other one, also if it is
-    active already. `restart --yes` only works after that.
+    active already. `restart --yes` only works after that. **"or the version that runs says this while nothing goes
+    on"** is added after a start that the tool did not make, if it does not know the words of that version. If nobody
+    wrote firmware, `firmware activate` the partition that it names, which ran before.
 *   **"somebody else wrote firmware":** `restart --yes` when an outage is no problem, and `firmware verify`. If that
     does not show which partition runs, install nothing, or `firmware trust` the active one if you know that it was
     started, and runs.
@@ -285,9 +291,28 @@ means: do not restart the switch, do not pull its plug, and do not touch its web
     cannot log in any more, the web page can do the same (Tools, Firmware, Dual Image), and it may be at `https://`.
 *   **It comes up with other settings:** `firmware verify` shows the differences. Save nothing. Go back to the other
     partition, or `settings restore` with the file from before, `firmware verify`, and `flash save`. It may have the
-    address and the password of the factory, see [Recovery](#recovery). What only the new version has is told, and did
-    not get lost. If all that differs is only called something else by the version that runs, or is not there in an
-    older one, and somebody looked at each of these: `flash save --yes --unverified` makes what runs the saved settings.
+    address and the password of the factory, see the next point. What only the new version has is told, and did not get
+    lost. If all that differs is only called something else by the version that runs, or is not there in an older one,
+    and somebody looked at each of these: `flash save --yes --unverified` makes what runs the saved settings. Not in a
+    test of an older version, as the newer one would get these as well. If the version runs that saved the settings, no
+    other partition has them: only the file is left, and `verify` names no way back.
+*   **"WITH THE SETTINGS OF THE FACTORY":** spanning tree is off then, the address is `192.168.10.200`, and the password
+    is the default one, see `docs/switch-analysis.md`. Both switches have that address then. So pull the cable between
+    the two first, and, if it is the first switch, all cables of Nest units but one. Save nothing. Look for the switch's
+    Ethernet address there, through its own adapter. With a copy of `data/network.json` that has this `ip` and
+    `password` under the switch's key, and `--config`, `firmware verify` says what runs, and `firmware activate` of the
+    other partition and `restart --yes` work as always. If the saved settings are still there, that restart ends with an
+    error, as the switch is back with its own address and password: `firmware verify` with the usual file. If not, it is
+    still where it was: `settings restore FILE --yes` with the file from before, `password change` and `address set`, as
+    these are not in it, `firmware verify`, and `flash save`. The web page can choose the partition and restart as well,
+    and saves with every other change.
+*   **"the switch answers, and does not tell what has to be known":** the version that runs does not know a question of
+    the tool, such as the one for the partitions. Then the tool can neither say what runs nor choose a partition. Save
+    nothing, and change nothing. On the web page (Tools, Firmware, Dual Image), choose the partition that the text names,
+    and restart there. Then `firmware verify`.
+*   **"an earlier run ended in the middle of a change",** as if a `settings restore` was killed: with an older version,
+    nothing has to be done about it, as the restart of the way back ends it. Otherwise, `unfinished show` has the details,
+    and `unfinished accept --yes` is needed before a partition can be chosen.
 *   **"the switch runs version 1.00.16, and partition 2, which is active, has"** another one: somebody chose or wrote
     it, or the switch could not start from it. To stay with the version that runs, `firmware activate` the other
     partition, as it is printed. To start the active one, `restart --yes`.
@@ -313,11 +338,16 @@ that does.** Do not use it to get around a refusal.
     installed now, if that is so. If a restart could be the last one, it says that first, and does not advise any.
 *   `firmware install FILE` writes the partition that does not run. It neither restarts the switch, nor chooses the
     partition for the next start. `--upload-only` stops before anything is written. `--same-version` is for trying
-    this out.
+    this out. `--older-version` is for that as well, and for going back: both partitions use the same saved settings, and
+    nobody knows what an older version makes of those of a newer one. **None was tried so far.** One of the two does not
+    mean the other. A file is also older if it is older than what it is written over, which may be the way back, or than
+    the version that saved the settings, whatever runs. `check --with-switch` has both flags, too.
 *   `firmware activate 1` or `2` chooses the partition for the next start, and reads that back. It does not restart.
-*   `firmware verify` looks after a restart whether all is good: what runs, whether the settings are the saved ones,
-    what `health` says, and the log. It remembers it if all is good, and names the way back if the other partition is
-    known to start.
+*   `firmware verify` looks after a restart whether all is good: what runs, and from which partition if the versions
+    tell, whether the settings are the saved ones or look like those of the factory, what `health` says, and the log. It
+    remembers it if all is good, and names the way back if the other partition is known to start. If that one is chosen
+    already, only the restart is left. An older version than the one that saved the settings is not called the way back,
+    but told as what is left if the one that runs is bad. It saves nothing.
 *   `firmware watch` waits for the end of a write whose run was ended, as with SIGKILL, or of one by somebody else.
 *   `firmware trust 1` or `2`: see above.
 
@@ -334,10 +364,11 @@ installed by it. But it can be left.
 
 `docs/switch-analysis.md` has the [reasons and the details](../../docs/switch-analysis.md#what-the-tool-insists-on).
 
-*   **The file** is TRENDnet's .zip, with its `--sha1`, for this model and hardware, not older than what runs, and
-    without a boot loader. A script, list of models, or version of the boot loader that is not as in 1.00.16 needs
-    `--accept` with its SHA-256, by somebody who read all of it: the switch runs the scripts as root. To look at one,
-    never running it: `tail -c +65 FILE.imag | tar -xO image/NAME`.
+*   **The file** is TRENDnet's .zip, with its `--sha1`, for this model and hardware, newer than what runs unless
+    `--same-version` or `--older-version` is given, and without a boot loader. Without `--older-version`, it is not older
+    than what it is written over, or than what saved the settings, either. A script, list of models, or version of
+    the boot loader that is not as in 1.00.16 needs `--accept` with its SHA-256, by somebody who read all of it: the
+    switch runs the scripts as root. To look at one, never running it: `tail -c +65 FILE.imag | tar -xO image/NAME`.
 *   **It is known which partition runs:** this tool made the last start, the same partition was active before and
     after it, and it did start from there, as its version shows, or as it is the trusted one. Nothing was written or
     chosen since.
@@ -467,12 +498,30 @@ on 30 November and 1 December 2026, and step 1 on both switches.
     From the request to the start of the kernel took 57 seconds, as always, so there is no sign that it fell back, and
     no proof that it did not. Then `firmware activate 1`, `restart --yes`, back after 82 seconds, and `verify`
     said that all is good, and that partition 1 runs.
-6.  **The new version,** when there is one. Its start from partition 2 shows itself.
+6.  **The version before, 1.00.14, and back. This is planned, and not done:** nothing of an older version was tried so
+    far, but for `firmware check` of its file, which finds nothing against it. Partition 1 keeps 1.00.16, and is not
+    written. 1.00.14 may not be able to read the saved settings, or may reset them. Read about ["WITH THE SETTINGS OF THE
+    FACTORY"](#if-something-goes-wrong) first, and have somebody who can pull the cable between the switches.
+    1.  `flash save --yes --compare`, `settings save`, and `firmware verify`, which has to say that partition 1 runs.
+        `firmware check --with-switch --older-version`, and `firmware install --older-version --dry-run`.
+    2.  `firmware install --older-version`, with `--upload-only` and in earnest, which has to write partition 2. Then
+        `firmware activate 2`, and `flash status`.
+    3.  `restart --yes`. If the switch is not back after five minutes, it may have the first one's address.
+    4.  `firmware verify` has to say that 1.00.14 runs, so that partition 2 runs, and that the settings are the saved
+        ones. If 1.00.14 does not tell whether it is writing, or in other words, it takes `firmware watch` before, for
+        45 minutes. Save nothing, and change nothing, not on the web page, either.
+    5.  `firmware activate 1`, `restart --yes`, and `firmware verify`, which has to say that 1.00.16 runs, so that
+        partition 1 runs, and that all is good. It names no way back then, as 1.00.14 is older than what saved the
+        settings. `settings diff` with the file from before should show nothing.
+    6.  Partition 2 has 1.00.14 from then on, and the boot loader may start it if partition 1 does not start. Three days
+        later, `firmware install --same-version` can put 1.00.16 back.
+7.  **The new version,** when there is one. Its start from partition 2 shows itself.
 
 **Not measured:** what the switch says about a write after a restart without `firmware activate` in between (if it
-still says that it is finished, the tool takes that for somebody else's write), a write of another version, a write of
-partition 1, a write that fails, a power cut, and what the boot loader does with a bad image. Steps 4 and 5 can end
-with a switch that has to be sent in, and there is nothing to gain by doing them again. Ask the user each time.
+still says that it is finished, the tool takes that for somebody else's write), a write of another version (step 6 is
+only planned), a write of partition 1, a write that fails, a power cut, and what the boot loader does with a bad image.
+Steps 4 to 6 can end with a switch that has to be sent in, and there is nothing to gain by doing 4 and 5 again. Ask the
+user each time.
 
 ### What was tested on the real switches
 
@@ -597,7 +646,7 @@ else as worth two more tries.
 | `src/actions.rs` | Tests, restarts, password, address |
 | `src/clock.rs` | Reading and setting the clock |
 | `src/age.rs` | How long ago something was, also if this computer slept |
-| `src/firmware/` | Firmware. `image.rs` explains the format of files, `state.rs` has what speaks against an installation, `install.rs` the installation, `follow.rs` what counts as its end |
+| `src/firmware/` | Firmware. `image.rs` explains the format of files, `state.rs` has what speaks against an installation, `install.rs` the installation, `follow.rs` what counts as its end, `older.rs` what to know about older versions |
 | `src/status/`, `src/monitor.rs`, `src/health.rs` | Typed views of areas, changes over time, judgement |
 | `src/config.rs` | `data/network.json` |
 | `src/cli/` | The tool. `change.rs` and `firmware.rs` have the commands that change something |

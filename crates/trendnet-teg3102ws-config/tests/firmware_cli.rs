@@ -6,11 +6,12 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use support::firmware::{Ends, Shown, make_older};
+use support::firmware::{Ends, Older, Shown, make_older};
 use support::made_up::{Firmware, Member, sha1};
 use support::tool::{Tool, commands, signal};
 use support::{
-    CHECK_CODE, COMMUNITY, FakeSwitch, OTHER_SWITCH_MAC, PASSWORD, SERIAL, SWITCH_MAC, State,
+    CHECK_CODE, COMMUNITY, FACTORY_PASSWORD, FakeSwitch, OTHER_SWITCH_MAC, PASSWORD,
+    SECOND_ADDRESS, SERIAL, SWITCH_MAC, State,
 };
 use trendnet_teg3102ws_config::firmware::{FirmwareMemory, WriteEnd};
 use trendnet_teg3102ws_config::{Mac, Store};
@@ -1498,7 +1499,8 @@ async fn a_switch_that_died_during_a_write_can_be_replaced() {
     let plan = ["-s", "switch2", "firmware", "install"];
     let said = tool.ok(&bench.with_file(&plan, &["--dry-run"])).await;
     assert!(said.contains("This writes version 1.00.17"), "{said}");
-    succeeded(&bench.install(&[]).await);
+    // Its copies may be of the same second as those of the one that died.
+    succeeded(&bench.install(&["--backup", "another"]).await);
     bench.unharmed();
 }
 
@@ -1593,4 +1595,901 @@ async fn lost_settings_do_not_become_the_saved_ones() {
     tool.ok(&verify).await;
     tool.fake.state().power_cycle();
     tool.ok(&verify).await;
+}
+
+const VERIFY: [&str; 4] = ["-s", "switch", "firmware", "verify"];
+const RESTART: [&str; 4] = ["-s", "switch", "restart", "--yes"];
+
+/// Trying a version that is older than the one that runs, and going back.
+impl Bench {
+    /// A tool with a file that is older than what the switch runs.
+    async fn older() -> Self {
+        let mut bench = Self::new().await;
+        bench.firmware = Firmware::version("1.00.14");
+        bench.file = bench.write("older.zip", &bench.firmware);
+        bench
+    }
+
+    /// Installs the older version, and chooses it for the next start.
+    async fn choose_older(&self) {
+        succeeded(&self.install(&["--older-version"]).await);
+        succeeded(&self.activate("2").await);
+    }
+
+    /// Goes back to the version that ran before.
+    async fn go_back(&self) {
+        succeeded(&self.activate("1").await);
+        self.tool.ok(&RESTART).await;
+    }
+
+    /// Makes sure that the version that ran before runs again, with all that was saved. Returns what is said.
+    async fn is_back(&self) -> String {
+        let said = self.tool.ok(&VERIFY).await;
+        for text in [
+            "runs: v1.00.16",
+            "Version 1.00.16 runs, which only partition 1 has, so partition 1 runs.",
+            "All is good",
+        ] {
+            assert!(said.contains(text), "{text}: {said}");
+        }
+        self.unharmed();
+        let state = self.tool.fake.state();
+        assert_eq!(state.firmware.shown[0], Shown::version("1.00.16"));
+        let written: Vec<_> = state.firmware.written.iter().map(|it| it.0).collect();
+        assert_eq!(written, [2]);
+        assert!(state.running == state.saved);
+        said
+    }
+
+    /// Where the switch is, and its password, as the configuration has it.
+    fn configure(&self, ip: &str, password: &str) {
+        let path = self.tool.path("network.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["switch"]["ip"] = json!(ip);
+        config["switch"]["password"] = json!(password);
+        std::fs::write(path, config.to_string()).unwrap();
+    }
+}
+
+/// With a flag of its own, and with consent.
+#[tokio::test]
+async fn an_older_version_is_only_installed_if_that_is_said() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    for (flags, possible) in [
+        (&[][..], false),
+        (&["--same-version"], false),
+        (&["--older-version"], true),
+        (&["--older-version", "--same-version"], true),
+    ] {
+        let check = [&["--with-switch"], flags].concat();
+        let check = bench.with_file(&["firmware", "check"], &check);
+        let plan = [&["--dry-run"], flags].concat();
+        let plan = bench.with_file(&["firmware", "install"], &plan);
+        for args in [check, plan] {
+            let output = tool.run(&args).await;
+            assert_eq!(output.status.success(), possible, "{output:?}");
+            let said = text(&output);
+            let refused = said.contains("is older than the 1.00.16 that runs");
+            assert_eq!(refused, !possible, "{said}");
+            assert!(possible || said.contains("--older-version"), "{said}");
+            assert!(said.contains("WARNING: VERSION 1.00.14 IS OLDER"), "{said}");
+        }
+        if !possible {
+            let said = failed(&bench.install(flags).await);
+            assert!(said.contains("nothing was sent"), "{said}");
+        }
+    }
+    // What can go wrong is told before anybody says yes.
+    let risks = [
+        "VERSION 1.00.14 IS OLDER than the 1.00.16 that runs",
+        "only for tests",
+        "settings of the factory (address 192.168.10.200",
+        "spanning tree off",
+        "reset the saved ones",
+        "security problems",
+        "the boot loader chooses the partition",
+        "older than what partition 2 has, too: IMG-1.00.16",
+    ];
+    let flag = ["--older-version"];
+    for (consent, code) in [
+        (&[][..], 1),
+        (&["--yes"], 1),
+        (&["--i-know"], 1),
+        (&["--dry-run"], 0),
+    ] {
+        let plan = [&flag, consent].concat();
+        let plan = bench.with_file(&["firmware", "install"], &plan);
+        let said = failed_with(&tool.run(&plan).await, code);
+        for risk in risks {
+            assert!(said.contains(risk), "{risk}: {said}");
+        }
+    }
+    let plan = bench.with_file(&["--json", "firmware", "install", "--dry-run"], &flag);
+    let value: Value = serde_json::from_str(&tool.ok(&plan).await).unwrap();
+    assert_eq!(value["planned"]["risks"].as_array().unwrap().len(), 5);
+    assert!(bench.sent().is_empty());
+    // And again, while it can still be stopped.
+    let said = succeeded(&bench.install(&flag).await);
+    let upload = said.find("uploading").unwrap();
+    for risk in risks {
+        let told = said.find(risk);
+        assert!(told.is_some_and(|told| told < upload), "{risk}: {said}");
+    }
+    assert!(said.contains("save nothing to flash"), "{said}");
+    bench.unharmed();
+}
+
+/// The whole way there, and back.
+#[tokio::test]
+async fn an_older_version_can_be_tried_and_left() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    let saves = tool.fake.state().saves;
+    let trial = ["--older-version", "--upload-only", "--backup", "tried"];
+    succeeded(&bench.install(&trial).await);
+    succeeded(&bench.install(&["--older-version"]).await);
+    // It did not start so far.
+    let said = failed(&tool.run(&VERIFY).await);
+    assert!(!said.contains("Version 1.00.14 runs"), "{said}");
+    let said = succeeded(&bench.activate("2").await);
+    assert!(said.contains("VERSION 1.00.14 IS OLDER"), "{said}");
+    let said = failed(&tool.run(&["restart"]).await);
+    assert!(said.contains("WARNING: VERSION 1.00.14 IS OLDER"), "{said}");
+    let said = succeeded(&tool.run(&RESTART).await);
+    assert!(said.contains("settings of the factory"), "{said}");
+    assert!(said.contains("`firmware verify -s switch`"), "{said}");
+    // Which version runs shows which partition does.
+    let said = tool.ok(&VERIFY).await;
+    for text in [
+        "runs: v1.00.14",
+        "Version 1.00.14 runs, which only partition 2 has, so partition 2 runs.",
+        "IT IS OLDER than what partition 1 has: IMG-1.00.16",
+        "save nothing to flash",
+        "All is good",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    let value = tool.ok(&[&["--json"][..], &VERIFY].concat()).await;
+    let value: Value = serde_json::from_str(&value).unwrap();
+    for (name, wanted) in [
+        ("runs_from", json!(2)),
+        ("shown", json!(2)),
+        ("is_certain", json!(true)),
+        ("newer", json!(1)),
+        ("way_back", json!(1)),
+        ("saved_by_newer", json!(true)),
+        ("problems", json!([])),
+    ] {
+        assert_eq!(value["verification"][name], wanted, "{name}");
+    }
+    // As it was printed.
+    let line = said.lines().find(|line| line.starts_with("The way back"));
+    let commands = commands(line.unwrap());
+    assert_eq!(
+        commands,
+        [
+            "firmware activate 1 --yes --i-know -s switch",
+            "restart --yes -s switch",
+            "firmware verify -s switch",
+        ]
+    );
+    for command in commands {
+        let args: Vec<_> = command.split(' ').collect();
+        tool.ok(&args).await;
+    }
+    let said = bench.is_back().await;
+    assert!(!said.contains("IT IS OLDER"), "{said}");
+    assert_eq!(tool.fake.state().saves, saves);
+    // The partitions differ now, so what was there before comes back after three days.
+    let same = bench.write("same.zip", &Firmware::version("1.00.16"));
+    let plan = ["-s", "switch", "firmware", "install", "--dry-run"];
+    let same: Vec<_> = plan
+        .into_iter()
+        .chain(same.iter().map(String::as_str))
+        .chain(["--same-version"])
+        .collect();
+    bench.let_pass("switch", 2 * 86400);
+    let said = failed(&tool.run(&same).await);
+    assert!(said.contains("three days"), "{said}");
+    bench.let_pass("switch", 2 * 86400);
+    let said = tool.ok(&same).await;
+    assert!(
+        said.contains("writes version 1.00.16 to partition 2"),
+        "{said}"
+    );
+}
+
+/// What was saved is still there for the version that saved it.
+#[tokio::test]
+async fn an_older_version_that_loses_the_settings_can_be_left() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    tool.ok(&["set", "system", "systemContact=mine", "--yes"])
+        .await;
+    tool.ok(&["flash", "save", "--yes"]).await;
+    let saves = tool.fake.state().saves;
+    tool.fake.state().firmware.older.loses_settings = true;
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    for _ in 0..2 {
+        let said = failed(&tool.run(&VERIFY).await);
+        for text in [
+            "Version 1.00.14 runs, which only partition 2 has, so partition 2 runs.",
+            "THE SWITCH MAY HAVE COME UP WITH THE SETTINGS OF THE FACTORY: spanning tree is off",
+            "Do not save to flash",
+            "which saves by itself",
+            "Go back to partition 1",
+            "what was saved may still be there",
+            "`settings restore FILE --yes -s switch`",
+            "The way back: `firmware activate 1 --yes --i-know -s switch`",
+            "setting: system.systemContact: \"mine\" -> \"Default Contact\"",
+        ] {
+            assert!(said.contains(text), "{text}: {said}");
+        }
+        assert!(!said.contains("All is good"), "{said}");
+        // Nothing advises to keep them.
+        assert!(!said.contains("flash save --yes"), "{said}");
+        let said = failed(&tool.run(&["flash", "save", "--yes"]).await);
+        assert!(
+            said.contains("v1.00.14, which is older than the v1.00.16"),
+            "{said}"
+        );
+        assert!(said.contains("`firmware verify -s switch`"), "{said}");
+        assert!(!said.contains("--unverified"), "{said}");
+    }
+    assert_eq!(tool.fake.state().saves, saves);
+    bench.go_back().await;
+    bench.is_back().await;
+    let state = tool.fake.state();
+    let contact = state.get("/system/settings", "", "systemContact");
+    assert_eq!((contact, state.saves), (json!("mine"), saves));
+}
+
+/// So is one that is where the other switch is.
+#[tokio::test]
+async fn an_older_version_at_the_address_of_the_factory_can_be_left() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    let saves = {
+        let mut state = tool.fake.state();
+        state.firmware.older.loses_settings = true;
+        state.firmware.older.moves = true;
+        state.firmware.older.forgets_password = true;
+        // Nobody looks there while it starts.
+        state.restart_looks = 0;
+        state.saves
+    };
+    bench.choose_older().await;
+    let said = failed(&tool.run(&RESTART).await);
+    for text in [
+        "cannot be looked at, and was to start partition 2, with version 1.00.14",
+        "WITH THE SETTINGS OF THE FACTORY (address 192.168.10.200, which another switch may have as well",
+        "Save nothing",
+        "It comes up with other settings",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    // Before the end of the wait, too.
+    assert_eq!(said.matches("OF THE FACTORY").count(), 2, "{said}");
+    for args in [&VERIFY[..], &["firmware", "status"]] {
+        let said = failed(&tool.run(args).await);
+        assert!(said.contains("WITH THE SETTINGS OF THE FACTORY"), "{said}");
+    }
+    // There.
+    let there = format!("{SECOND_ADDRESS}:{}", tool.fake.address().port());
+    bench.configure(&there, FACTORY_PASSWORD);
+    let said = failed(&tool.run(&VERIFY).await);
+    for text in [
+        "Version 1.00.14 runs, which only partition 2 has, so partition 2 runs.",
+        "SETTINGS OF THE FACTORY: spanning tree is off, the password is the one of a new switch",
+        "The way back: `firmware activate 1 --yes --i-know -s switch`",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    failed(&tool.run(&["flash", "save", "--yes"]).await);
+    // That takes somebody a while.
+    bench.let_pass("switch", 3600);
+    succeeded(&bench.activate("1").await);
+    let said = failed(&tool.run(&RESTART).await);
+    assert!(said.contains("be back with its own"), "{said}");
+    // And back.
+    bench.configure(&tool.fake.host(), PASSWORD);
+    bench.is_back().await;
+    assert_eq!(tool.fake.state().saves, saves);
+    // This tool did not see that start.
+    let said = tool.ok(&["firmware", "status"]).await;
+    assert!(
+        said.contains("this tool did not make the last start"),
+        "{said}"
+    );
+}
+
+/// Then going back is not enough.
+#[tokio::test]
+async fn settings_that_an_older_version_reset_can_be_put_back() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    tool.ok(&["settings", "save", "before.json"]).await;
+    {
+        let mut state = tool.fake.state();
+        state.firmware.older.loses_settings = true;
+        state.firmware.older.resets_saved = true;
+    }
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    failed(&tool.run(&VERIFY).await);
+    bench.go_back().await;
+    let said = failed(&tool.run(&VERIFY).await);
+    for text in [
+        "Version 1.00.16 runs, which only partition 1 has, so partition 1 runs.",
+        "SETTINGS OF THE FACTORY",
+        "Do not save to flash",
+        "`settings restore FILE --yes -s switch` with a file from before",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    assert!(!said.contains("flash save --yes"), "{said}");
+    // Nor is the other version the way back for what is gone in both.
+    assert!(!said.contains("Go back to partition 2"), "{said}");
+    failed(&tool.run(&["flash", "save", "--yes"]).await);
+    let restore = ["settings", "restore", "before.json", "--yes"];
+    let consent = ["--i-know", "--no-guard", "--force-own-port"];
+    tool.ok(&[&restore[..], &consent].concat()).await;
+    let said = failed(&tool.run(&VERIFY).await);
+    assert!(said.contains("`flash save --yes -s switch`"), "{said}");
+    tool.ok(&["flash", "save", "--yes"]).await;
+    let said = tool.ok(&VERIFY).await;
+    assert!(said.contains("All is good"), "{said}");
+    bench.unharmed();
+}
+
+/// Also if all is as it should be, as what it does not know of the settings may not show.
+#[tokio::test]
+async fn nothing_is_saved_with_an_older_version() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    let saves = tool.fake.state().saves;
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    tool.ok(&VERIFY).await;
+    tool.ok(&["set", "system", "systemContact=x", "--yes"])
+        .await;
+    let said = failed(&tool.run(&VERIFY).await);
+    assert!(said.contains("better lost with the next start"), "{said}");
+    assert!(!said.contains("flash save --yes"), "{said}");
+    let said = failed(&tool.run(&["flash", "save", "--yes"]).await);
+    assert!(
+        said.contains("the newer version gets what the older one saves"),
+        "{said}"
+    );
+    assert_eq!(tool.fake.state().saves, saves);
+    bench.go_back().await;
+    bench.is_back().await;
+    // Who stays with it can insist, and goes on as usual then.
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    tool.ok(&VERIFY).await;
+    let said = failed(&tool.run(&["flash", "save", "--yes"]).await);
+    let save = commands(&said)
+        .into_iter()
+        .find(|command| command.starts_with("flash save"));
+    let save: Vec<_> = save.unwrap().split(' ').collect();
+    tool.ok(&save).await;
+    let said = tool.ok(&VERIFY).await;
+    assert!(said.contains("IT IS OLDER"), "{said}");
+    assert!(!said.contains("save nothing"), "{said}");
+    tool.ok(&["flash", "save", "--yes"]).await;
+}
+
+/// It need not know what the tool asks, nor call things the same.
+#[tokio::test]
+async fn an_older_version_that_answers_otherwise_can_be_left() {
+    type Knob = fn(&mut Older);
+    let knobs: [(Knob, bool); 4] = [
+        (|older| older.does_not_tell = true, true),
+        (|older| older.says = Some("Idle"), true),
+        (|older| older.shows_otherwise = true, false),
+        (
+            |older| older.lacks = ["/system/boardinfo", "/system/utilization"].into(),
+            false,
+        ),
+    ];
+    for (index, (knob, seems_busy)) in knobs.into_iter().enumerate() {
+        let bench = Bench::older().await;
+        let tool = &bench.tool;
+        knob(&mut tool.fake.state().firmware.older);
+        bench.choose_older().await;
+        tool.ok(&RESTART).await;
+        let output = tool.run(&VERIFY).await;
+        assert_eq!(output.status.success(), !seems_busy, "{index}: {output:?}");
+        let said = text(&output);
+        let runs = "Version 1.00.14 runs, which only partition 2 has, so partition 2 runs.";
+        assert!(said.contains(runs), "{index}: {said}");
+        if seems_busy {
+            // Something may be being written, so nothing advises a restart.
+            assert!(said.contains("`firmware watch -s switch`"), "{said}");
+            assert!(
+                said.contains("partition 1 is the way back once that is over"),
+                "{said}"
+            );
+            assert!(!said.contains("restart --yes"), "{said}");
+            failed(&bench.activate("1").await);
+            let watched = tool.run(&["-s", "switch", "firmware", "watch"]).await;
+            let said = succeeded(&watched);
+            assert!(said.contains("nothing can be going on"), "{said}");
+        }
+        // How to go back is told in any case.
+        let said = text(&tool.run(&VERIFY).await);
+        let found = commands(&said).join("; ");
+        let back = "firmware activate 1 --yes --i-know -s switch; restart --yes -s switch";
+        assert!(found.contains(back), "{index}: {said}");
+        assert!(said.contains(runs), "{index}: {said}");
+        bench.go_back().await;
+        bench.is_back().await;
+    }
+}
+
+/// What it does not know of the settings is not there, so it is not good.
+#[tokio::test]
+async fn settings_that_an_older_version_does_not_know_are_told() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    tool.fake.state().firmware.older.lacks = ["/system/settings/dos"].into();
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    let said = failed(&tool.run(&VERIFY).await);
+    for text in [
+        "so partition 2 runs",
+        "not compared: dos",
+        "the settings are not what was saved",
+        "Go back to partition 1",
+        // That helps only those who stay.
+        "Not in a test, as the newer version gets what this one saves",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    assert!(!said.contains("OF THE FACTORY"), "{said}");
+    bench.go_back().await;
+    bench.is_back().await;
+}
+
+/// As for a newer one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_of_an_older_version_whose_run_is_killed_can_be_followed() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    tool.fake.state().firmware.write_time = Duration::from_secs(600);
+    let args = bench.with_file(
+        &["-s", "switch", "firmware", "install", "--older-version"],
+        &CONSENT,
+    );
+    let mut child = tool
+        .command(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    bench.until_writing().await;
+    signal(&child, "-KILL").await;
+    child.wait().await.unwrap();
+    let sent = bench.sent();
+    let again = bench.activate("2").await;
+    for output in [again, tool.run(&RESTART).await, tool.run(&args).await] {
+        let said = failed(&output);
+        assert!(said.contains("firmware may be being written"), "{said}");
+    }
+    assert_eq!(bench.sent(), sent);
+    tool.fake.state().firmware.write_time = Duration::ZERO;
+    let said = tool.ok(&["-s", "switch", "firmware", "watch"]).await;
+    for text in [
+        "says that it wrote version 1.00.14 to partition 2",
+        "version 1.00.14 IS OLDER than the 1.00.16",
+        "`firmware activate 2 --yes --i-know -s switch`",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    succeeded(&bench.activate("2").await);
+    tool.ok(&RESTART).await;
+    let said = tool.ok(&VERIFY).await;
+    assert!(said.contains("so partition 2 runs"), "{said}");
+    bench.go_back().await;
+    bench.is_back().await;
+}
+
+/// The commands of the line that begins with a text.
+fn commands_after(said: &str, begin: &str) -> Vec<String> {
+    let mut lines = said.lines().filter(|line| line.starts_with(begin));
+    let found = lines.next().map(commands).unwrap_or_default();
+    found.into_iter().map(str::to_owned).collect()
+}
+
+/// Also while that one runs, when only the partition that is to be overwritten has the newer one.
+#[tokio::test]
+async fn files_that_are_older_than_the_way_back_are_told() {
+    let mut bench = Bench::older().await;
+    bench.choose_older().await;
+    bench.tool.ok(&RESTART).await;
+    bench.tool.ok(&VERIFY).await;
+    bench.firmware = Firmware::version("1.00.15");
+    bench.file = bench.write("between.zip", &bench.firmware);
+    let check = bench.with_file(&["firmware", "check"], &["--with-switch"]);
+    let said = failed(&bench.tool.run(&check).await);
+    let warning = "WARNING: VERSION 1.00.15 IS OLDER than the 1.00.16 in partition 1";
+    assert!(said.contains(warning), "{said}");
+    assert!(said.contains("--older-version"), "{said}");
+    let said = bench
+        .tool
+        .ok(&[&check[..], &["--older-version"]].concat())
+        .await;
+    assert!(said.contains(warning), "{said}");
+    // The one from before is newer than what runs, and not older than anything.
+    bench.firmware = Firmware::version("1.00.16");
+    bench.file = bench.write("before.zip", &bench.firmware);
+    let check = bench.with_file(&["firmware", "check"], &["--with-switch"]);
+    let said = bench.tool.ok(&check).await;
+    assert!(!said.contains("WARNING"), "{said}");
+}
+
+/// It is never the version that did not save them, however often that is asked.
+#[tokio::test]
+async fn nobody_is_sent_to_and_fro_for_lost_settings() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    tool.ok(&VERIFY).await;
+    // The web page saves by itself.
+    {
+        let mut state = tool.fake.state();
+        state.set("/system/settings", "", "systemContact", json!("web"));
+        state.web_page_saves();
+    }
+    bench.go_back().await;
+    let said = failed(&tool.run(&VERIFY).await);
+    assert!(said.contains("runs: v1.00.16"), "{said}");
+    for text in [
+        "Go back to partition",
+        "The way back",
+        "firmware activate 2",
+        "restart --yes",
+    ] {
+        assert!(!said.contains(text), "{text}: {said}");
+    }
+    let restore = "`settings restore FILE --yes -s switch`";
+    assert!(said.contains(restore), "{said}");
+    // As long as the printed line is followed.
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    tool.ok(&VERIFY).await;
+    {
+        let mut state = tool.fake.state();
+        state.firmware.older.loses_settings = true;
+        state.firmware.older.resets_saved = true;
+        state.power_cycle();
+    }
+    let mut ran = Vec::new();
+    for _ in 0..4 {
+        let said = failed(&tool.run(&VERIFY).await);
+        ran.push(tool.fake.state().firmware.running);
+        for command in commands_after(&said, "The way back") {
+            let args: Vec<_> = command.split(' ').collect();
+            text(&tool.run(&args).await);
+        }
+    }
+    assert_eq!(ran, [2, 1, 1, 1]);
+    bench.unharmed();
+}
+
+/// Then it only has to be started, and nothing undoes the choice, whoever made it.
+#[tokio::test]
+async fn a_way_back_that_is_chosen_only_has_to_be_started() {
+    for (lost, by_page) in [(false, false), (true, false), (false, true)] {
+        let bench = Bench::older().await;
+        let tool = &bench.tool;
+        bench.choose_older().await;
+        tool.ok(&RESTART).await;
+        tool.ok(&VERIFY).await;
+        tool.ok(&["set", "system", "systemContact=x", "--yes"])
+            .await;
+        if by_page {
+            tool.fake.state().firmware.active = 1;
+        } else {
+            succeeded(&bench.activate("1").await);
+        }
+        if lost {
+            let mut state = tool.fake.state();
+            state.set("/stp", "", "enable", json!(false));
+        }
+        let said = failed(&tool.run(&VERIFY).await);
+        for text in [
+            "firmware activate 2",
+            "Go back to partition 2",
+            "flash save --yes",
+        ] {
+            assert!(!said.contains(text), "{text}: {said}");
+        }
+        let status = tool.ok(&["-s", "switch", "firmware", "status"]).await;
+        assert!(!status.contains("flash save --yes"), "{status}");
+        let back = commands_after(&said, "The way back");
+        let wanted = ["restart --yes -s switch", "firmware verify -s switch"];
+        assert_eq!(back, wanted, "{said}");
+        for command in back {
+            let args: Vec<_> = command.split(' ').collect();
+            tool.ok(&args).await;
+        }
+        bench.is_back().await;
+    }
+}
+
+/// After the test, it is a good version with an older one next to it.
+#[tokio::test]
+async fn the_older_version_is_not_called_the_way_back() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    tool.ok(&VERIFY).await;
+    bench.go_back().await;
+    let said = bench.is_back().await;
+    assert!(!said.contains("The way back"), "{said}");
+    // If the newer one turns out to be bad, how to start the older one is told, and what that means.
+    for text in [
+        "older than the 1.00.16 that saved the settings",
+        "firmware activate 2 --yes --i-know -s switch",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    let value = tool.ok(&[&["--json"][..], &VERIFY].concat()).await;
+    let value: Value = serde_json::from_str(&value).unwrap();
+    assert_eq!(value["verification"]["way_back"], json!(null));
+    assert_eq!(value["verification"]["older_one"], json!(2));
+}
+
+/// What an older version says all the time is about no write, and the partition that ran before is not bad because of it.
+#[tokio::test]
+async fn words_of_an_older_version_do_not_make_the_way_back_bad() {
+    for seen in [true, false] {
+        let bench = Bench::older().await;
+        let tool = &bench.tool;
+        tool.fake.state().firmware.older.says = Some("Upgrade Fail");
+        bench.choose_older().await;
+        if seen {
+            tool.ok(&RESTART).await;
+        } else {
+            bench.let_pass("switch", 900);
+            tool.fake.state().power_cycle();
+        }
+        let said = text(&tool.run(&VERIFY).await);
+        let mut found = commands(&said).into_iter();
+        let goes_back = "firmware activate 1 --yes --i-know -s switch";
+        assert!(found.any(|command| command == goes_back), "{said}");
+        // Nothing sends anybody to the one that runs.
+        assert!(!said.contains("`, or 2"), "{said}");
+        assert!(!said.contains("activate 2"), "{said}");
+        // Somebody does so nevertheless.
+        text(&bench.activate("2").await);
+        tool.ok(&RESTART).await;
+        text(&tool.run(&VERIFY).await);
+        assert_eq!(bench.memory().failed, None, "{:?}", bench.memory());
+        // Also if it stops saying that.
+        tool.fake.state().firmware.older.says = None;
+        tool.ok(&RESTART).await;
+        tool.ok(&VERIFY).await;
+        assert_eq!(bench.memory().failed, None, "{:?}", bench.memory());
+        bench.let_pass("switch", 4000);
+        let status = tool.ok(&["-s", "switch", "firmware", "status"]).await;
+        assert!(status.contains("three days"), "{status}");
+        bench.go_back().await;
+        bench.is_back().await;
+        // Nor the one that was tried.
+        assert_eq!(bench.memory().failed, None, "{:?}", bench.memory());
+    }
+}
+
+/// Nothing is wrong with what it shows, and the way back is told with commands that work.
+#[tokio::test]
+async fn other_words_after_a_start_that_nobody_saw_are_no_alarm() {
+    for trusted in [false, true] {
+        let bench = Bench::older().await;
+        let tool = &bench.tool;
+        tool.ok(&RESTART).await;
+        bench.let_pass("switch", 4000);
+        tool.fake.state().firmware.older.shows_otherwise = true;
+        bench.choose_older().await;
+        bench.let_pass("switch", 900);
+        tool.fake.state().power_cycle();
+        bench.let_pass("switch", 7200);
+        if trusted {
+            // Somebody says that the older one starts, which does not make the newer one bad.
+            let trust = ["firmware", "trust", "2", "--yes", "--i-know"];
+            let said = failed(&tool.run(&[&trust[..], &ON_SWITCH].concat()).await);
+            let back = "`firmware activate 1 --yes --i-know -s switch`";
+            assert!(said.contains(back), "{said}");
+        }
+        let said = text(&tool.run(&VERIFY).await);
+        for text in ["neither is known", "get help", "never seen to start"] {
+            assert!(!said.contains(text), "{text}: {said}");
+        }
+        let back = "`firmware activate 1 --yes --i-know -s switch`";
+        assert!(said.contains(back), "{said}");
+        assert!(said.contains("Version 1.00.14 runs"), "{said}");
+        bench.go_back().await;
+        bench.is_back().await;
+    }
+}
+
+/// That all was good with one version, or at another start, says nothing about this one.
+#[tokio::test]
+async fn lost_settings_are_not_saved_after_another_start_than_the_good_one() {
+    for by_page in [true, false] {
+        let bench = Bench::older().await;
+        let tool = &bench.tool;
+        bench.choose_older().await;
+        tool.ok(&RESTART).await;
+        tool.ok(&VERIFY).await;
+        if !by_page {
+            // It was also good with the newer one, and the older one starts without this tool.
+            bench.go_back().await;
+            bench.is_back().await;
+            bench.let_pass("switch", 900);
+        }
+        {
+            let mut state = tool.fake.state();
+            state.firmware.older.loses_settings = true;
+            state.firmware.older.resets_saved = true;
+            state.firmware.active = 2;
+            state.power_cycle();
+        }
+        // The web page chooses the newer one, and restarts.
+        bench.let_pass("switch", 900);
+        {
+            let mut state = tool.fake.state();
+            state.firmware.active = 1;
+            state.power_cycle();
+        }
+        let saves = tool.fake.state().saves;
+        let said = failed(&tool.run(&VERIFY).await);
+        assert!(said.contains("SETTINGS OF THE FACTORY"), "{said}");
+        assert!(said.contains("Do not save to flash"), "{said}");
+        let said = failed(&tool.run(&["flash", "save", "--yes"]).await);
+        assert!(said.contains("may have started with other"), "{said}");
+        assert_eq!(tool.fake.state().saves, saves);
+    }
+}
+
+/// Neither what is refused then, nor what would make the changes of a test stay.
+#[tokio::test]
+async fn nothing_advises_to_save_with_an_older_version() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    bench.choose_older().await;
+    tool.fake.state().power_cycle();
+    tool.ok(&VERIFY).await;
+    tool.ok(&["set", "system", "systemContact=x", "--yes"])
+        .await;
+    let verified = failed(&tool.run(&VERIFY).await);
+    let status = tool.ok(&["-s", "switch", "firmware", "status"]).await;
+    for said in [verified, status] {
+        assert!(!said.contains("flash save --yes"), "{said}");
+        assert!(said.contains("`restart --yes -s switch`"), "{said}");
+    }
+    // It would read the settings of the newer one once more.
+    let said = failed(&tool.run(&["-s", "switch", "restart"]).await);
+    let warning = "WARNING: VERSION 1.00.14 IS OLDER than the 1.00.16 that saved the settings";
+    assert!(said.contains(warning), "{said}");
+}
+
+/// It is lost with the restart anyway.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_restore_that_was_killed_does_not_bar_the_way_back() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    tool.ok(&["-s", "switch", "settings", "save", "before.json"])
+        .await;
+    tool.fake.state().firmware.older.loses_settings = true;
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    let restore = ["-s", "switch", "settings", "restore", "before.json"];
+    let mut child = tool
+        .command(&[&restore[..], &["--yes"]].concat())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    bench
+        .until(|state| state.get("/stp", "", "enable") == true)
+        .await;
+    signal(&child, "-KILL").await;
+    child.wait().await.unwrap();
+    let said = failed(&tool.run(&VERIFY).await);
+    assert!(said.contains("Go back to partition 1"), "{said}");
+    assert!(!said.contains("flash save --yes"), "{said}");
+    let commands = commands_after(&said, "The way back");
+    assert_eq!(commands.len(), 3, "{said}");
+    // What is printed about it can be copied, too.
+    for args in [
+        &["-s", "switch", "unfinished", "show"][..],
+        &["-s", "switch", "health"],
+        &["-s", "switch", "flash", "status"],
+        &["-s", "switch", "flash", "save", "--yes"],
+        &VERIFY,
+    ] {
+        let said = text(&tool.run(args).await);
+        for part in said.split('`').skip(1).step_by(2) {
+            let is_named = part.contains(" -s switch") || !part.starts_with("unfinished");
+            assert!(is_named, "{part}: {said}");
+        }
+    }
+    for command in commands {
+        let args: Vec<_> = command.split(' ').collect();
+        tool.ok(&args).await;
+    }
+    bench.is_back().await;
+}
+
+/// The web page is left then, and what the tool knows.
+#[tokio::test]
+async fn an_older_version_that_does_not_tell_what_runs_is_explained() {
+    for path in ["/system/firmware", "/system/status"] {
+        let bench = Bench::older().await;
+        let tool = &bench.tool;
+        tool.fake.state().firmware.older.lacks = [path].into();
+        bench.choose_older().await;
+        let restarted = tool.run(&RESTART).await;
+        let mut outputs = vec![
+            tool.run(&VERIFY).await,
+            tool.run(&["-s", "switch", "firmware", "status"]).await,
+            bench.activate("1").await,
+        ];
+        assert_eq!(tool.fake.state().firmware.running, 2);
+        if path == "/system/status" {
+            // Also while it waits.
+            let told = text(&restarted).matches("Dual Image").count();
+            assert_eq!(told, 2, "{restarted:?}");
+            outputs.push(restarted);
+        } else {
+            succeeded(&restarted);
+        }
+        for output in outputs {
+            let said = failed(&output);
+            for text in ["1.00.14", "Save nothing", "web page", "Dual Image"] {
+                assert!(said.contains(text), "{path}, {text}: {said}");
+            }
+            assert!(!said.contains("did not finish within"), "{said}");
+            assert!(said.contains("partition 1"), "{said}");
+        }
+        failed(&tool.run(&["flash", "save", "--yes"]).await);
+        // As it says.
+        {
+            let mut state = tool.fake.state();
+            state.firmware.active = 1;
+            state.power_cycle();
+        }
+        bench.is_back().await;
+    }
+}
+
+/// If it does not start, the other one may.
+#[tokio::test]
+async fn an_older_version_that_does_not_start_is_told() {
+    let bench = Bench::older().await;
+    let tool = &bench.tool;
+    tool.fake.state().firmware.does_not_start = Some(2);
+    bench.choose_older().await;
+    tool.ok(&RESTART).await;
+    let said = failed(&tool.run(&VERIFY).await);
+    assert!(said.contains("runs: v1.00.16"), "{said}");
+    assert!(!said.contains("Version 1.00.14 runs"), "{said}");
+    assert!(said.contains("which did not start"), "{said}");
+    let said = failed(&tool.run(&RESTART).await);
+    assert!(said.contains("which did not start"), "{said}");
+    bench.go_back().await;
+    bench.is_back().await;
 }

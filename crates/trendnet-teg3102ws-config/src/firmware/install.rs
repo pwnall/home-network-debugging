@@ -26,12 +26,13 @@ use serde::Serialize;
 use tokio::time::{Instant, sleep};
 
 use super::follow::{Began, End, LEAST_LOOKS, LOOKS, Sending};
-use super::inspect::Inspection;
+use super::inspect::{AllowedVersions, Inspection};
 use super::memory::{Event, FirmwareMemory, Image, Moment, SaidRecord, WriteEnd, WriteRecord};
+use super::older::{Place, older_risks};
 use super::partition::{Partition, PartitionId, Partitions};
 use super::problem::{Problem, ProblemKind};
 use super::state::{FirmwareStatus, Told, command_for, moment};
-use super::version::Version;
+use super::version::{Version, is_older};
 use crate::age::Since;
 use crate::api::Request;
 use crate::archive;
@@ -93,8 +94,8 @@ impl OtherSwitch {
 /// How to install firmware.
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
-    /// Also installs the version that the switch already runs.
-    pub same_version: bool,
+    /// Versions that are installed although they are not newer than the one that runs.
+    pub allowed: AllowedVersions,
     /// Stops before anything is written: uploads the file, has the switch check it, and has the switch forget it.
     pub upload_only: bool,
     /// The other switches. They must not get new firmware at the same time.
@@ -118,6 +119,8 @@ pub struct InstallPlan {
     pub upload_only: bool,
     /// What speaks against it. Nothing is sent then.
     pub problems: Vec<Problem>,
+    /// What can go wrong because the file is older than what is there.
+    pub risks: Vec<String>,
     /// What a person should know before confirming.
     pub notes: Vec<String>,
     /// What is known about the switch.
@@ -145,11 +148,7 @@ impl InstallPlan {
     ) -> Self {
         let mut problems = file.problems.clone();
         problems.extend(file.origin());
-        problems.extend(file.compare(
-            status.version.as_deref(),
-            status.hardware.as_deref(),
-            options.same_version,
-        ));
+        problems.extend(status.compare(file, options.allowed));
         problems.extend(status.obstacles());
         problems.extend(others);
         if !remembers {
@@ -159,10 +158,31 @@ impl InstallPlan {
             ));
         }
         let partition = status.target();
+        let version = file.contents.version;
+        let newest = status.newest();
+        let mut risks = older_risks(version, newest);
         let mut notes = file.notes.clone();
         if let Some(partition) = partition {
             let old = status.partitions.get(partition);
             notes.push(format!("partition {partition} has {old}, which is lost"));
+            // After trying an older version, the one from before counts as newer, and would be written over itself.
+            if version == old.parsed_version()
+                && is_older(status.running_version(), version)
+                && status.memory.is_way_back(partition, &status.partitions)
+            {
+                notes.push(format!(
+                    "partition {partition} has that version already, and is known to start. To go back to it, nothing has to \
+                     be written: {}",
+                    status.command(&format!("firmware activate {partition} --yes --i-know"))
+                ));
+            }
+            // Whatever runs. Not if it was told already.
+            let is_told = newest.is_some_and(|it| it.place == Place::Partition(partition));
+            if !is_told && is_older(version, old.parsed_version()) {
+                risks.push(format!(
+                    "the file is older than what partition {partition} has, too: {old}, which is lost"
+                ));
+            }
             notes.push(format!(
                 "partition {} runs, is for the next start, and stays as it is. If it did not, there would be no way \
                  back",
@@ -190,12 +210,13 @@ impl InstallPlan {
         );
         Self {
             switch: status.switch.clone(),
-            version: file.contents.version,
+            version,
             sha256: file.imag_sha256.clone(),
             partition,
             expected: file.contents.kernel.as_ref().map(Partition::expected),
             upload_only: options.upload_only,
             problems,
+            risks,
             notes,
             status,
         }
@@ -532,6 +553,8 @@ impl Switch {
             plan.switch,
             job.partition.other()
         ));
+        // While it can still be stopped.
+        plan.risks.iter().for_each(|risk| progress(risk));
         // Another session, which is asked while the request to write is open. First, so that a login that fails does so
         // now.
         let mut watcher = self.sibling(self.route().clone(), self.login().cloned())?;
@@ -835,9 +858,7 @@ impl Switch {
         // It is known which one runs, so that one starts.
         let runs = Image::of(job.partition.other(), &plan.status.partitions);
         let mut noted = self.change_firmware_memory(mac, |memory| {
-            memory.writing = Some(record.clone());
-            memory.trusted = Some(runs);
-            memory.verified = None;
+            memory.note_writing(record.clone(), runs);
         });
         if noted.is_ok() {
             progress(&format!(
@@ -1100,7 +1121,7 @@ impl Switch {
         let remembered = self.forget_write(&record, write_end.clone());
         match (write_end, found) {
             (WriteEnd::Good, Ok(found)) => {
-                let mut notes = Vec::new();
+                let mut notes: Vec<_> = record.risk().into_iter().collect();
                 if let Err(error) = remembered {
                     notes.push(error.chain());
                 }
@@ -1291,11 +1312,86 @@ mod tests {
         same.partitions.second = partition("1.00.17");
         same.memory.trusted.as_mut().unwrap().contents = partition("1.00.17");
         assert!(!plan(same.clone(), &options).is_possible());
-        let again = InstallOptions {
-            same_version: true,
+        let allow = |same, older| InstallOptions {
+            allowed: AllowedVersions { same, older },
             ..InstallOptions::default()
         };
-        assert!(plan(same, &again).is_possible());
+        assert!(!plan(same.clone(), &allow(false, true)).is_possible());
+        assert!(plan(same, &allow(true, false)).is_possible());
+        let mut newer = ready();
+        newer.version = Some("v1.00.18".to_owned());
+        newer.partitions.first = partition("1.00.18");
+        newer.partitions.second = partition("1.00.18");
+        newer.memory.trusted.as_mut().unwrap().contents = partition("1.00.18");
+        for (allowed, possible) in [
+            (allow(false, false), false),
+            (allow(true, false), false),
+            (allow(false, true), true),
+        ] {
+            let plan = plan(newer.clone(), &allowed);
+            assert_eq!(plan.is_possible(), possible, "{:?}", plan.problems);
+            // Whether it is allowed or not.
+            assert!(plan.risks[0].contains("1.00.17 IS OLDER than the 1.00.18"));
+            let last = plan.risks.last().unwrap();
+            assert!(last.contains("what partition 2 has, too: IMG-1.00.18"));
+        }
+    }
+
+    /// One that is newer than what runs can be older than what it overwrites, or than what saved the settings.
+    #[test]
+    fn what_is_overwritten_is_compared_as_well() {
+        let compared = |second: &str, saved: &str, options: &InstallOptions| {
+            let (running, first) = ("1.00.16", "1.00.16");
+            let mut status = ready();
+            status.flash.saved_firmware = Some(format!("v{saved}"));
+            status.version = Some(format!("v{running}"));
+            status.partitions.first = partition(first);
+            status.partitions.second = partition(second);
+            status.memory.trusted.as_mut().unwrap().contents = partition(first);
+            status.memory.verified = Some(VerificationRecord {
+                partition: PartitionId::One,
+                version: Version::parse(running).unwrap(),
+                when: at(status.unix_time, 4 * 86400),
+                first_unix_time: status.unix_time,
+                partitions: status.partitions.clone(),
+            });
+            plan(status, options)
+        };
+        let allow = |same, older| InstallOptions {
+            allowed: AllowedVersions { same, older },
+            ..InstallOptions::default()
+        };
+        let newer = allow(false, false);
+        for (second, saved) in [
+            ("1.00.16", "1.00.16"),
+            ("1.00.14", "1.00.14"),
+            ("1.00.17", ""),
+        ] {
+            let plan = compared(second, saved, &newer);
+            assert!(
+                plan.is_possible() && plan.risks.is_empty(),
+                "{:?}",
+                plan.problems
+            );
+        }
+        for (second, saved, newest, count) in [
+            ("1.00.18", "1.00.16", "1.00.18 in partition 2", 4),
+            ("1.00.16", "1.00.18", "1.00.18 that saved the settings", 4),
+            // What is lost is told as well.
+            ("1.00.18", "1.00.19", "1.00.19 that saved the settings", 5),
+        ] {
+            for options in [newer.clone(), allow(true, false), allow(false, true)] {
+                let plan = compared(second, saved, &options);
+                let is_possible = options.allowed.older;
+                assert_eq!(plan.is_possible(), is_possible, "{:?}", plan.problems);
+                assert_eq!(plan.risks.len(), count, "{:?}", plan.risks);
+                let text = format!("1.00.17 IS OLDER than the {newest}");
+                assert!(plan.risks[0].contains(&text), "{:?}", plan.risks);
+                assert!(is_possible || plan.problems[0].text.contains(newest));
+                let is_lost = plan.risks[count - 1].contains("partition 2 has, too: IMG-1.00.18");
+                assert_eq!(is_lost, count == 5);
+            }
+        }
     }
 
     #[test]
@@ -1321,6 +1417,15 @@ mod tests {
         };
         assert_eq!(close(&FirmwareMemory::default()), None);
         assert_eq!(close(&verified(50, 48, "1.00.17", 49)), None);
+        // Which one is older is of no interest: it got 1.00.17, and went back. What it got is not for others then.
+        for (version, is_close) in [("1.00.17", true), ("1.00.16", false), ("1.00.18", false)] {
+            let version = Version::parse(version);
+            for runs in ["1.00.16", "1.00.18"] {
+                let memory = verified(50, 48, runs, 49);
+                let found = too_close("switch2", &memory, version, now);
+                assert_eq!(found.is_some(), is_close, "{runs} {found:?}");
+            }
+        }
         for memory in [
             written(0),
             written(47),

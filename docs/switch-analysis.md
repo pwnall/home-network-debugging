@@ -165,8 +165,8 @@ How long jobs can take is not known.
 `firmware` of the tool has what follows from this. What is measured here is from the second switch, on 30 November and 1
 December 2026, with version 1.00.16 in both partitions: an upload that was not written, a write of the same version to
 partition 2, and starts from there and back. The tool's README has the
-[steps and results](../crates/trendnet-teg3102ws-config/README.md#firmware-trials). Not tried: another version, writing
-partition 1, a write that fails, a power cut.
+[steps and results](../crates/trendnet-teg3102ws-config/README.md#firmware-trials). Not tried: a newer or an older version,
+writing partition 1, a write that fails, a power cut.
 
 ### Versions and Partitions
 
@@ -188,6 +188,12 @@ partition 1, a write that fails, a power cut.
   variables in `mtd1` *(firmware)*.
 - The settings are in one place, whichever partition runs *(firmware)*. The manual says that a backup is of "the
   currently used image" only. If both are right, that is only about the words.
+- They are a text of commands that is run at each start *(firmware)*. What another version does not understand of it may
+  get lost without a word, up to all of it *(guess)*.
+- **1.00.14**, the version before: its file has the same scripts, models and version of the boot loader as that of 1.00.16,
+  which `firmware check` shows. The settings of the factory and the web page are the same as well. The programs, the
+  libraries and the certificate for HTTPS differ *(firmware)*. TRENDnet's notes for 1.00.16 say that SNMP is off by default.
+  Nothing was found that refuses an older version *(firmware)*. It was not tried.
 
 ### Files
 
@@ -299,8 +305,11 @@ tell what it does. The same goes for a list with models that 1.00.16's does not 
 boot loader that goes with the file. Not to be accepted are: damage, also such that other programs would find
 something else in the .zip, a file that is not for this model or hardware, boot loaders under any name, in the .zip or
 in the file in it, lines of scripts that are about the boot loader and not under the conditions that 1.00.16 has for
-them, anything but text next to the kernel, and older versions. If a good file has such things one day, the code has
-to be changed, with care. What else is in the .zip is told, as it may be a notice.
+them, and anything but text next to the kernel. If a good file has such things one day, the code has to be changed,
+with care. Older versions need `--older-version`, and the version that runs needs `--same-version`, as neither is ever
+needed but for tests and for going back. A file is older if it is older than the version that runs, than the one that it
+is written over, or than the one that saved the settings. After a test of an older version, the one that runs is the
+oldest, and what is written over is the way back. What else is in the .zip is told, as it may be a notice.
 
 **The partition** that is written is neither active nor running. The switch only tells which one is for the next
 start. Somebody may have chosen that one on the web page since the last start. And if the switch cannot start from it,
@@ -330,10 +339,19 @@ before. But then, more time passed since what was done than the switch is up, un
 more than that, so that `trust` is possible.
 
 **The way back** is the other partition, if it is trusted, or was before the one that runs was, and shows the same
-since. A partition that was to start, and did not, as the version of the other one ran then, is neither chosen
+since. One that has an older version than the one that saved the settings is not called that, as it may not be able to
+read them, and did not save any. Nor is one that is being written: it shows its old contents until the end. If settings
+got lost, it has to be nearer to the version that saved them than the one that runs, so that nobody is sent to and fro.
+A partition that was to start, and did not, as the version of the other one ran then, is neither chosen
 nor started again before it was written again. The other one is trusted then, whatever came of its last write. Nor is
 one started that somebody else did not write well, once the other one is known to have started. Until then, somebody
 has to say which one it is not, by choosing that one after the write.
+
+**What another version says** about writes and partitions may be in other words. What it says right after a start that
+the tool made is about no write by somebody else, as an upload alone takes longer. That a write failed is certain if
+1.00.16 says so, or a version that was seen to say that nothing goes on. Otherwise, no partition is called bad because of
+it, and the one that ran before the tool wrote the other one, and shows the same since, is what can be chosen. It shows
+the same if the version and the size are the same, as long as another version runs than then.
 
 **A write** is noted before the request is sent, with both partitions, so that another run goes on if this one is
 killed. It has ended if the switch says so three times in a row, in both ways, not within 20 seconds, and not while
@@ -343,7 +361,20 @@ says after that is about somebody else's.
 
 **Saving to flash** is refused after a start that was, or may have been, with other firmware, if a setting is not what was
 saved last, unless this tool changed it since. That another version has more settings is no reason. `firmware verify`
-ends that, once it found all to be good.
+ends that, once it found all to be good, for the version that ran, and for that start: if the partitions differ, the
+other one may have run in between. While an older version runs than the one that saved last, saving is refused
+whatever the settings are, and `--unverified` insists: both partitions use the same settings, and nothing shows what the
+older version does not know of them.
+
+**After a start with another version,** the settings can be those of the factory, whose address and password are others.
+This tool does not look for the switch there by itself: the other switch may have that address as well, and would count
+a wrong password. It says so if it cannot reach a switch for which it chose a partition, until `firmware verify` found all
+to be good, or for as long as that has an older version than the one that saved the settings. It also says so if the
+switch answers, and does not know the questions about its state or its partitions. Only the web page is left then. With
+other versions in the two partitions, the version that runs shows which one does. That is told also if the switch does
+not say whether something is being written, or in words that are not known. It is certain if both partitions show what
+they had right after a start that this tool made, or what they had after its last write, if a start came after that, and
+nobody else seems to have written anything: that could have been there and back.
 
 **What is not noticed:** a write by somebody else after which the switch restarted, or somebody chose a partition,
 before the tool looked; or which ended after one of the tool, with no choice by the tool in between, if the partitions

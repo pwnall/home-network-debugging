@@ -12,9 +12,9 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 use trendnet_teg3102ws_config::clock::utc;
 use trendnet_teg3102ws_config::firmware::{
-    Activated, ActivationPlan, Checks, FILE_LIMIT, FirmwareBackup, FirmwareMemory, FirmwareStatus,
-    FirmwareVerification, Inspection, InstallOptions, InstallPlan, Installed, OtherSwitch,
-    PartitionId, Problem, Told, TrustPlan, Watched, WriteRecord,
+    Activated, ActivationPlan, AllowedVersions, Checks, FILE_LIMIT, FirmwareBackup, FirmwareMemory,
+    FirmwareStatus, FirmwareVerification, Inspection, InstallOptions, InstallPlan, Installed,
+    OtherSwitch, PartitionId, Problem, Told, TrustPlan, Watched, WriteRecord, older_risks,
 };
 use trendnet_teg3102ws_config::{Config, Identity, Mac, Store, Switch};
 
@@ -40,6 +40,10 @@ pub enum FirmwareCommand {
         /// Takes the version that the switch already runs for one that is wanted.
         #[arg(long, requires = "with_switch")]
         same_version: bool,
+        /// Takes a version that is older than that for one that is wanted, or older than what would be written over, or than
+        /// the one that saved the settings. Only for tests, and for going back. None was tried so far.
+        #[arg(long, requires = "with_switch")]
+        older_version: bool,
     },
     /// Shows what runs, what is in both partitions, what this tool did, and what that means for an installation.
     Status,
@@ -50,6 +54,11 @@ pub enum FirmwareCommand {
         /// Also writes the version that the switch already runs.
         #[arg(long)]
         same_version: bool,
+        /// Also writes a version that is older than the one that the switch runs, than the one that is written over, or than
+        /// the one that saved the settings. Only for tests, and for going back: it may start with the settings of the
+        /// factory, or reset the saved ones. None was tried so far.
+        #[arg(long)]
+        older_version: bool,
         /// Stops before anything is written: uploads the file, has the switch check it, and has the switch forget it.
         #[arg(long)]
         upload_only: bool,
@@ -200,7 +209,7 @@ pub fn check_offline(command: &FirmwareCommand, json: bool, fake: bool) -> Resul
         bail!("this command needs a switch");
     };
     let inspection = file.inspect(fake)?;
-    show_inspection(&inspection, &[], json)?;
+    show_inspection(&inspection, &[], &[], json)?;
     Ok(code(inspection.is_good()))
 }
 
@@ -220,13 +229,20 @@ pub async fn run(session: &mut Session, command: FirmwareCommand) -> Result<Exit
     };
     match command {
         FirmwareCommand::Check {
-            file, same_version, ..
+            file,
+            same_version,
+            older_version,
+            ..
         } => {
             let inspection = file.inspect(fake)?;
             let status = switch.firmware_status().await?;
-            let (version, hardware) = (status.version.as_deref(), status.hardware.as_deref());
-            let more = inspection.compare(version, hardware, same_version);
-            show_inspection(&inspection, &more, json)?;
+            let allowed = AllowedVersions {
+                same: same_version,
+                older: older_version,
+            };
+            let more = status.compare(&inspection, allowed);
+            let risks = older_risks(inspection.contents.version, status.newest());
+            show_inspection(&inspection, &more, &risks, json)?;
             Ok(code(inspection.is_good() && more.is_empty()))
         }
         FirmwareCommand::Status => {
@@ -236,12 +252,16 @@ pub async fn run(session: &mut Session, command: FirmwareCommand) -> Result<Exit
         FirmwareCommand::Install {
             file,
             same_version,
+            older_version,
             upload_only,
             backup,
             consent,
         } => {
             let options = InstallOptions {
-                same_version,
+                allowed: AllowedVersions {
+                    same: same_version,
+                    older: older_version,
+                },
                 upload_only,
                 others: others(&config, switch.key())?,
             };
@@ -479,10 +499,22 @@ fn show_problems(title: &str, problems: &[impl std::fmt::Display]) {
     }
 }
 
-fn show_inspection(inspection: &Inspection, more: &[Problem], json: bool) -> Result<()> {
+/// Shows what can go wrong with an older version.
+fn show_risks(risks: &[String]) {
+    for risk in risks {
+        print::out!("WARNING: {risk}");
+    }
+}
+
+fn show_inspection(
+    inspection: &Inspection,
+    more: &[Problem],
+    risks: &[String],
+    json: bool,
+) -> Result<()> {
     if json {
         return print::json(&json!({
-            "good": inspection.is_good() && more.is_empty(), "file": inspection, "with_switch": more,
+            "good": inspection.is_good() && more.is_empty(), "file": inspection, "with_switch": more, "risks": risks,
         }));
     }
     let unknown = || "unknown".to_owned();
@@ -552,6 +584,7 @@ fn show_inspection(inspection: &Inspection, more: &[Problem], json: bool) -> Res
     for note in &inspection.notes {
         print::out!("note: {note}");
     }
+    show_risks(risks);
     let problems: Vec<_> = inspection.problems.iter().chain(more).collect();
     if problems.is_empty() {
         print::out!(
@@ -745,6 +778,7 @@ fn show_install_plan(plan: &InstallPlan, json: bool) -> Result<()> {
         }
         None => print::out!("There is no partition that could be written."),
     }
+    show_risks(&plan.risks);
     for note in &plan.notes {
         print::out!("note: {note}");
     }
@@ -807,8 +841,9 @@ fn show_installed(installed: &Installed, backup: Option<&Path>, json: bool) -> R
     }
     if let Some(moved) = moved {
         print::note!(
-            "THE SWITCH ALSO CHOSE PARTITION {moved} FOR THE NEXT START, which nobody asked for. So it starts the new \
-             version after a power cut as well. If that is not wanted: {}.",
+            "THE SWITCH ALSO CHOSE PARTITION {moved} FOR THE NEXT START, which nobody asked for. So it starts version {} \
+             after a power cut as well. If that is not wanted: {}.",
+            installed.version,
             command(format!(
                 "firmware activate {} --yes --i-know",
                 moved.other()
@@ -844,6 +879,7 @@ fn show_activation_plan(plan: &ActivationPlan, json: bool) -> Result<()> {
             plan.partition
         );
     }
+    show_risks(&plan.risks);
     for note in &plan.notes {
         print::out!("note: {note}");
     }
@@ -895,12 +931,35 @@ fn show_trust(plan: &TrustPlan, is_done: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// What runs, if the versions tell that.
+fn what_runs(found: &FirmwareVerification) -> Option<String> {
+    let shown = found.shown?;
+    let running = found.status.running_version()?;
+    let certain = match found.is_certain {
+        true => format!("so partition {shown} runs"),
+        false => "as far as the switch tells".to_owned(),
+    };
+    let mut text = format!("Version {running} runs, which only partition {shown} has, {certain}.");
+    if let Some(newer) = found.newer {
+        let version = found.status.partitions.get(newer);
+        text += &format!(" IT IS OLDER than what partition {newer} has: {version}.");
+    }
+    if found.saved_by_newer {
+        text += " A newer one saved the settings, so save nothing to flash, and change nothing on the switch's web page, which \
+                 saves by itself.";
+    }
+    Some(text)
+}
+
 fn show_verification(found: &FirmwareVerification, json: bool) -> Result<()> {
     if json {
         return print::json(&json!({ "good": found.is_good(), "verification": found }));
     }
     let command = |text: &str| command(&found.status.switch, text);
     show_switch(&found.status);
+    if let Some(text) = what_runs(found) {
+        print::out!("{text}");
+    }
     for note in &found.notes {
         print::out!("note: {note}");
     }
@@ -913,17 +972,38 @@ fn show_verification(found: &FirmwareVerification, json: bool) -> Result<()> {
         }
     }
     show_problems("THIS IS WRONG:", &found.problems);
+    let verify = command("firmware verify");
+    let restart = command("restart --yes");
+    let partitions = &found.status.partitions;
+    let activate = |partition: PartitionId| {
+        let activate = format!("firmware activate {partition} --yes --i-know");
+        (command(&activate), partitions.get(partition))
+    };
     if let Some(way_back) = found.way_back {
+        let (activate, contents) = activate(way_back);
+        match partitions.active == Some(way_back) {
+            true => print::out!(
+                "The way back: {restart}, then {verify}. Partition {way_back} is for the next start: {contents}."
+            ),
+            false => print::out!(
+                "The way back: {activate}, then {restart}, then {verify}. Partition {way_back}: {contents}."
+            ),
+        }
+    }
+    if let Some(other) = found.older_one {
+        let (activate, contents) = activate(other);
+        let saved_by = found.status.saved_by();
+        let saved_by = saved_by.map_or_else(|| "one".to_owned(), |version| version.to_string());
         print::out!(
-            "The way back: {}, then {}. Partition {way_back}: {}.",
-            command(&format!("firmware activate {way_back} --yes --i-know")),
-            command("restart --yes"),
-            found.status.partitions.get(way_back)
+            "Partition {other} has {contents}, which is older than the {saved_by} that saved the settings, and may not be \
+             able to read them. Only if what runs is bad: {activate}, then {restart}, then {verify}."
         );
     }
-    let verify = command("firmware verify");
     match found.runs_from {
         _ if !found.is_good() => {}
+        Some(_) if found.saved_by_newer => print::out!(
+            "All is good, and this is remembered. If this older version is only a test, go back now."
+        ),
         Some(_) => print::out!(
             "All is good, and this is remembered. Let it run for some days before anything else is written, and look \
              again after two days, which counts for the other switch: {verify}"

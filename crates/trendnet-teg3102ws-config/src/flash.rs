@@ -13,7 +13,8 @@ use crate::api::Request;
 use crate::archive;
 use crate::client::{Failure, Switch};
 use crate::error::{Error, Result};
-use crate::json::Lenient;
+use crate::firmware::{Version, is_saved_by_newer};
+use crate::json::{Lenient, one_line};
 use crate::settings::{Differences, Snapshot};
 use crate::store::{Memory, Unsaved};
 
@@ -32,6 +33,8 @@ pub struct FlashStatus {
     pub save_in_doubt_unix_time: Option<u64>,
     /// When this tool saved last, in seconds since 1970.
     pub saved_unix_time: Option<u64>,
+    /// The version that ran then.
+    pub saved_firmware: Option<String>,
     /// How the settings differ from what this tool saved last. `None` if it never saved.
     pub since_saved: Option<Differences>,
 }
@@ -104,6 +107,22 @@ impl Switch {
         Ok(self.memory().await?.unsaved)
     }
 
+    /// The version that ran when this tool saved the settings last, if it is known.
+    ///
+    /// # Errors
+    ///
+    /// When the memory of this tool is damaged.
+    pub fn saved_by(&self) -> Result<Option<Version>> {
+        let saved = match self.store() {
+            Some(store) => store.load()?.saved,
+            None => None,
+        };
+        let mac = self.known_mac()?;
+        let saved = saved.filter(|saved| saved.mac == mac);
+        let firmware = saved.and_then(|saved| saved.firmware);
+        Ok(firmware.as_deref().and_then(Version::parse))
+    }
+
     /// What a run is changing or guarding, or was when it was ended, as with SIGKILL.
     ///
     /// # Errors
@@ -120,6 +139,7 @@ impl Switch {
     pub(crate) async fn refuse_unfinished(&mut self) -> Result<()> {
         match self.memory().await?.unfinished {
             Some(changes) => Err(Error::Unfinished {
+                switch: self.key().to_owned(),
                 changes: changes.list(),
             }),
             None => Ok(()),
@@ -134,6 +154,9 @@ impl Switch {
     pub async fn flash_status(&mut self) -> Result<FlashStatus> {
         let unfinished = self.unfinished().await?;
         let memory = self.memory().await?;
+        let mac = self.identity().await?.mac;
+        let saved = memory.saved.as_ref().filter(|saved| saved.mac == mac);
+        let saved_firmware = saved.and_then(|saved| saved.firmware.clone());
         let since_saved = match &memory.saved {
             Some(saved) => Some(saved.compare(&self.snapshot().await?)),
             None => None,
@@ -143,6 +166,7 @@ impl Switch {
             unsaved: memory.unsaved,
             save_in_doubt_unix_time: memory.save_in_doubt,
             saved_unix_time: memory.saved.map(|saved| saved.unix_time),
+            saved_firmware,
             since_saved,
         })
     }
@@ -157,15 +181,15 @@ impl Switch {
     ///
     /// When this is another switch than before, when it refuses, or when a change is being guarded or was not
     /// finished. When the switch may have started with other firmware, its settings are not what was saved before, and
-    /// nobody found all to be good ([`Error::FirmwareUnverified`]). When the flash did not change although there was
-    /// something to save.
+    /// nobody found all to be good ([`Error::FirmwareUnverified`]). When it runs an older version than the one that saved last
+    /// ([`Error::FirmwareOlder`]). When the flash did not change although there was something to save.
     /// [`Error::NotChecked`] means that it may be saved.
     pub async fn save_to_flash(&mut self, compare: bool) -> Result<Saved> {
         self.save(compare, false).await
     }
 
-    /// The same, also if settings may have got lost in a start with other firmware. Both partitions use the same ones, and
-    /// what is saved is what they are compared with.
+    /// The same, also if settings may have got lost in a start with other firmware, or if an older version runs than the one
+    /// that saved last. Both partitions use the same ones, and what is saved is what they are compared with.
     ///
     /// # Errors
     ///
@@ -181,14 +205,8 @@ impl Switch {
         self.refuse_busy().await?;
         let memory = self.memory().await?;
         let snapshot = self.snapshot().await?;
-        let is_lost = |saved: &Snapshot| saved.is_lost(&snapshot, memory.unsaved.as_ref());
-        if !unverified
-            && memory.saved.as_deref().is_none_or(is_lost)
-            && self.is_unverified().await?
-        {
-            return Err(Error::FirmwareUnverified {
-                switch: self.key().to_owned(),
-            });
+        if !unverified {
+            self.refuse_other_firmware(&memory, &snapshot).await?;
         }
         let differences = memory.saved.map(|saved| saved.compare(&snapshot));
         let before = match compare {
@@ -243,6 +261,28 @@ impl Switch {
             differences,
             flash_changed,
         })
+    }
+
+    /// Refuses to save settings that other firmware may have lost, or may not know all of. Both partitions use the same ones.
+    async fn refuse_other_firmware(&mut self, memory: &Memory, now: &Snapshot) -> Result<()> {
+        let saved = memory.saved.as_deref();
+        let is_lost = saved.is_none_or(|saved| saved.is_lost(now, memory.unsaved.as_ref()));
+        let running = now.firmware.as_deref();
+        if let Some(saved) = saved.filter(|saved| is_saved_by_newer(saved, running)) {
+            let version = |text: Option<&str>| text.map_or_else(String::new, one_line);
+            return Err(Error::FirmwareOlder {
+                switch: self.key().to_owned(),
+                runs: version(running),
+                saved: version(saved.firmware.as_deref()),
+                is_lost,
+            });
+        }
+        if is_lost && self.is_unverified().await? {
+            return Err(Error::FirmwareUnverified {
+                switch: self.key().to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// It is saved, whether that can be remembered or not.

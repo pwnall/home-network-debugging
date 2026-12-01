@@ -12,6 +12,7 @@ pub mod made_up;
 pub mod tool;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -25,6 +26,8 @@ use trendnet_teg3102ws_config::{Login, Password, Route, Store, Switch, Timing};
 
 pub const USER: &str = "admin";
 pub const PASSWORD: &str = "made-up-pass-1";
+/// The one that the switch has with the settings of the factory.
+pub const FACTORY_PASSWORD: &str = "made-up-factory-pass";
 /// Must never show up in any output.
 pub const SERIAL: &str = "MADEUPSERIAL01";
 pub const CHECK_CODE: &str = "made-up-check-code";
@@ -453,6 +456,24 @@ fn default_settings() -> Settings {
     .collect()
 }
 
+/// The settings of the factory, as far as they differ from those of the fake.
+fn factory_settings() -> Settings {
+    let mut settings = default_settings();
+    settings.get_mut("/stp").unwrap()["enable"] = json!(false);
+    settings.get_mut("/system/settings").unwrap()["deviceName"] = json!("TEG-3102WS");
+    for (path, name, value) in [
+        ("/ports/eee", "enable", json!(true)),
+        ("/stp/rstp", "pathCost", json!(20_000)),
+        ("/stp/rstp", "edgePortConf", json!("No")),
+    ] {
+        let entries = settings.get_mut(path).unwrap().as_array_mut().unwrap();
+        for entry in entries {
+            entry[name] = value.clone();
+        }
+    }
+    settings
+}
+
 /// The name that contents have in an answer.
 fn key_of(path: &str) -> &'static str {
     match path {
@@ -715,6 +736,36 @@ impl State {
         self.errors.clear();
         self.jobs.clear();
         self.firmware.start();
+        self.use_settings();
+    }
+
+    /// What an older version makes of the settings that a newer one saved.
+    fn use_settings(&mut self) {
+        let older = self.firmware.older.clone();
+        let is_lost = older.loses_settings && self.firmware.is_old();
+        if older.moves {
+            self.address = match is_lost {
+                true => SECOND_ADDRESS.into(),
+                false => Ipv4Addr::LOCALHOST.into(),
+            };
+        }
+        if older.forgets_password {
+            self.default_password = is_lost;
+        }
+        if !is_lost {
+            return;
+        }
+        self.running = factory_settings();
+        if older.forgets_password {
+            self.password = FACTORY_PASSWORD.to_owned();
+        }
+        if older.moves {
+            let ip = json!(SECOND_ADDRESS.to_string());
+            self.set("/system/settings/mgmtinterface", "", "IP", ip);
+        }
+        if older.resets_saved {
+            self.saved = self.running.clone();
+        }
     }
 
     /// Somebody changes something on the web page, which then saves everything.
@@ -848,9 +899,7 @@ impl State {
             return Reply::Text(401, String::new());
         }
         let contents = match (request.method.as_str(), query) {
-            ("GET", "upload_status") if !self.firmware.does_not_tell => {
-                self.firmware.upload_status()
-            }
+            ("GET", "upload_status") if self.firmware.tells() => self.firmware.upload_status(),
             ("POST", "image_upload") => {
                 if self.firmware.upload_unauthorized {
                     self.tokens.clear();
@@ -1032,6 +1081,9 @@ impl State {
         if self.odd_names.contains(path) {
             return Self::ok(json!({"otherName": [{"portNo": 1}]}));
         }
+        if self.firmware.lacks(path) {
+            return self.refuse(1);
+        }
         let protocol = self.running["/stp"]["protocol"].clone();
         let spanning = self.running["/stp"]["enable"] == true;
         match path {
@@ -1050,7 +1102,7 @@ impl State {
                 "maxFrontPortNo": 10, "maxL2TableSize": 16384, "flashType": self.firmware.flash_type,
                 "fwPartitionNo": self.firmware.partition_count}})),
             "/system/firmware" => Self::ok(json!({ "fwConfs": self.firmware.show() })),
-            "/system/firmware/upgrade_status" if !self.firmware.does_not_tell => {
+            "/system/firmware/upgrade_status" if self.firmware.tells() => {
                 Self::ok(json!({ "upgradeStatusConf": self.firmware.show_upgrade() }))
             }
             "/ports" => Self::ok(json!({"portConfs": self.ports()})),
@@ -1652,8 +1704,11 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) {
         (reply, Some(state.address).filter(|now| *now != before))
     };
     if let Some(address) = moved_to {
-        let listener = TcpListener::bind((address, local.port())).await.unwrap();
-        listen(listener, state);
+        match TcpListener::bind((address, local.port())).await {
+            Ok(listener) => listen(listener, state),
+            // It was there before.
+            Err(error) => assert_eq!(error.kind(), ErrorKind::AddrInUse, "{error}"),
+        }
     }
     if let Reply::After(time, later) = reply {
         tokio::time::sleep(time).await;
