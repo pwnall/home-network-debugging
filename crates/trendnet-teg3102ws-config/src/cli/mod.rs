@@ -165,7 +165,7 @@ enum Command {
     /// Saves to the switch's flash.
     #[command(subcommand)]
     Flash(FlashCommand),
-    /// Looks at files with firmware, and installs one. Only tried with version 1.00.16 so far, see the README.
+    /// Looks at files with firmware, and installs one. Only tried with 1.00.14 and 1.00.16 so far, see the README.
     #[command(subcommand)]
     Firmware(FirmwareCommand),
 

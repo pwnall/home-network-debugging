@@ -165,8 +165,8 @@ How long jobs can take is not known.
 `firmware` of the tool has what follows from this. What is measured here is from the second switch, on 30 November and 1
 December 2026, with version 1.00.16 in both partitions: an upload that was not written, a write of the same version to
 partition 2, and starts from there and back. The tool's README has the
-[steps and results](../crates/trendnet-teg3102ws-config/README.md#firmware-trials). Not tried: a newer or an older version,
-writing partition 1, a write that fails, a power cut.
+[steps and results](../crates/trendnet-teg3102ws-config/README.md#firmware-trials). Then 1.00.14 was written to partition 2,
+started, and left again. Not tried: a newer version, writing partition 1, a write that fails, a power cut.
 
 ### Versions and Partitions
 
@@ -179,13 +179,14 @@ writing partition 1, a write that fails, a power cut.
 - They are read from the first 100 bytes of a partition at each start. After a write, they are from the file that was
   uploaded *(firmware; measured: the same text before the write, after it, and after a start)*. They say nothing about the
   rest of a partition.
-- `activePartition` is a variable of the boot loader, `bootpartition` *(firmware)*. It changes at once when a partition is
+- `activePartition` is a variable of the boot loader, `bootpartition`, in one sector of `mtd2` without a second copy
+  *(firmware)*. A power cut while it is being changed can lose the choice. It changes at once when a partition is
   chosen, before any restart *(measured)*. So it is the choice for the next start, and not what runs, unlike what the manual
   says. What runs is only told by `firmwareVersion` in `/system/status`, whose form is another one: `v1.00.16`.
 - `/system/boardinfo` has `flashType` `"NOR16_NAND128"` and `fwPartitionNo` 2 *(measured)*. There are several layouts
   of the flash. With this one, the partitions for firmware have 30 MiB each, are in NAND, and are `mtd8` and `mtd9`.
-  `mtd5` has an image for rescue, in NOR. How to start that is not known. The boot loader is in `mtd0`, and its
-  variables in `mtd1` *(firmware)*.
+  `mtd5` has an image for rescue, in NOR. How to start that is not known. The boot loader is in `mtd0`, its
+  variables in `mtd1`, and `bootpartition` in `mtd2` *(firmware)*.
 - The settings are in one place, whichever partition runs *(firmware)*. The manual says that a backup is of "the
   currently used image" only. If both are right, that is only about the words.
 - They are a text of commands that is run at each start *(firmware)*. What another version does not understand of it may
@@ -193,7 +194,24 @@ writing partition 1, a write that fails, a power cut.
 - **1.00.14**, the version before: its file has the same scripts, models and version of the boot loader as that of 1.00.16,
   which `firmware check` shows. The settings of the factory and the web page are the same as well. The programs, the
   libraries and the certificate for HTTPS differ *(firmware)*. TRENDnet's notes for 1.00.16 say that SNMP is off by default.
-  Nothing was found that refuses an older version *(firmware)*. It was not tried.
+  Nothing was found that refuses an older version *(firmware)*, and the switch took it *(measured)*. The main program,
+  `/bin/Mercury.snos`, is the same one: the names of its functions are equal, and only build paths, dates, five memory
+  helpers of the built-in SSH and some Realtek functions whose addresses could not be told apart differ *(firmware)*. So it
+  reads the saved settings with the same code, and did so *(measured: nothing differed)*. That is no evidence about other
+  versions.
+- The settings are in `/mnt/data/iss_config/current_config`, `SNCSR.conf` above all, which is a text of commands *(firmware)*.
+  **A save deletes it first, and writes it again only after the text was made** *(firmware)*. A restart, a crash or a power
+  cut in between leaves none. If it is missing, the start takes the settings of the factory, and does not look at the spare
+  copy that is made by each save. So nothing should be saved during a firmware test. A backup is good if its `SNCSR.conf`
+  ends with `end`.
+- **A start with the settings of the factory saves itself**, as it writes them over the saved ones and the spare copy
+  *(firmware)*. Choosing the other partition does not bring the old ones back.
+- The log entry "Configuration restored successfully" is there whatever the settings were worth, and does not show that they
+  were taken *(firmware)*. "System Warm Start" without a "UBIFS Recovery" shows a normal restart *(firmware)*. Compare the
+  settings instead.
+- The clock and the uptime can stop or jump for some seconds, minutes after a start. On the second switch, they stood for 6
+  seconds at an uptime of about 285 with 1.00.16, and the clock jumped 20 seconds at about the same time with 1.00.14
+  *(measured, once each)*. Why is not known. The later clock readings were steady.
 
 ### Files
 

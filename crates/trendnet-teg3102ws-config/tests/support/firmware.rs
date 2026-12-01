@@ -158,7 +158,8 @@ pub enum Ends {
     Restarts,
 }
 
-/// What a version does that is older than the one that saved the settings. None was tried, so all of it is a guess.
+/// What a version does that is older than the one that saved the settings. 1.00.14 is the same
+/// program as 1.00.16, and was tried, and does none of it. So all of it is a guess.
 #[derive(Debug, Clone, Default)]
 pub struct Older {
     /// Starts with the settings of the factory.

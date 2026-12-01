@@ -149,6 +149,8 @@ async fn read_status() {
 }
 
 /// Also prints the uptime. As long as nobody sets the clock, it is the time since the clock's beginning of 2000.
+///
+/// Does not judge the clock in the first ten minutes after a start. It jumped or stood in those, see the docs.
 #[tokio::test]
 #[ignore = "talks to the real switches"]
 async fn read_clocks_run() {
@@ -157,12 +159,14 @@ async fn read_clocks_run() {
         let first = switch.clock().await.unwrap();
         tokio::time::sleep(Duration::from_secs(3)).await;
         let second = switch.clock().await.unwrap();
-        println!(
-            "{key}: {second:?}, up for {:?}",
-            switch.system().await.unwrap().uptime_s
-        );
+        let uptime_s = switch.system().await.unwrap().uptime_s;
+        println!("{key}: {second:?}, up for {uptime_s:?}");
         let passed = second.unix_time - first.unix_time;
-        assert!((2..=5).contains(&passed), "{key}: {first:?}, {second:?}");
+        let is_settled = uptime_s.is_some_and(|it| it > 600);
+        assert!(
+            !is_settled || (2..=5).contains(&passed),
+            "{key}: {first:?}, {second:?}"
+        );
     }
 }
 

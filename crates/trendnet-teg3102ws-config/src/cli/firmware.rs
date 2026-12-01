@@ -41,7 +41,7 @@ pub enum FirmwareCommand {
         #[arg(long, requires = "with_switch")]
         same_version: bool,
         /// Takes a version that is older than that for one that is wanted, or older than what would be written over, or than
-        /// the one that saved the settings. Only for tests, and for going back. None was tried so far.
+        /// the one that saved the settings. Only for tests, and for going back. Only 1.00.14 was tried, see the README.
         #[arg(long, requires = "with_switch")]
         older_version: bool,
     },
@@ -56,7 +56,7 @@ pub enum FirmwareCommand {
         same_version: bool,
         /// Also writes a version that is older than the one that the switch runs, than the one that is written over, or than
         /// the one that saved the settings. Only for tests, and for going back: it may start with the settings of the
-        /// factory, or reset the saved ones. None was tried so far.
+        /// factory, or reset the saved ones. Only 1.00.14 was tried, see the README.
         #[arg(long)]
         older_version: bool,
         /// Stops before anything is written: uploads the file, has the switch check it, and has the switch forget it.

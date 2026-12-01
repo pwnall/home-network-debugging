@@ -238,10 +238,10 @@ of time servers and daylight saving time are left alone. The log has its times i
 ## Firmware
 
 **Tried on the second switch only**, on 30 November and 1 December 2026: the version that both switches run, v1.00.16,
-was written to partition 2, started from there, and left again, see [Firmware Trials](#firmware-trials). **Not
-tried:** a newer or an older version, writing partition 1, a write that fails, a power cut. v1.00.16 is the newest there
-is (November 2026), and TRENDnet advises against installing anything that does not help with a problem that one has. So
-this is for the next version.
+and the one before, v1.00.14, were written to partition 2, started from there, and left again, see [Firmware
+Trials](#firmware-trials). **Not tried:** a newer version, writing partition 1, a write that fails, a power cut.
+v1.00.16 is the newest there is (November 2026), and TRENDnet advises against installing anything that does not help
+with a problem that one has. So this is for the next version.
 
 A switch that does not come back needs somebody to walk to it, or to send it in. Nobody here knows whether it starts
 from the other partition by itself. So this refuses to work rather too often. If it refuses without need, find out
@@ -296,23 +296,25 @@ means: do not restart the switch, do not pull its plug, and do not touch its web
     and somebody looked at each of these: `flash save --yes --unverified` makes what runs the saved settings. Not in a
     test of an older version, as the newer one would get these as well. If the version runs that saved the settings, no
     other partition has them: only the file is left, and `verify` names no way back.
-*   **"WITH THE SETTINGS OF THE FACTORY":** spanning tree is off then, the address is `192.168.10.200`, and the password
-    is the default one, see `docs/switch-analysis.md`. Both switches have that address then. So pull the cable between
-    the two first, and, if it is the first switch, all cables of Nest units but one. Save nothing. Look for the switch's
-    Ethernet address there, through its own adapter. With a copy of `data/network.json` that has this `ip` and
-    `password` under the switch's key, and `--config`, `firmware verify` says what runs, and `firmware activate` of the
-    other partition and `restart --yes` work as always. If the saved settings are still there, that restart ends with an
-    error, as the switch is back with its own address and password: `firmware verify` with the usual file. If not, it is
-    still where it was: `settings restore FILE --yes` with the file from before, `password change` and `address set`, as
-    these are not in it, `firmware verify`, and `flash save`. The web page can choose the partition and restart as well,
-    and saves with every other change.
-*   **"the switch answers, and does not tell what has to be known":** the version that runs does not know a question of
-    the tool, such as the one for the partitions. Then the tool can neither say what runs nor choose a partition. Save
-    nothing, and change nothing. On the web page (Tools, Firmware, Dual Image), choose the partition that the text names,
-    and restart there. Then `firmware verify`.
-*   **"an earlier run ended in the middle of a change",** as if a `settings restore` was killed: with an older version,
-    nothing has to be done about it, as the restart of the way back ends it. Otherwise, `unfinished show` has the details,
-    and `unfinished accept --yes` is needed before a partition can be chosen.
+*   **"WITH THE SETTINGS OF THE FACTORY":** spanning tree is off then, the address is `192.168.10.200`, and the
+    password is the default one, see `docs/switch-analysis.md`. Both switches have that address then. So pull the
+    cable between the two first, and, if it is the first switch, all cables of Nest units but one. Save nothing. Look
+    for the switch's Ethernet address there, through its own adapter. With a copy of `data/network.json` that has this
+    `ip` and `password` under the switch's key, and `--config`, `firmware verify` says what runs, and `firmware
+    activate` of the other partition and `restart --yes` work as always. If the saved settings are still there, that
+    restart ends with an error, as the switch is back with its own address and password: `firmware verify` with the
+    usual file. **Do not count on that:** a start with the settings of the factory saves itself, over the saved ones
+    and the spare copy, see `docs/switch-analysis.md`, so the other partition does not bring them back. Then it is
+    still where it was: `settings restore FILE --yes` with the file from before, `password change` and `address set`,
+    as these are not in it, `firmware verify`, and `flash save`. The web page can choose the partition and restart as
+    well, and saves with every other change.
+*   **"the switch answers, and does not tell what has to be known":** the version that runs does not know a question
+    of the tool, such as the one for the partitions. Then the tool can neither say what runs nor choose a partition.
+    Save nothing, and change nothing. On the web page (Tools, Firmware, Dual Image), choose the partition that the
+    text names, and restart there. Then `firmware verify`.
+*   **"an earlier run ended in the middle of a change",** as if a `settings restore` was killed: with an older
+    version, nothing has to be done about it, as the restart of the way back ends it. Otherwise, `unfinished show` has
+    the details, and `unfinished accept --yes` is needed before a partition can be chosen.
 *   **"the switch runs version 1.00.16, and partition 2, which is active, has"** another one: somebody chose or wrote
     it, or the switch could not start from it. To stay with the version that runs, `firmware activate` the other
     partition, as it is printed. To start the active one, `restart --yes`.
@@ -338,10 +340,11 @@ that does.** Do not use it to get around a refusal.
     installed now, if that is so. If a restart could be the last one, it says that first, and does not advise any.
 *   `firmware install FILE` writes the partition that does not run. It neither restarts the switch, nor chooses the
     partition for the next start. `--upload-only` stops before anything is written. `--same-version` is for trying
-    this out. `--older-version` is for that as well, and for going back: both partitions use the same saved settings, and
-    nobody knows what an older version makes of those of a newer one. **None was tried so far.** One of the two does not
-    mean the other. A file is also older if it is older than what it is written over, which may be the way back, or than
-    the version that saved the settings, whatever runs. `check --with-switch` has both flags, too.
+    this out. `--older-version` is for that as well, and for going back: both partitions use the same saved settings,
+    and nobody knows what an older version makes of those of a newer one. **Only 1.00.14 was tried**, which is the
+    same program as 1.00.16. One of the two does not mean the other. A file is also older if it is older than what it
+    is written over, which may be the way back, or than the version that saved the settings, whatever runs. `check
+    --with-switch` has both flags, too.
 *   `firmware activate 1` or `2` chooses the partition for the next start, and reads that back. It does not restart.
 *   `firmware verify` looks after a restart whether all is good: what runs, and from which partition if the versions
     tell, whether the settings are the saved ones or look like those of the factory, what `health` says, and the log. It
@@ -365,10 +368,11 @@ installed by it. But it can be left.
 `docs/switch-analysis.md` has the [reasons and the details](../../docs/switch-analysis.md#what-the-tool-insists-on).
 
 *   **The file** is TRENDnet's .zip, with its `--sha1`, for this model and hardware, newer than what runs unless
-    `--same-version` or `--older-version` is given, and without a boot loader. Without `--older-version`, it is not older
-    than what it is written over, or than what saved the settings, either. A script, list of models, or version of
-    the boot loader that is not as in 1.00.16 needs `--accept` with its SHA-256, by somebody who read all of it: the
-    switch runs the scripts as root. To look at one, never running it: `tail -c +65 FILE.imag | tar -xO image/NAME`.
+    `--same-version` or `--older-version` is given, and without a boot loader. Without `--older-version`, it is not
+    older than what it is written over, or than what saved the settings, either. A script, list of models, or version
+    of the boot loader that is not as in 1.00.16 needs `--accept` with its SHA-256, by somebody who read all of it:
+    the switch runs the scripts as root. To look at one, never running it: `tail -c +65 FILE.imag | tar -xO
+    image/NAME`.
 *   **It is known which partition runs:** this tool made the last start, the same partition was active before and
     after it, and it did start from there, as its version shows, or as it is the trusted one. Nothing was written or
     chosen since.
@@ -476,7 +480,7 @@ at the end, and save to flash only after it has held for a day.
 
 ### Firmware Trials
 
-On the second switch, from harmless to risky. Both switches have v1.00.16 in both partitions. Steps 1 to 5 were made
+On the second switch, from harmless to risky. Both switches had v1.00.16 in both partitions. Steps 1 to 6 were made
 on 30 November and 1 December 2026, and step 1 on both switches.
 
 1.  **`firmware status`.** Idle, the switch says "None, not finished" about upgrades, and code 0, 0%, without a
@@ -498,30 +502,41 @@ on 30 November and 1 December 2026, and step 1 on both switches.
     From the request to the start of the kernel took 57 seconds, as always, so there is no sign that it fell back, and
     no proof that it did not. Then `firmware activate 1`, `restart --yes`, back after 82 seconds, and `verify`
     said that all is good, and that partition 1 runs.
-6.  **The version before, 1.00.14, and back. This is planned, and not done:** nothing of an older version was tried so
-    far, but for `firmware check` of its file, which finds nothing against it. Partition 1 keeps 1.00.16, and is not
-    written. 1.00.14 may not be able to read the saved settings, or may reset them. Read about ["WITH THE SETTINGS OF THE
-    FACTORY"](#if-something-goes-wrong) first, and have somebody who can pull the cable between the switches.
-    1.  `flash save --yes --compare`, `settings save`, and `firmware verify`, which has to say that partition 1 runs.
-        `firmware check --with-switch --older-version`, and `firmware install --older-version --dry-run`.
-    2.  `firmware install --older-version`, with `--upload-only` and in earnest, which has to write partition 2. Then
-        `firmware activate 2`, and `flash status`.
-    3.  `restart --yes`. If the switch is not back after five minutes, it may have the first one's address.
-    4.  `firmware verify` has to say that 1.00.14 runs, so that partition 2 runs, and that the settings are the saved
-        ones. If 1.00.14 does not tell whether it is writing, or in other words, it takes `firmware watch` before, for
-        45 minutes. Save nothing, and change nothing, not on the web page, either.
-    5.  `firmware activate 1`, `restart --yes`, and `firmware verify`, which has to say that 1.00.16 runs, so that
-        partition 1 runs, and that all is good. It names no way back then, as 1.00.14 is older than what saved the
-        settings. `settings diff` with the file from before should show nothing.
-    6.  Partition 2 has 1.00.14 from then on, and the boot loader may start it if partition 1 does not start. Three days
-        later, `firmware install --same-version` can put 1.00.16 back.
+6.  **The version before, 1.00.14, and back.** It was partition 2 again, and partition 1 kept 1.00.16. The order:
+    `settings save`, `flash backup`, a look into that backup for a whole `SNCSR.conf` (see
+    `docs/switch-analysis.md`), `firmware verify`,
+    `firmware check --with-switch --older-version`, `firmware install --older-version` with `--upload-only` and in
+    earnest, `firmware activate 2`, `restart --yes`, three minutes of waiting, `firmware verify`, and back in the same
+    way with 1. Nothing was saved to flash on the way. A save deletes `SNCSR.conf` for a moment, see
+    `docs/switch-analysis.md`.
+    *   **The write:** 5 seconds for the backup, 81 for the upload, 5 for the check. The texts and times were those of
+        step 4: "Image Writing" after 2 seconds, "Upgrade Success" after 35, and "None, finished" after 37. Partition
+        2 was shown as IMG-1.00.14, 20761612 bytes, made 2025/1/16_08:55, as predicted from the file. Partition 1, the
+        choice, the settings and the health were the same.
+    *   **The start of 1.00.14:** back after 85 seconds. The version is 1.00.14, so partition 2 runs: that is what
+        step 5 could not show. All settings were the same, spanning tree was on, the root was the same, the uplink was
+        up, and the log said "System Warm Start" and no recovery of the settings partition. `verify` named the way
+        back.
+    *   **Reading tests with 1.00.14:** eight of nine passed. `read_clocks_run` failed, as the clock moved 20 seconds too
+        far within some seconds. That is not about 1.00.14, as 1.00.16 did something like it, see
+        `docs/switch-analysis.md`. The test skips the first ten minutes after a start now.
+    *   **Back:** `firmware activate 1`, `restart --yes`, back after 82 seconds, 1.00.16 from partition 1, no
+        differences in `settings diff`, and `verify` said that all is good. It named no way back, as 1.00.14 is older
+        than what saved the settings.
+    *   **It shows less than it seems to.** 1.00.14 and 1.00.16 are the same program, built twice (the differences are
+        in build paths and dates, five helpers of the built-in SSH, and certificates). So this shows that an image of
+        another file is written, started, and left again. It shows nothing about settings that cross a change of the
+        program.
+    *   **Left as it is:** partition 2 has 1.00.14, and the boot loader may start it if partition 1 does not start.
+        Three days after the start of 1.00.16, `firmware install --same-version` can put 1.00.16 back. For two days,
+        the first switch gets no firmware.
 7.  **The new version,** when there is one. Its start from partition 2 shows itself.
 
 **Not measured:** what the switch says about a write after a restart without `firmware activate` in between (if it
-still says that it is finished, the tool takes that for somebody else's write), a write of another version (step 6 is
-only planned), a write of partition 1, a write that fails, a power cut, and what the boot loader does with a bad image.
-Steps 4 to 6 can end with a switch that has to be sent in, and there is nothing to gain by doing 4 and 5 again. Ask the
-user each time.
+still says that it is finished, the tool takes that for somebody else's write), a newer version, settings that another
+program makes of those of this one, a write of partition 1, a write that fails, a power cut, and what the boot loader
+does with a bad image. Steps 4 to 6 can end with a switch that has to be sent in, and there is nothing to gain by
+doing them again. Ask the user each time.
 
 ### What was tested on the real switches
 
@@ -554,8 +569,9 @@ session. The backup and the seven-minute test of a session pass, too.
 *   EEE on and off at a port without a link. The jobs took a few seconds. 18 looks in three minutes found nothing wrong.
 *   This computer's own port to 1 Gbps and back to `Auto`. The link was down for 3 seconds each time.
 *   The counters of a port were cleared.
-*   **`cable-test` of a port without a cable crashed the switch.** Its links went down 32 seconds later, and it restarted.
-    The tool did not notice at that time. It does now, and wants `--i-know`. Do not try it on a switch that is in use.
+*   **`cable-test` of a port without a cable crashed the switch.** Its links went down 32 seconds later, and it
+    restarted. The tool did not notice at that time. It does now, and wants `--i-know`. Do not try it on a switch that
+    is in use.
 *   `clock set`, on both switches, by 26 years: the session went on, and the uptime did not go along. `settings diff`
     showed `time.timezone_state`.
 *   `flash save --compare`, on both switches: the contents changed, as they should. Nothing else happened.
@@ -564,8 +580,9 @@ session. The backup and the seven-minute test of a session pass, too.
     seconds. The clock goes back to when the settings were last saved to flash, each time.
 *   A write of firmware, and two starts from other partitions, see [Firmware Trials](#firmware-trials).
 
-**Not tested:** links that are reset where devices are, frame sizes, spanning tree, power cycles, changes of the password
-and the address, and firmware other than that. On the first switch, only the clock was set and the settings were saved.
+**Not tested:** links that are reset where devices are, frame sizes, spanning tree, power cycles, changes of the
+password and the address, and firmware other than that. On the first switch, only the clock was set and the settings
+were saved.
 
 | Request | What is known |
 | :--- | :--- |
