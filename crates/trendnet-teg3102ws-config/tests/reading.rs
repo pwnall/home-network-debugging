@@ -341,6 +341,30 @@ async fn logins_that_fail_without_a_reason_are_not_tried_again_at_once() {
     assert_eq!(fake.state().logins, 2);
 }
 
+/// These say nothing about the password. But nobody knows whether the switch counts them.
+#[tokio::test]
+async fn logins_without_an_answer_are_not_tried_again_at_once() {
+    for status in [500, 503, 200] {
+        let fake = FakeSwitch::start().await;
+        fake.state().login_answers = [(status, None); 5].into();
+        let directory = tempfile::tempdir().unwrap();
+        let mut switch = fake.client_in(directory.path());
+        // It never makes the password a wrong one.
+        for logins in 1..=5 {
+            for _ in 0..3 {
+                let error = switch.ports().await.unwrap_err();
+                assert!(error.is_temporary(), "{error}");
+            }
+            assert_eq!(fake.state().logins, logins);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        switch.ports().await.unwrap();
+        let store = Store::open(directory.path(), "switch").unwrap();
+        let memory = store.load().unwrap();
+        assert_eq!((memory.rejected, memory.doubted), (None, None));
+    }
+}
+
 #[tokio::test]
 async fn locked_logins_are_left_alone() {
     let fake = FakeSwitch::start().await;

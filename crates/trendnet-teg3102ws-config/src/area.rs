@@ -751,6 +751,10 @@ impl Area {
                 "Turning HTTP off, or HTTPS on, would lock this tool out. Use the switch's web page"
             }
             Self::Accounts => "`password change` changes the password",
+            Self::Time => {
+                "`clock set` sets the clock, in UTC. For the rest, use the switch's web page. Mind that it saves \
+                 everything to flash, also what others changed"
+            }
             Self::Status | Self::Load | Self::Counters | Self::LogRam | Self::LogFlash => {
                 "It is not a setting"
             }

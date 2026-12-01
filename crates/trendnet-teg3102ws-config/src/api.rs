@@ -268,6 +268,17 @@ impl Request {
             .only_once()
     }
 
+    /// Sets the clock to a time in UTC, like `2026-11-30T12:00:00+00:00`. A second time, it would be late.
+    ///
+    /// The web page sends this for a time that is typed in, with a zone that is chosen by hours and minutes. It leaves
+    /// out everything about time servers and daylight saving time.
+    pub(crate) fn clock(time: &str) -> Self {
+        let mut body = Map::new();
+        body.extend(clock_settings().map(|(name, value)| (name.to_owned(), value)));
+        body.insert("manualTime".to_owned(), time.into());
+        Self::change("setting the clock", "/system/settings/time", body.into()).only_once()
+    }
+
     /// A change of settings of one area, and of one port if it has ports.
     ///
     /// `wanted` are the values to change, and `now` is what the settings are. Some areas take the changed values
@@ -393,6 +404,17 @@ impl Request {
             }
         })
     }
+}
+
+/// What is sent along with a time: that no time server is asked, and that the zone is UTC. `timezone_state` 1 is a
+/// zone that is chosen by hours and minutes, and 2 one that is chosen by country. Then, `timezone_idx` is which.
+pub(crate) fn clock_settings() -> [(&'static str, Value); 4] {
+    [
+        ("sntpEnable", false.into()),
+        ("sntpTimeZone", "+00:00".into()),
+        ("timezone_state", 1.into()),
+        ("timezone_idx", 0.into()),
+    ]
 }
 
 /// A new address for the switch, with what is sent along.
@@ -772,6 +794,12 @@ mod tests {
                 json!({"vlanID": 1, "configuration": "static", "IP": "192.0.2.9", "submask": "255.255.255.0",
                     "defaultGateway": "0.0.0.0", "dns1IP": "0.0.0.0", "dns2IP": "0.0.0.0"}),
             ),
+            (
+                Request::clock("2026-11-30T12:00:00+00:00"),
+                "PATCH /api/system/settings/time",
+                json!({"sntpEnable": false, "sntpTimeZone": "+00:00", "timezone_state": 1, "timezone_idx": 0,
+                    "manualTime": "2026-11-30T12:00:00+00:00"}),
+            ),
         ];
         for (request, line, body) in table {
             request.check().unwrap();
@@ -818,6 +846,7 @@ mod tests {
             ("actions", include_str!("actions.rs")),
             ("area", include_str!("area.rs")),
             ("client", include_str!("client.rs")),
+            ("clock", include_str!("clock.rs")),
             ("flash", include_str!("flash.rs")),
             ("guard", include_str!("guard.rs")),
             ("settings", include_str!("settings.rs")),
@@ -842,6 +871,7 @@ mod tests {
             Request::cable_test(3),
             Request::password("admin", "made-up", "Admin"),
             Request::address(&address),
+            Request::clock("2026-11-30T12:00:00+00:00"),
         ] {
             assert!(request.once, "{}", request.what);
         }

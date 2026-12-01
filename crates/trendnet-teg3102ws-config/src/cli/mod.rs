@@ -122,6 +122,11 @@ enum Command {
         #[arg(long, value_name = "COUNT")]
         last: Option<usize>,
     },
+    /// Shows the switch's clock, and how far it is off from this computer's. `clock set` sets it.
+    Clock {
+        #[command(subcommand)]
+        command: Option<ClockCommand>,
+    },
     /// Takes readings repeatedly, and shows what happens in between.
     Monitor(MonitorArgs),
 
@@ -290,6 +295,21 @@ struct ChangeArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum ClockCommand {
+    /// The same as `clock` alone.
+    Show,
+    /// Sets the clock to this computer's time, in UTC, and turns time servers (SNTP) off. Needs --yes.
+    Set {
+        /// Confirms the change.
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
+        /// Shows the change without making it, and without calling that a failure.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum FlashCommand {
     /// Shows what is not saved, as far as this tool knows.
     Status,
@@ -373,6 +393,9 @@ impl Command {
             | Self::ClearCounters { yes, .. }
             | Self::Restart { yes }
             | Self::Unfinished(UnfinishedCommand::Accept { yes })
+            | Self::Clock {
+                command: Some(ClockCommand::Set { yes, .. }),
+            }
             | Self::Password(PasswordCommand::Change { yes })
             | Self::Address(AddressCommand::Set { yes, .. }) => *yes,
             Self::Status
@@ -387,6 +410,7 @@ impl Command {
             | Self::Igmp
             | Self::Lldp
             | Self::Logs { .. }
+            | Self::Clock { .. }
             | Self::Monitor(_)
             | Self::Areas
             | Self::Show { .. }
@@ -591,6 +615,10 @@ mod tests {
             "igmp",
             "lldp",
             "logs --flash --last 20",
+            "clock",
+            "clock show --json",
+            "clock set --dry-run",
+            "clock set --yes -s switch2",
             "monitor --every 60 --log data/switch-monitor.jsonl --quiet -s switch -s switch2",
             "areas --json",
             "show vlans",
@@ -663,6 +691,9 @@ mod tests {
             "save",
             "eee on 1",
             "set stp priority=4096 --yes --dry-run",
+            "clock set --yes --dry-run",
+            "clock --yes",
+            "clock show --yes",
         ] {
             let words: Vec<_> = line.split(' ').collect();
             assert!(parse(&words).is_err(), "{line}");
@@ -727,6 +758,11 @@ mod tests {
             ("password check", false),
             ("address set 192.0.2.1/24", false),
             ("ping 192.0.2.1", false),
+            ("clock", false),
+            ("clock show", false),
+            ("clock set", false),
+            ("clock set --dry-run", false),
+            ("clock set --yes", true),
         ] {
             let words: Vec<_> = line.split(' ').collect();
             let cli = parse(&words).unwrap();

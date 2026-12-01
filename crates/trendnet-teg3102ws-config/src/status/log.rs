@@ -30,7 +30,8 @@ impl LogKind {
 pub struct LogEntry {
     /// The line's number.
     pub index: Option<u64>,
-    /// Seconds since 1970 by the switch's clock. A clock that nobody set starts in the year 2000 or so.
+    /// Seconds since 1970 by the switch's clock, whatever its zone is: the web page adds that. A clock that nobody set
+    /// starts in the year 2000 or so.
     pub unix_time: Option<u64>,
     /// What it is about.
     pub category: Option<String>,
@@ -61,7 +62,8 @@ impl LogEntry {
 }
 
 /// The beginning of 2020. The switch is newer than that.
-const CLOCK_IS_SET: u64 = 1_577_836_800;
+pub(crate) const CLOCK_IS_SET: u64 = 1_577_836_800;
+pub(super) const YEAR_CLOCK_IS_SET: u32 = 2020;
 
 #[cfg(test)]
 mod tests {

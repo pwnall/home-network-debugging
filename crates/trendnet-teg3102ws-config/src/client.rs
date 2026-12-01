@@ -316,6 +316,8 @@ pub struct Switch {
     any_model: bool,
     changes_allowed: bool,
     logins: u32,
+    /// How often the password was sent.
+    login_tries: u32,
     default_password: Option<bool>,
     /// What was at the ports before the current plan.
     pub(crate) presences: BTreeMap<PortId, Presence>,
@@ -468,6 +470,7 @@ impl Switch {
             any_model: false,
             changes_allowed: false,
             logins: 0,
+            login_tries: 0,
             default_password: None,
             presences: BTreeMap::new(),
             job_open: false,
@@ -996,6 +999,7 @@ impl Switch {
         self.check_model().await?;
         let request = Request::login(&login.user, login.password.expose());
         request.check()?;
+        self.login_tries += 1;
         let reply = self
             .exchange(
                 request.method.clone(),
@@ -1045,13 +1049,16 @@ impl Switch {
             ) if status == 401 || status == 403 => {
                 return self.doubt(fingerprint, format!("HTTP status {status}"));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(self.pause_logins(error)),
+        };
+        let Some(token) = new_token(&contents) else {
+            return Err(self.pause_logins(Error::Answer {
+                what: request.what,
+                why: "it has no token".to_owned(),
+            }));
         };
         self.logins += 1;
-        self.token = Some(new_token(&contents).ok_or_else(|| Error::Answer {
-            what: request.what,
-            why: "it has no token".to_owned(),
-        })?);
+        self.token = Some(token);
         self.proven = true;
         self.default_password = contents.flag("forceChangePassword");
         if self.rejected.is_some() || locked_until.is_some() || self.doubts > 0 {
@@ -1067,6 +1074,18 @@ impl Switch {
             store.update(|memory| memory.rejected = Some(fingerprint))?;
         }
         Err(Error::PasswordRejected { earlier: false })
+    }
+
+    /// Has the next login wait after one whose answer says nothing about the password. Nobody knows whether the switch
+    /// counts it as a wrong one.
+    fn pause_logins(&mut self, error: Error) -> Error {
+        self.no_login_before = Some(Instant::now() + self.timing.login_pause);
+        error
+    }
+
+    /// Whether the password counts as wrong if the switch does not take it once more.
+    pub(crate) fn is_last_try(&self) -> bool {
+        self.doubts + 1 >= LOGIN_TRIES
     }
 
     /// Has a password tried again later that the switch did not take, but not often.
@@ -1154,6 +1173,11 @@ impl Switch {
     #[must_use]
     pub fn logins(&self) -> u32 {
         self.logins
+    }
+
+    /// How often this client sent the password without getting a session for it.
+    pub(crate) fn failed_logins(&self) -> u32 {
+        self.login_tries - self.logins
     }
 
     /// Drops the session without telling the switch.

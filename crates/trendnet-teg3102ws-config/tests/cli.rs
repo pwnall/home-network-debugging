@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::process::{Output, Stdio};
 
 use serde_json::{Value, json};
-use support::{CHECK_CODE, COMMUNITY, FakeSwitch, OTHER_SWITCH_MAC, PASSWORD, SERIAL, State, USER};
+use support::{
+    CHECK_CODE, COMMUNITY, FakeSwitch, OTHER_SWITCH_MAC, PASSWORD, SERIAL, State, USER, YEAR_2000,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -122,6 +124,8 @@ const READING: &[&[&str]] = &[
     &["lldp"],
     &["logs"],
     &["logs", "--flash", "--last", "1"],
+    &["clock"],
+    &["clock", "show"],
     &["monitor", "--count", "1"],
     &["areas"],
     &["show", "status"],
@@ -156,6 +160,7 @@ const CHANGING: &[&[&str]] = &[
     &["restart"],
     &["password", "change"],
     &["address", "set", "127.0.0.2/8"],
+    &["clock", "set"],
 ];
 
 /// The test for what once went wrong: a command that was only meant to be tried out changed the live switch.
@@ -188,8 +193,13 @@ async fn nothing_is_changed_without_yes() {
         tool.ok(&[args, &["--dry-run", "--json"][..]].concat())
             .await;
     }
-    tool.ok(&["address", "set", "127.0.0.2/8", "--dry-run"])
-        .await;
+    for args in [
+        &["address", "set", "127.0.0.2/8", "--dry-run"][..],
+        &["clock", "set", "--dry-run"],
+        &["clock", "set", "--dry-run", "--json"],
+    ] {
+        tool.ok(args).await;
+    }
     for args in READING {
         tool.ok(args).await;
     }
@@ -265,6 +275,8 @@ async fn every_command_can_print_json() {
         &["flash", "backup", "flash.bin", "--yes"],
         &["cable-test", "3", "--yes"],
         &["clear-counters", "1", "--yes"],
+        &["clock", "set", "--yes"],
+        &["clock", "set", "--yes"],
         &["restart", "--yes"],
         &["capture", "answers", "-s", "switch", "-s", "switch2"],
         &["status", "-s", "switch", "-s", "switch2"],
@@ -364,6 +376,7 @@ async fn every_result_names_the_switch() {
         &["unfinished", "show"],
         &["cable-test", "3", "--yes"],
         &["clear-counters", "1", "--yes"],
+        &["clock", "set", "--yes"],
         &["restart", "--yes"],
     ] {
         for json in [&[][..], &["--json"]] {
@@ -383,6 +396,7 @@ async fn every_result_names_the_switch() {
             .state()
             .set("/system/settings", "", "systemContact", json!("y"));
         tool.second.state().set("/igmp", "", "enable", json!(false));
+        tool.second.state().set_clock(YEAR_2000);
     }
     let output = tool
         .runs_with(&["-s", "switch2", "password", "change", "--yes"], "short")
@@ -394,12 +408,14 @@ async fn every_result_names_the_switch() {
     tool.second.state().refuses.extend([
         ("/system/settings".to_owned(), 6),
         ("/system/save".to_owned(), 2201),
+        ("/system/settings/time".to_owned(), 1823),
     ]);
     tool.second.state().stays_down.insert("2".to_owned());
     for args in [
         &["set", "system", "systemContact=x", "--yes"][..],
         &["set", "eee.2", "enable=on", "--yes", "--grace", "0"],
         &["flash", "save", "--yes"],
+        &["clock", "set", "--yes"],
         &["set", "stp", "enable=off", "--yes"],
     ] {
         let said = tool.fails(&[&["-s", "switch2"][..], args].concat()).await;
@@ -1121,6 +1137,132 @@ async fn restarts_warn_of_what_gets_lost() {
     let state = tool.fake.state();
     assert!(!state.erased);
     assert_eq!(state.running, state.saved);
+}
+
+#[tokio::test]
+async fn the_clock_is_set_and_never_set_back() {
+    let tool = Tool::new().await;
+    let output = tool.run(&["clock"]).await;
+    let said = format!("{output:?}");
+    for text in [
+        "2000-01-02T03:4",
+        "behind this computer's",
+        "Nobody set the clock",
+        "`clock set`",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    let said = tool.fails(&["clock", "set"]).await;
+    for text in [
+        "clock: 2000-01-02T03:4",
+        "time.timezone_state: 0 -> 1",
+        "does nothing to the network",
+        "sessions with the switch may end",
+        "Nothing was changed",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    let health = tool.ok(&["health"]).await;
+    assert!(health.contains("`clock set` sets it"), "{health}");
+    tool.ok(&["settings", "save", "before.json"]).await;
+    tool.fake.state().ends_sessions_at_clock_jump = true;
+    let said = tool.ok(&["clock", "set", "--yes"]).await;
+    for text in [
+        "The clock is set to 20",
+        "The difference is ",
+        "time.timezone_state: 0 -> 1",
+        "`flash save --yes`",
+        "not known whether the clock survives",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    assert_eq!(tool.fake.state().changes().len(), 1);
+    let json: Value = serde_json::from_str(&tool.ok(&["clock", "--json"]).await).unwrap();
+    assert_eq!(
+        (&json["is_set"], &json["zone"]),
+        (&json!(true), &json!("+00:00"))
+    );
+    assert!(json["ahead_s"].as_f64().unwrap().abs() < 5.0, "{json}");
+    for args in [&["clock", "set", "--yes"][..], &["clock", "set"]] {
+        let said = tool.ok(args).await;
+        assert!(said.contains("The clock is right"), "{said}");
+    }
+    let said = tool.ok(&["health", "--all"]).await;
+    assert!(said.contains("the clock is set"), "{said}");
+    let said = tool.ok(&["flash", "status"]).await;
+    assert!(said.contains("time.timezone_state"), "{said}");
+
+    let said = tool.ok(&["settings", "diff", "before.json"]).await;
+    assert_eq!(said, "time.timezone_state: 0 -> 1\n");
+    let output = tool
+        .run(&["settings", "restore", "before.json", "--yes"])
+        .await;
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        output.status.success() && said.contains("Skipping time.timezone_state"),
+        "{said}"
+    );
+    assert_eq!(tool.fake.state().changes().len(), 1);
+    assert!(tool.fake.state().clock() > YEAR_2000 + 200_000);
+    let said = tool
+        .fails(&["set", "time", "manualTime=2000-01-01T00:00:00+00:00"])
+        .await;
+    assert!(said.contains("`clock set` sets the clock"), "{said}");
+}
+
+/// Somebody turns time servers on right after the plan was made, which was that there is nothing to do.
+#[tokio::test]
+async fn what_was_not_announced_about_the_clock_is_not_changed() {
+    let tool = Tool::new().await;
+    let path = "/system/settings/time";
+    tool.ok(&["clock", "set", "--yes"]).await;
+    let old = tool.fake.state().received.len();
+    let child = tool
+        .command(&["clock", "set", "--yes"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    loop {
+        {
+            let mut state = tool.fake.state();
+            let has_looked = state.received[old..]
+                .iter()
+                .any(|request| request.line() == "GET /api/system/settings/time");
+            if has_looked {
+                state.set(path, "", "sntpEnable", json!(true));
+                state.set(path, "", "sntpTimeZone", json!("-05:00"));
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+    }
+    let output = child.wait_with_output().await.unwrap();
+    let said = String::from_utf8(output.stderr).unwrap();
+    // It may just have looked for the second time, and then it has nothing to do.
+    if !output.status.success() {
+        assert!(said.contains("changed since the plan was made"), "{said}");
+        assert!(said.contains("time.sntpEnable: false -> true"), "{said}");
+    }
+    assert_eq!(tool.fake.state().get(path, "", "sntpEnable"), json!(true));
+    let said = tool.fails(&["clock", "set"]).await;
+    assert!(said.contains("time.sntpEnable: true -> false"), "{said}");
+}
+
+#[tokio::test]
+async fn a_clock_that_is_ignored_is_a_failure() {
+    let tool = Tool::new().await;
+    tool.fake.state().ignores_time = true;
+    let said = tool.fails(&["clock", "set", "--yes"]).await;
+    assert!(
+        said.contains("did not keep the change: time.manualTime"),
+        "{said}"
+    );
+    assert!(
+        said.contains("STILL THERE: time.timezone_state: 0 -> 1"),
+        "{said}"
+    );
+    assert!(tool.fake.state().clock() < YEAR_2000 + 200_000);
 }
 
 #[tokio::test]

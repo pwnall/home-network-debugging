@@ -45,7 +45,7 @@ tool have the operations that are worth using.
   session *(page)*. Neither a logout nor a second login ends other sessions *(measured)*.
 - `forceChangePassword` is 1 for a switch that still has the default password *(page)*.
 - `utctimestamp` in the answer is the switch's clock. Around 946688727, the clock is at 1 January 2000: it was never
-  set.
+  set. See [Clock](#clock).
 - Five wrong passwords lock all logins for five minutes *(page)*, or until a power cycle *(measured in May 2026)*.
   Code 2603 is a wrong password, 2606 is locked.
 - `/static/js/module_name.js` tells the model without a login *(measured)*. It looks like JSON with single quotes.
@@ -121,6 +121,24 @@ How long jobs can take is not known.
   either. They may have worked, as the second switch was set up with them.
 - 4 to 32 letters, digits, or one of ``~`!#_={}:;<,>()^|.$*[]/-``. The default passwords are refused.
 - The page does not save the first change to flash. A power cycle may bring the default password back.
+
+### Clock
+- A clock that nobody set counts from 1 January 2000 since the switch started *(measured)*. The time servers (SNTP) need
+  a router and name servers, which the switches do not have. `clock set` of the tool sets the clock.
+- `GET /api/system/settings/time` has it in `manualTime`, as in `2026-11-30T12:00:00+00:00`, and it runs *(measured)*.
+  The end is the zone, `sntpTimeZone`. The rest is settings: time servers, daylight saving time, and how the page shows
+  the zone.
+- `PATCH` on the same path sets it *(page)*, with `{"sntpEnable": false, "sntpTimeZone": "+00:00", "timezone_state": 1,
+  "timezone_idx": 0, "manualTime": "2026-11-30T12:00:00+00:00"}`. The zone has a sign and two digits for the hours, and
+  the end of the time is the same. `timezone_state` is 1 for a zone that is chosen by hours and minutes, and 2 for one
+  from the list of countries, whose number is `timezone_idx`, as in `+00:00(34)`. It is 0 on a new switch *(measured)*,
+  which the page shows like 1. Years go from 2000 to 2035.
+- With `sntpEnable` true, the page sends servers, ports and daylight saving time instead of `manualTime` *(page)*. A
+  port that reads as 0 is shown as 123.
+- The log has seconds since 1970, and the page adds the zone to them *(page)*. So they are in UTC.
+- Whether the clock survives a restart is not known. Neither is what a jump does to sessions, whose tokens expire at a
+  time, and to `upTime`.
+- Code 1823 to 1828 and 1842 are about the time, and 1818 to 1822 and 1839 about the zone *(page)*.
 
 ### Address
 - `PATCH /api/system/settings/mgmtinterface` changes the address without saving it. The page uses

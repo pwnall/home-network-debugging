@@ -17,7 +17,9 @@ use trendnet_teg3102ws_config::settings::Differences;
 use trendnet_teg3102ws_config::status::{LogKind, Wide};
 use trendnet_teg3102ws_config::{Area, Config, Error, Mac, Snapshot, Store, Switch, parse_ports};
 
-use super::{Command, HEALTH_PROBLEM, MonitorArgs, Session, SettingsCommand, change, print};
+use super::{
+    ClockCommand, Command, HEALTH_PROBLEM, MonitorArgs, Session, SettingsCommand, change, print,
+};
 
 /// A monitor keeps going when a switch is away, and tries again at least this often.
 const MONITOR_RETRY: Duration = Duration::from_secs(10);
@@ -102,6 +104,9 @@ async fn one_switch(session: &mut Session, command: Command) -> Result<ExitCode>
             let kind = if flash { LogKind::Flash } else { LogKind::Ram };
             print::logs(&switch.log(kind).await?, last, json)?;
         }
+        Command::Clock {
+            command: None | Some(ClockCommand::Show),
+        } => print::switch_clock(&switch.clock().await?, json)?,
         // As the switch gives it, so it is JSON in any case.
         Command::Show { area } => print::json(&switch.read(area).await?)?,
         Command::Settings(SettingsCommand::Get { target }) => {

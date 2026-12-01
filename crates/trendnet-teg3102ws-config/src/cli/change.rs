@@ -16,6 +16,7 @@ use connection_check::ConnectionCheck;
 use serde_json::{Value, json};
 use trendnet_teg3102ws_config::actions::{AddressChange, check_password};
 use trendnet_teg3102ws_config::area::Risk;
+use trendnet_teg3102ws_config::clock::Target;
 use trendnet_teg3102ws_config::settings::SnapshotDiff;
 use trendnet_teg3102ws_config::{
     Area, Change, Consent, Error, Guard, Guarded, Identity, Password, Plan, PortId, Snapshot,
@@ -25,8 +26,8 @@ use trendnet_teg3102ws_config::{
 use super::commands::{create, load_snapshot, stop_signal};
 use super::print::ChangeResult;
 use super::{
-    AddressCommand, ChangeArgs, Command, FlashCommand, PasswordCommand, SHORTEST_WATCH, Session,
-    SetArgs, SettingsCommand, UnfinishedCommand, parse_network, print,
+    AddressCommand, ChangeArgs, ClockCommand, Command, FlashCommand, PasswordCommand,
+    SHORTEST_WATCH, Session, SetArgs, SettingsCommand, UnfinishedCommand, parse_network, print,
 };
 
 pub async fn run(session: &mut Session, command: Command) -> Result<ExitCode> {
@@ -105,6 +106,9 @@ pub async fn run(session: &mut Session, command: Command) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Restart { yes } => restart(switch, yes, json).await,
+        Command::Clock {
+            command: Some(ClockCommand::Set { yes, dry_run }),
+        } => set_clock(switch, yes, dry_run, json).await,
         Command::Password(PasswordCommand::Change { yes }) => {
             change_password(switch, yes, json).await
         }
@@ -667,6 +671,34 @@ async fn restart(switch: &mut Switch, yes: bool, json: bool) -> Result<ExitCode>
     let text = format!("The switch restarted, and answers again after {took} s.");
     let value = json!({ "restarted": true, "seconds": took });
     print::done(&identity, json, value, &text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn set_clock(switch: &mut Switch, yes: bool, dry_run: bool, json: bool) -> Result<ExitCode> {
+    // First, so that the switch is not even asked if this computer's clock is wrong.
+    let target = Target::now()?;
+    let plan = switch.plan_clock(&target).await?;
+    if !yes {
+        if json {
+            print::json(&json!({ "sent": false, "planned": plan }))?;
+        } else {
+            print::clock_plan(&plan);
+        }
+        if dry_run || plan.is_empty() {
+            return Ok(ExitCode::SUCCESS);
+        }
+        not_confirmed();
+        return Ok(ExitCode::FAILURE);
+    }
+    if !plan.is_empty() {
+        print::announce_clock(&plan);
+    }
+    // Signals are not looked at, as nothing would be put back, and nobody would know what came of it.
+    let _signals = stop_signal()?;
+    let set = switch
+        .set_clock(&plan, |text| print::note!("{text}."))
+        .await?;
+    print::clock_set(&set, json)?;
     Ok(ExitCode::SUCCESS)
 }
 

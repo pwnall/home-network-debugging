@@ -11,6 +11,7 @@ mod sfp;
 mod stp;
 mod system;
 
+pub(crate) use log::CLOCK_IS_SET;
 pub use log::{LogEntry, LogKind};
 pub use macs::MacEntry;
 pub use neighbors::{Group, Igmp, IgmpVlan, Neighbor};
@@ -37,11 +38,15 @@ fn entries<T>(value: &Value, parse: impl Fn(&Value) -> Option<T>) -> Vec<T> {
 impl Switch {
     /// Reads the model, firmware and uptime.
     ///
+    /// If it is known that the uptime went along with the clock when that was set, this is the real one.
+    ///
     /// # Errors
     ///
     /// When the switch cannot be read.
     pub async fn system(&mut self) -> Result<SystemInfo> {
-        Ok(SystemInfo::parse(&self.read_value(Area::Status).await?))
+        let mut system = SystemInfo::parse(&self.read_value(Area::Status).await?);
+        system.uptime_s = system.uptime_s.map(|shown| self.real_uptime(shown));
+        Ok(system)
     }
 
     /// Reads the CPU and memory load.

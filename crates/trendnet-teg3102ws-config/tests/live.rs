@@ -126,6 +126,24 @@ async fn read_status() {
     }
 }
 
+/// Also prints the uptime. As long as nobody sets the clock, it is the time since the clock's beginning of 2000.
+#[tokio::test]
+#[ignore = "talks to the real switches"]
+async fn read_clocks_run() {
+    for key in SWITCHES {
+        let mut switch = reader(key);
+        let first = switch.clock().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let second = switch.clock().await.unwrap();
+        println!(
+            "{key}: {second:?}, up for {:?}",
+            switch.system().await.unwrap().uptime_s
+        );
+        let passed = second.unix_time - first.unix_time;
+        assert!((2..=5).contains(&passed), "{key}: {first:?}, {second:?}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "talks to the real switches"]
 async fn read_counters_grow() {

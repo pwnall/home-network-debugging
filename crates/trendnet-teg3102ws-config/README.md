@@ -20,7 +20,7 @@ sw monitor --every 60 --log data/switch-monitor.jsonl --quiet
 
 # One area in full.
 sw system; sw ports; sw counters; sw counters --every 10; sw mac-table --port 1-4
-sw stp; sw loops; sw sfp; sw igmp; sw lldp; sw logs --last 20
+sw stp; sw loops; sw sfp; sw igmp; sw lldp; sw logs --last 20; sw clock
 
 # Anything that can be read, also without a command of its own.
 sw areas
@@ -49,6 +49,7 @@ sw ping 192.168.10.2; sw trace 192.168.10.2
 sw cable-test 3 --yes
 
 # The rest.
+sw clock set --yes                             # to this computer's time, in UTC
 sw clear-counters 1-4 --yes
 sw restart --yes
 sw password check
@@ -143,10 +144,12 @@ they have no effect.
     their paths. See `docs/nest-wifi-analysis.md`.
 *   The guard cannot help if the switch cannot be reached for 15 minutes. See [Recovery](#recovery).
 *   If the tool is killed with SIGKILL, or this computer loses power, what it was changing stays written down. `set`,
-    `settings restore` and `flash save` refuse to work, and `health` reports a problem, until `unfinished undo --yes`
-    put the old values back, `unfinished accept --yes` took the new ones for what is meant, or the switch restarted.
+    `settings restore`, `flash save` and `clock set` refuse to work, and `health` reports a problem, until
+    `unfinished undo --yes` put the old values back, `unfinished accept --yes` took the new ones for what is meant, or
+    the switch restarted.
 *   A password that stops working during a run, or a login that fails for an unclear reason, is tried three times, and
-    not at once. Five wrong passwords lock all logins.
+    not at once. Five wrong passwords lock all logins. An answer that says nothing about the password, such as HTTP
+    status 500, does not make it a wrong one. But a run waits for 30 seconds before it sends the password again.
 
 Some things need a confirmation of their own: `--force-own-port` for the port that this computer is connected to,
 and `--i-know` for turning spanning tree off, as a guard cannot undo a broadcast storm.
@@ -188,6 +191,35 @@ power cycle still undoes anything. The command fails, `flash status` says so, an
 for the switch at the new address, by its Ethernet address. It uses the request that does not save to flash. The web
 page only uses that one for DNS servers, and another one for the address, which also saves.
 
+### Clock
+
+`clock` shows the switch's clock, and how far it is off from this computer's, as well as that can be told: the switch
+only tells whole seconds. `clock set` sets it to this computer's time, in UTC. It sends what the web page sends, which
+also turns time servers (SNTP) off and sets the zone to `+00:00`. If that is a change, it is shown before. The settings
+of time servers and daylight saving time are left alone. The log has its times in UTC in any case.
+
+*   Nothing is sent if the clock is right, as far as can be told: not certainly off by more than a second. Nor if this
+    computer's clock is clearly wrong (before 2026), or if the clock or its settings changed after they were shown.
+*   The clock has to be within three seconds of what it was set to, and nothing else in its area may change. A switch
+    that says success and ignores it is an error. So the clock also has to have jumped, as one that is off by two
+    seconds is close before as well. The request is sent when a second begins, as it has no parts of seconds.
+*   **It is not undone**, whatever goes wrong. A clock that runs cannot be put back exactly, the old time was wrong, and
+    neither does anything to the network. What is different after a failure is told. So there is no guard, either, and
+    nothing is left for `unfinished undo`.
+*   Sessions may end when the clock jumps, as their tokens expire at a time. The tool logs in again. If the switch does
+    not take that login, whatever it says, it is tried once more after a while, and then left to later. By itself, that
+    never makes the tool call the password wrong.
+*   Restarts are noticed by the uptime and by this computer's clock, and never by the switch's. It is not known whether
+    the uptime goes along with the clock. If it does, the tool says so, does not take that for a restart, and remembers
+    by how much. From then on, it shows and uses the real one. `show status` has what the switch shows.
+*   If the clock goes back by more than the switch was up, the uptime is 0 for a while. The clock tells that from a
+    restart. If it does not get lost in restarts, the tool only notices a restart at that very moment a minute later.
+*   What the tool does not know is an uptime that went along when somebody used the web page, or another user or
+    computer used this tool. With one of years, a guard takes the errors of a cable that always was bad for new ones, as
+    they would be rare in so long a time, and undoes a good change. One that went back looks like a restart, to
+    `monitor` as well, and the tool forgets what is not saved to flash. A restart of the switch ends all of that.
+*   `settings save`, `diff` and `restore` leave the clock out, as it runs. Nothing sets it back.
+
 ## Testing
 
 | Tier | Command | What it does | When |
@@ -219,15 +251,20 @@ out, but the addresses of everybody's devices are in them. Never copy them into 
 *   Never save to flash. A power cycle is the last resort.
 *   Do not try wrong passwords.
 
-**Tier 5** is for what resets links, changes paths, or restarts. From harmless to risky:
+**Tier 5** is for what resets links, changes paths, or restarts, and for what cannot be undone exactly. From harmless
+to risky:
 
-1.  EEE on and off on an unused port without a link, on the second switch. This tests jobs.
-2.  `cable-test` of an unused port, then of a used one.
-3.  A forced speed of this computer's own port on the second switch, with `--force-own-port`.
-4.  `address set` and `password change` on the second switch, then a power cycle by the user instead of
+1.  `clock set` on the second switch. Read `clock`, `show status` and `logs` before and after, and what the tool notes:
+    whether the session ended, and whether the uptime went along. `settings diff` may show `time.timezone_state` and
+    nothing else. Once more, it has to say that the clock is right. Read `clock` again after a minute, and after the
+    power cycle and the restart below.
+2.  EEE on and off on an unused port without a link, on the second switch. This tests jobs.
+3.  `cable-test` of an unused port, then of a used one.
+4.  A forced speed of this computer's own port on the second switch, with `--force-own-port`.
+5.  `address set` and `password change` on the second switch, then a power cycle by the user instead of
     `flash save`.
-5.  `restart` of the second switch.
-6.  EEE off on a port of a Nest unit, if it is on at all. Spanning tree settings.
+6.  `restart` of the second switch.
+7.  EEE off on a port of a Nest unit, if it is on at all. Spanning tree settings.
 
 For each: store the settings, read `sw health`, and tell the user what will be interrupted. Put everything into a
 script that runs detached (`setsid nohup`) with its output in a file, and that does not need the Internet. Use a copy
@@ -262,7 +299,8 @@ session. The backup and the seven-minute test of a session pass, too.
     `flash save --compare` compares the files.
 
 **Not tested:** links that are reset (EEE, speeds, frame size), spanning tree, cable tests, clearing counters, restarts,
-saving to flash, and changes of the password and the address. Neither was anything changed on the first switch.
+saving to flash, setting the clock, and changes of the password and the address. Neither was anything changed on the
+first switch.
 
 | Request | What is known |
 | :--- | :--- |
@@ -272,6 +310,7 @@ saving to flash, and changes of the password and the address. Neither was anythi
 | Ports | The web page sends some of the values in two places. Which values the switch takes by themselves is not known |
 | Address | The earlier version sent two more values to the same place. The web page uses that for DNS servers only |
 | Password | The web page's. The earlier version's was another one |
+| Clock | The web page's, for a time that is typed in and a zone that is chosen by hours and minutes |
 | All others | The web page's |
 
 That the switch leaves alone what a request does not have is an assumption. The tool checks it after each change, for
@@ -297,7 +336,10 @@ After new firmware, run tiers 2 and 3 first. They answer these questions again, 
 
 Not known until tier 5: how long jobs take, how long old settings
 are shown, whether a change of one port's speed also changes its flow control, how much a cable test disturbs, whether
-sessions survive a change of the address, and whether a password can be changed like the web page does it. How a wrong
+sessions survive a change of the address, and whether a password can be changed like the web page does it. Of the clock,
+it is not known whether the switch takes the request, whether it takes `timezone_state` from 0 to 1 (the tool does not
+insist on that one), whether sessions end, whether the uptime goes along, and whether the clock survives a restart or a
+power cycle. How a wrong
 password is answered should not be tried out. The tool treats an error code of 2600 to 2605 as certain, and everything
 else as worth two more tries.
 
@@ -335,6 +377,7 @@ else as worth two more tries.
 | `src/guard.rs` | Undoing changes that do harm |
 | `src/flash.rs`, `src/archive.rs`, `src/store.rs` | Saving, comparing what is in the flash, and what runs remember |
 | `src/actions.rs` | Tests, restarts, password, address |
+| `src/clock.rs` | Reading and setting the clock |
 | `src/status/`, `src/monitor.rs`, `src/health.rs` | Typed views of areas, changes over time, judgement |
 | `src/config.rs` | `data/network.json` |
 | `src/cli/` | The tool. `change.rs` has the commands that change something |
@@ -355,5 +398,6 @@ else as worth two more tries.
 *   **Never run a command that can change a switch just to see whether its arguments parse.** A test in `src/cli/mod.rs`
     has all documented commands.
 
-Ideas: the clock and SNTP, so that the log has times; mirroring, for captures of any port; RMON counters, which count
-CRC errors and fragments; DHCP snooping's trusted ports; restoring settings onto a replacement.
+Ideas: a time server (SNTP) in the local network, as the clock may not survive a restart; mirroring, for captures of any
+port; RMON counters, which count CRC errors and fragments; DHCP snooping's trusted ports; restoring settings onto a
+replacement.

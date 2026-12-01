@@ -17,7 +17,7 @@ use crate::json::Lenient;
 use crate::settings::{Differences, Snapshot};
 use crate::store::{Memory, Unsaved};
 
-/// How far, in seconds, the clocks of this computer and of the switch can be apart.
+/// How far, in seconds, the uptime can be off. The switch's clock is of no interest, so it can be wrong or jump.
 const CLOCK_TOLERANCE: u64 = 60;
 
 /// What is known about the flash.
@@ -283,7 +283,7 @@ fn compare_flash(before: &[u8], after: &[u8]) -> Result<bool> {
     })
 }
 
-/// Whether a switch that is up for `uptime` seconds restarted after `then`.
+/// Whether a switch that is up for `uptime` seconds restarted after `then`. Both times are this computer's.
 fn restarted_since(then: u64, now: u64, uptime: u64) -> bool {
     now.saturating_sub(uptime) > then + CLOCK_TOLERANCE
 }
@@ -299,5 +299,16 @@ mod tests {
         assert!(!restarted_since(1000, 2000, 950));
         assert!(restarted_since(1000, 2000, 900));
         assert!(restarted_since(1000, 2000, 0));
+    }
+
+    /// If the uptime goes along with a clock that was set, it is 26 years.
+    #[test]
+    fn a_clock_that_jumped_is_not_a_restart() {
+        let (then, now) = (1_795_000_000, 1_795_000_100);
+        let years = now - 946_684_800;
+        assert!(!restarted_since(then, now, years));
+        assert!(!restarted_since(then, now, u64::MAX));
+        // A restart after that is one.
+        assert!(restarted_since(then, now, 10));
     }
 }

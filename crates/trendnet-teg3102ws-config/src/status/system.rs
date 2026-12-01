@@ -7,6 +7,8 @@ use crate::json::Lenient;
 use crate::mac::Mac;
 use crate::port::PortId;
 
+use super::log::YEAR_CLOCK_IS_SET;
+
 /// The model, firmware and uptime.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SystemInfo {
@@ -54,6 +56,16 @@ impl SystemInfo {
             fan: value.text("fanStatus"),
             first_login: value.flag("isFirstLogin"),
         }
+    }
+
+    /// Whether somebody set the clock. `None` if it shows no year.
+    #[must_use]
+    pub fn clock_is_set(&self) -> Option<bool> {
+        let numbers = self.clock.as_deref()?.split(|c: char| !c.is_ascii_digit());
+        let year = numbers
+            .filter(|digits| digits.len() == 4)
+            .find_map(|year| year.parse::<u32>().ok())?;
+        Some(year >= YEAR_CLOCK_IS_SET)
     }
 
     /// The ports for fiber.

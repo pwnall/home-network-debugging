@@ -4,6 +4,7 @@
 //! * The fingerprint of a password that the switch rejected. Five wrong passwords lock all logins for five
 //!   minutes, so a program that runs on a schedule must not keep trying one.
 //! * What was changed and not saved to flash, as far as this tool knows, and what was saved last.
+//! * What the switch's uptime has to do with the time since it started, if setting the clock changed that.
 //! * What a run is changing right now, so that the next one can tell if it ended in the middle.
 //! * A lock, so that only one program at a time changes a switch.
 //!
@@ -25,6 +26,12 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::mac::Mac;
 use crate::settings::{Change, Diff, Snapshot, SnapshotDiff};
+
+/// How far, in seconds, an uptime that went along with the clock can be from what is expected.
+pub(crate) const UPTIME_TOLERANCE: u64 = 60;
+
+/// Clocks drift apart by up to a second in so many.
+const DRIFT: u64 = 10_000;
 
 /// What is remembered about one switch.
 #[derive(Debug, Clone)]
@@ -60,6 +67,52 @@ pub struct Memory {
     /// What this tool saved to flash last.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved: Option<Box<Snapshot>>,
+    /// The uptime, if it went along with the clock when this tool set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uptime: Option<MovedUptime>,
+}
+
+/// An uptime that went along with the clock, and so is not the time since the last restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovedUptime {
+    /// When the switch started, in seconds since 1970, by this computer's clock.
+    pub started: u64,
+    /// By how many seconds the uptime went along since then. Negative if the clock was set back.
+    pub moved: i64,
+}
+
+impl MovedUptime {
+    /// What the switch shows at a time, if it did not restart.
+    #[must_use]
+    pub fn shown(&self, now: u64) -> u64 {
+        // It does not get less than 0.
+        now.saturating_sub(self.started)
+            .saturating_add_signed(self.moved)
+    }
+
+    /// The seconds since the last restart, when the switch shows `shown`.
+    ///
+    /// `None` if this does not explain what it shows. It restarted then, or somebody else set the clock.
+    #[must_use]
+    pub fn real(&self, shown: u64, now: u64) -> Option<u64> {
+        let real = now.saturating_sub(self.started);
+        let expected = self.shown(now);
+        let explains = shown.abs_diff(expected) <= UPTIME_TOLERANCE + real / DRIFT;
+        explains.then(|| match expected {
+            0 => real,
+            // This computer's clock may jump as well.
+            _ => shown.saturating_add_signed(self.moved.saturating_neg()),
+        })
+    }
+
+    /// The same after the clock was set once more, so that it jumped by so many seconds.
+    #[must_use]
+    pub fn and_by(self, jump: i64) -> Self {
+        Self {
+            moved: self.moved.saturating_add(jump),
+            ..self
+        }
+    }
 }
 
 /// A password that the switch did not take.
@@ -427,6 +480,10 @@ mod tests {
                 memory.rejected = Some("abc".to_owned());
                 memory.save_in_doubt = Some(1);
                 memory.unfinished = Some(Unsaved::default());
+                memory.uptime = Some(MovedUptime {
+                    started: 1,
+                    moved: 2,
+                });
             })
             .unwrap();
         store.forget_switch().unwrap();
@@ -509,6 +566,51 @@ mod tests {
         let (undo, impossible) = changes.undo();
         assert_eq!(undo[0].value, "false");
         assert!(impossible.is_empty());
+    }
+
+    #[test]
+    fn uptimes_that_went_along_with_the_clock_are_known() {
+        let started = 1_700_000_000;
+        let years = 848_315_200;
+        // The seconds since the start, how the uptime went along, what it shows, and what is real.
+        for (since, moved, shown, real) in [
+            (1000, years, years as u64 + 1000, Some(1000)),
+            // The switch's own clock counts.
+            (1000, years, years as u64 + 1040, Some(1040)),
+            // It restarted.
+            (1000, years, 10, None),
+            // Somebody else set the clock.
+            (1000, years, years as u64 + 5000, None),
+            (5000, -1800, 3200, Some(5000)),
+            (5000, -1800, 10, None),
+            // It is 0 until the clock is where it was.
+            (1000, -3600, 0, Some(1000)),
+            (3500, -3600, 0, Some(3500)),
+            (3700, -3600, 100, Some(3700)),
+            (3700, -3600, 3700, None),
+            (3500, -3600, 300, None),
+            // Clocks drift apart.
+            (
+                10_000_000,
+                years,
+                years as u64 + 10_001_000,
+                Some(10_001_000),
+            ),
+            (10_000_000, years, years as u64 + 10_002_000, None),
+            (0, 0, 0, Some(0)),
+            (0, 0, u64::MAX, None),
+            (0, i64::MIN, 0, Some(0)),
+        ] {
+            let uptime = MovedUptime { started, moved };
+            assert_eq!(
+                uptime.real(shown, started + since),
+                real,
+                "{since} {moved} {shown}"
+            );
+        }
+        let uptime = MovedUptime { started, moved: 5 };
+        assert_eq!(uptime.and_by(-7).moved, -2);
+        assert_eq!(uptime.and_by(i64::MAX).moved, i64::MAX);
     }
 
     #[test]

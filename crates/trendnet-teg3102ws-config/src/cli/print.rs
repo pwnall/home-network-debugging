@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use trendnet_teg3102ws_config::actions::{CableTest, PingSummary};
 use trendnet_teg3102ws_config::area::Use;
+use trendnet_teg3102ws_config::clock::{Clock, ClockPlan, ClockSet, utc};
 use trendnet_teg3102ws_config::flash::{FlashStatus, Saved, Unfinished};
 use trendnet_teg3102ws_config::guard::{UndoReason, WatchReport};
 use trendnet_teg3102ws_config::health::{Facts, Finding, Severity};
@@ -112,6 +113,28 @@ fn uptime(seconds: Option<u64>) -> String {
             )
         },
     )
+}
+
+/// How far a clock is off.
+fn difference(clock: &Clock) -> String {
+    let way = if clock.ahead_s < 0.0 {
+        "behind"
+    } else {
+        "ahead of"
+    };
+    let seconds = clock.ahead_s.abs();
+    if seconds <= clock.uncertainty_s {
+        return format!(
+            "less than can be told ({:.1} s)",
+            clock.uncertainty_s + seconds
+        );
+    }
+    let far = if seconds < 120.0 {
+        format!("{seconds:.1} s, give or take {:.1} s,", clock.uncertainty_s)
+    } else {
+        uptime(Some(seconds as u64))
+    };
+    format!("{far} {way} this computer's")
 }
 
 /// Columns that are as wide as their longest cell.
@@ -637,38 +660,90 @@ pub fn logs(entries: &[LogEntry], last: Option<usize>, as_json: bool) -> Result<
             ]
         })
         .collect();
-    table(&["switch's time", "severity", "category", "message"], &rows);
+    table(
+        &["switch's time (UTC)", "severity", "category", "message"],
+        &rows,
+    );
     if shown.iter().any(|entry| !entry.has_time()) {
         note!("The switch's clock was not set for some of these.");
     }
     Ok(())
 }
 
-/// A time in UTC, as in `2026-11-30 12:00:00`.
-fn utc(unix_time: u64) -> String {
-    let days = unix_time / 86400;
-    let seconds = unix_time % 86400;
-    // The civil calendar from the number of days. A year starts in March here, so that the leap day is its last.
-    let shifted = days + 719_468;
-    let era = shifted / 146_097;
-    let day_of_era = shifted % 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_from_march = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
-    let month = if month_from_march < 10 {
-        month_from_march + 3
-    } else {
-        month_from_march - 9
-    };
-    let year = year_of_era + era * 400 + u64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
+pub fn switch_clock(clock: &Clock, as_json: bool) -> Result<()> {
+    if as_json {
+        return json(clock);
+    }
+    pairs(&[
+        ("clock", clock.text.clone()),
+        ("in UTC", utc(clock.unix_time)),
+        ("difference", difference(clock)),
+        ("zone", or_unknown(clock.zone.as_ref())),
+        ("time servers", on(clock.sntp).to_owned()),
+    ]);
+    if !clock.is_set {
+        note!("Nobody set the clock. `clock set` sets it to this computer's time.");
+    }
+    Ok(())
+}
+
+/// What setting the clock would change.
+fn clock_changes(plan: &ClockPlan) -> impl Iterator<Item = String> {
+    let time = format!("clock: {} -> {}", plan.clock.text, plan.time);
+    std::iter::once(time).chain(plan.diffs.iter().map(ToString::to_string))
+}
+
+pub fn clock_plan(plan: &ClockPlan) {
+    out!("switch: {}", identity(&plan.switch));
+    if plan.is_empty() {
+        out!("The clock is right.");
+        return;
+    }
+    for change in clock_changes(plan) {
+        out!("{change}");
+    }
+    out!("This {}.", plan.risk.describe());
+    for text in &plan.notes {
+        out!("Note: {text}.");
+    }
+}
+
+/// Shows how the clock is about to be set.
+pub fn announce_clock(plan: &ClockPlan) {
+    note!("switch: {}", identity(&plan.switch));
+    for change in clock_changes(plan) {
+        note!("to be changed: {change}");
+    }
+    for text in &plan.notes {
+        note!("Note: {text}.");
+    }
+}
+
+pub fn clock_set(set: &ClockSet, as_json: bool) -> Result<()> {
+    if as_json {
+        return json(set);
+    }
+    out!("switch: {}", identity(&set.switch));
+    if !set.sent {
+        out!("The clock is right.");
+        return Ok(());
+    }
+    out!(
+        "The clock is set to {}. The difference is {}.",
+        set.clock.text,
+        difference(&set.clock)
+    );
+    for diff in &set.diffs {
+        out!("{diff}");
+    }
+    for text in &set.notes {
+        note!("Note: {text}.");
+    }
+    if !set.diffs.is_empty() {
+        out!("These settings are not saved to flash. `flash save --yes` saves them.");
+    }
+    out!("It is not known whether the clock survives a restart of the switch.");
+    Ok(())
 }
 
 pub fn areas(as_json: bool) -> Result<()> {
@@ -1140,18 +1215,25 @@ mod tests {
     }
 
     #[test]
-    fn times_are_shown_in_utc() {
-        for (time, text) in [
-            (0, "1970-01-01 00:00:00"),
-            (946_684_799, "1999-12-31 23:59:59"),
-            (951_782_400, "2000-02-29 00:00:00"),
-            (1_764_547_200, "2025-12-01 00:00:00"),
-            (4_107_542_400, "2100-03-01 00:00:00"),
+    fn differences_of_clocks_are_shown() {
+        for (ahead_s, text) in [
+            (0.1, "less than can be told (0.7 s)"),
+            (-0.5, "less than can be told (1.1 s)"),
+            (5.0, "5.0 s, give or take 0.6 s, ahead of this computer's"),
+            (-5.0, "5.0 s, give or take 0.6 s, behind this computer's"),
+            (-90_061.0, "1 d 1 h 1 min behind this computer's"),
         ] {
-            assert_eq!(utc(time), text);
+            let clock = Clock {
+                text: "2026-11-30T12:00:00+00:00".to_owned(),
+                unix_time: 1,
+                is_set: true,
+                ahead_s,
+                uncertainty_s: 0.6,
+                zone: None,
+                sntp: None,
+            };
+            assert_eq!(difference(&clock), text);
         }
-        // Whatever the switch says.
-        assert!(!utc(u64::MAX / 2).is_empty());
     }
 
     #[test]

@@ -628,6 +628,21 @@ mod tests {
         );
     }
 
+    /// The switch's clock is not compared. Its uptime may go along with it, by 26 years.
+    #[test]
+    fn a_clock_that_jumps_is_not_a_restart() {
+        let old = sample(0.0, 1_000_000, 1000);
+        let mut new = sample(10.0, 2_250_000, 1500);
+        new.uptime_s = new.uptime_s.map(|uptime| uptime + 848_315_200);
+        let interval = Interval::between(&old, &new, Wide::default());
+        assert_eq!(interval.events, [""; 0]);
+        assert_eq!(interval.ports[0].rx.mbps, Some(1.0));
+        // A restart after that is one.
+        let late = sample(20.0, 1000, 10);
+        let events = Interval::between(&new, &late, Wide::default()).events;
+        assert!(events[0].contains("restarted"), "{events:?}");
+    }
+
     #[test]
     fn changes_are_events() {
         let old = sample(0.0, 1000, 10);

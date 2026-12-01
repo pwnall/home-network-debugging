@@ -353,6 +353,7 @@ impl Switch {
                             memory.unsaved = None;
                             memory.unfinished = None;
                             memory.save_in_doubt = None;
+                            memory.uptime = None;
                         })
                         .ok();
                 }

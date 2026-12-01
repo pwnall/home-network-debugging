@@ -36,7 +36,7 @@ use crate::store::{Memory, Unsaved, WriterLock};
 
 /// How often settings are read at least until they are believed not to be the new ones, however long that takes. The
 /// switch can show old ones for a while.
-const READ_BACKS: u32 = 4;
+pub(crate) const READ_BACKS: u32 = 4;
 
 /// How often to try to put old settings back.
 const RECOVERY_PASSES: u32 = 3;

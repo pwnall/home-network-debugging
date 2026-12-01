@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 use support::FakeSwitch;
 use trendnet_teg3102ws_config::area::{HIDDEN, Use, is_secret};
+use trendnet_teg3102ws_config::clock::parse_time;
 use trendnet_teg3102ws_config::settings::AreaSettings;
 use trendnet_teg3102ws_config::status::{
     Counters, Load, LogEntry, LoopState, MacEntry, PortStatus, SpanningTree, StpPort, SystemInfo,
@@ -161,6 +162,26 @@ async fn the_status_is_understood() {
             assert!(entry.message.is_some(), "{switch} {entry:?}");
             assert!(entry.unix_time.is_some(), "{switch} {entry:?}");
         }
+    }
+}
+
+/// Setting the clock relies on these.
+#[tokio::test]
+async fn the_clock_is_understood() {
+    for (switch, answers) in captures().await {
+        let time = value(&answers, Area::Time).unwrap();
+        let clock = time["manualTime"].as_str().and_then(parse_time);
+        assert!(clock.is_some(), "{switch}");
+        assert!(time["sntpEnable"].is_boolean(), "{switch}");
+        assert!(time["sntpTimeZone"].is_string(), "{switch}");
+        assert!(time["timezone_state"].is_u64(), "{switch}");
+        assert!(time["timezone_idx"].is_u64(), "{switch}");
+        let settings = AreaSettings::new(Area::Time, time);
+        let names: Vec<_> = settings.values.keys().map(|key| &key.name).collect();
+        assert!(
+            names.len() > 4 && !names.iter().any(|name| *name == "manualTime"),
+            "{switch}: {names:?}"
+        );
     }
 }
 

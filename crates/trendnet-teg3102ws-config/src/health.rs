@@ -272,16 +272,13 @@ fn judge_system(facts: &Facts, report: &mut Report) {
                 format!("the switch restarted {} minutes ago", uptime / 60),
             );
         }
-        if let Some(clock) = system.clock.as_deref() {
-            let set = !["1970", "1999", "2000", "2001"]
-                .iter()
-                .any(|year| clock.contains(year));
+        if let Some(set) = system.clock_is_set() {
             report.check(
                 set,
                 Severity::Notice,
                 "clock",
                 "the clock is set",
-                "the clock is not set, so the times in the log are wrong. Set it on the web page (System > Time)",
+                "the clock is not set, so the times in the log are wrong. `clock set` sets it",
             );
         }
         let default = [system.first_login, facts.default_password];
@@ -1208,7 +1205,7 @@ mod tests {
                     .settings
                     .insert(Area::Web, AreaSettings::new(Area::Web, &web));
             }),
-            (Notice, "clock is not set", |facts| {
+            (Notice, "`clock set` sets it", |facts| {
                 system(facts).clock = Some("Sat Jan 1 2000".to_owned());
             }),
             (Problem, "in the middle of 1 changes", |facts| {
@@ -1278,6 +1275,26 @@ mod tests {
 
     fn tree_root(facts: &mut Facts, mac: Mac) {
         facts.tree.as_mut().unwrap().root.mac = Some(mac);
+    }
+
+    /// The same limit as for the log and for `clock`.
+    #[test]
+    fn clocks_that_nobody_set_are_noticed_after_years() {
+        for (clock, count) in [
+            ("Sat Jan 01 2000 01:59:59 (UTC +00:00 )", 1),
+            ("Fri Dec 31 1999 19:00:00 (UTC -05:00 )", 1),
+            ("Fri Mar 01 2002 00:00:00 (UTC +00:00 )", 1),
+            ("Tue Dec 31 2019 23:59:59 (UTC +00:00 )", 1),
+            ("Wed Jan 01 2020 00:00:00 (UTC +00:00 )", 0),
+            ("Mon Nov 30 2026 20:00:19 (UTC +00:00 )", 0),
+            // It cannot be told.
+            ("", 0),
+            ("soon", 0),
+        ] {
+            let mut facts = facts();
+            facts.system.as_mut().unwrap().clock = Some(clock.to_owned());
+            assert_eq!(bad(&facts).len(), count, "{clock}");
+        }
     }
 
     #[test]

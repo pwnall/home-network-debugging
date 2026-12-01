@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use trendnet_teg3102ws_config::clock::{parse_time, utc};
 use trendnet_teg3102ws_config::{Login, Password, Route, Store, Switch, Timing};
 
 pub const USER: &str = "admin";
@@ -28,6 +29,12 @@ pub const OTHER_SWITCH_MAC: &str = "78:2d:7e:00:00:02";
 
 /// The address that the switch can move to.
 pub const SECOND_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+/// 1 January 2000, where a clock starts that nobody set.
+pub const YEAR_2000: u64 = 946_684_800;
+
+/// A clock that changes by more seconds than this jumps.
+const JUMP: u64 = 300;
 
 /// The path of the model file, which needs no login.
 const MODEL_FILE: &str = "/static/js/module_name.js";
@@ -117,6 +124,8 @@ pub struct State {
     pub macs: Vec<(String, String)>,
     counters: BTreeMap<u64, u64>,
     tokens: BTreeMap<String, Option<Instant>>,
+    /// Whether a login is worth anything.
+    sessions_last: bool,
     next_token: u32,
     wrong_tries: u32,
     pub locked: bool,
@@ -124,6 +133,10 @@ pub struct State {
     started: Instant,
     /// Seconds that the switch was up when the test began.
     pub uptime_base: u64,
+    /// What the clock showed, in seconds since 1970, and when that was.
+    clock: (u64, Instant),
+    /// By how many seconds the clock was changed since the start.
+    pub clock_moved: i64,
     /// The address that the switch has now.
     pub address: IpAddr,
     stale: BTreeMap<String, (Value, u32)>,
@@ -191,6 +204,18 @@ pub struct State {
     pub locks_after_change: bool,
     /// Ends all sessions after a change, as setting the clock may do. A guess.
     pub ends_sessions_after_change: bool,
+    /// Ends all sessions when the clock jumps, as their tokens have a time at which they expire. A guess.
+    pub ends_sessions_at_clock_jump: bool,
+    /// No session lasts for longer than a login once the clock jumped. A guess.
+    pub no_sessions_after_clock_jump: bool,
+    /// Answers success to a new time, makes the settings that come with it, and leaves the clock alone. A guess.
+    pub ignores_time: bool,
+    /// Forgets the zone that comes with a new time. A guess.
+    pub ignores_zone: bool,
+    /// Whether the clock starts over at a restart. A guess. Without that, it goes on.
+    pub loses_clock_at_restart: bool,
+    /// Whether the uptime goes along with the clock when it is set. A guess.
+    pub uptime_follows_clock: bool,
     /// Makes this many changes, ends all sessions, and answers as if there had not been one. A guess.
     pub unauthorized_changes: u32,
     /// What the next logins are answered with: an HTTP status, and an error code if there is one. A guess.
@@ -385,7 +410,10 @@ fn default_settings() -> Settings {
         ),
         (
             "/system/settings/time",
-            json!({"sntpEnable": false, "sntpServer": "", "manualTime": "2000-01-01T00:00:00+00:00"}),
+            // Without the time, which is put in when it is read.
+            json!({"daylightSavingEnable": false, "daylightSavingEndTime": "", "daylightSavingStartTime": "",
+                "manualTime": "", "sntpEnable": false, "sntpPort": 0, "sntpPort2": 0, "sntpServer": "",
+                "sntpServer2": "", "sntpTimeZone": "+00:00", "timezone_idx": 0, "timezone_state": 0}),
         ),
         (
             "/system/settings/log",
@@ -484,12 +512,15 @@ impl State {
             macs,
             counters: BTreeMap::new(),
             tokens: BTreeMap::new(),
+            sessions_last: true,
             next_token: 0,
             wrong_tries: 0,
             locked: false,
             jobs: BTreeMap::new(),
             started: Instant::now(),
             uptime_base: 100_000,
+            clock: (YEAR_2000 + 100_000, Instant::now()),
+            clock_moved: 0,
             address: Ipv4Addr::LOCALHOST.into(),
             stale: BTreeMap::new(),
             down_looks: 0,
@@ -524,6 +555,12 @@ impl State {
             stale_reads: 0,
             locks_after_change: false,
             ends_sessions_after_change: false,
+            ends_sessions_at_clock_jump: false,
+            no_sessions_after_clock_jump: false,
+            ignores_time: false,
+            ignores_zone: false,
+            loses_clock_at_restart: true,
+            uptime_follows_clock: false,
             unauthorized_changes: 0,
             login_answers: VecDeque::new(),
             odd_names: BTreeSet::new(),
@@ -647,6 +684,10 @@ impl State {
         self.wrong_tries = 0;
         self.started = Instant::now();
         self.uptime_base = 0;
+        self.clock_moved = 0;
+        if self.loses_clock_at_restart {
+            self.clock = (YEAR_2000, Instant::now());
+        }
         self.counters.clear();
         self.errors.clear();
         self.jobs.clear();
@@ -659,7 +700,57 @@ impl State {
     }
 
     fn uptime(&self) -> u64 {
-        self.uptime_base + self.started.elapsed().as_secs()
+        let uptime = self.uptime_base + self.started.elapsed().as_secs();
+        if self.uptime_follows_clock {
+            uptime.saturating_add_signed(self.clock_moved)
+        } else {
+            uptime
+        }
+    }
+
+    /// What the clock shows, in seconds since 1970.
+    pub fn clock(&self) -> u64 {
+        self.clock.0 + self.clock.1.elapsed().as_secs()
+    }
+
+    /// Sets the clock, as somebody else would.
+    pub fn set_clock(&mut self, unix_time: u64) {
+        let old = self.clock();
+        self.clock = (unix_time, Instant::now());
+        self.clock_moved += unix_time.cast_signed() - old.cast_signed();
+        if unix_time.abs_diff(old) > JUMP {
+            if self.ends_sessions_at_clock_jump || self.no_sessions_after_clock_jump {
+                self.tokens.clear();
+            }
+            self.sessions_last &= !self.no_sessions_after_clock_jump;
+        }
+    }
+
+    /// The clock in the zone that is set, as the area `time` shows it.
+    fn time_text(&self) -> String {
+        let zone = self.get("/system/settings/time", "", "sntpTimeZone");
+        let zone = zone.as_str().unwrap();
+        // The same time of day in UTC, less the zone that it is said to be in.
+        let local = parse_time(&format!("1970-01-02T00:00:00{zone}")).unwrap();
+        let local = self.clock() + 86400 - local;
+        format!("{}{zone}", utc(local).replace(' ', "T"))
+    }
+
+    /// The clock as the status shows it.
+    fn date_text(&self) -> String {
+        let time = utc(self.clock());
+        let (date, time) = time.split_once(' ').unwrap();
+        let month = date[5..7].parse::<usize>().unwrap() - 1;
+        let months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+        let days = "ThuFriSatSunMonTueWed";
+        let day = (self.clock() / 86400 % 7) as usize;
+        format!(
+            "{} {} {} {} {time} (UTC +00:00 )",
+            &days[day * 3..][..3],
+            &months[month * 3..][..3],
+            &date[8..],
+            &date[..4]
+        )
     }
 
     fn handle(&mut self, request: Received, local: IpAddr) -> Reply {
@@ -747,7 +838,7 @@ impl State {
         }
         self.wrong_tries = 0;
         Self::ok(json!({
-            "token": self.issue_token(), "utctimestamp": 946_688_727, "timeout": self.timeout,
+            "token": self.issue_token(), "utctimestamp": self.clock(), "timeout": self.timeout,
             "forceChangePassword": u8::from(self.default_password),
         }))
     }
@@ -757,7 +848,9 @@ impl State {
         let token = format!("made-up-token-{}", self.next_token);
         let lifetime = self.timeout.as_u64().filter(|seconds| *seconds > 0);
         let expires = lifetime.map(|seconds| Instant::now() + Duration::from_secs(seconds));
-        self.tokens.insert(token.clone(), expires);
+        if self.sessions_last {
+            self.tokens.insert(token.clone(), expires);
+        }
         token
     }
 
@@ -867,7 +960,7 @@ impl State {
         match path {
             "/system/status" => Self::ok(json!({"systemInfo": {
                 "deviceName": self.running["/system/settings"]["deviceName"],
-                "systemDateTime": "Sat Jan 1 2000 (UTC +00:00 )", "upTime": self.uptime(),
+                "systemDateTime": self.date_text(), "upTime": self.uptime(),
                 "macAddr": self.mac, "serialNo": SERIAL, "checkCode": CHECK_CODE, "modelName": self.model,
                 "totalPorts": 10, "fiberPortCount": 2, "firmwareVersion": "v1.00.16", "fanStatus": "none",
                 "temperature": 0, "hardwareVersion": "v1.0R", "isFirstLogin": self.default_password,
@@ -937,6 +1030,11 @@ impl State {
                     {"idx": 1, "time": 1_764_000_000, "category": "CLI", "severity": "info",
                         "msg": "Login as admin"},
                 ]}))
+            }
+            "/system/settings/time" => {
+                let mut contents = self.running[path].clone();
+                contents["manualTime"] = self.time_text().into();
+                Self::ok(json!({ "timeConfs": contents }))
             }
             "/system/config/backup" => {
                 // With a slash in front, like the web page's own examples.
@@ -1081,6 +1179,7 @@ impl State {
             return self.refuse(code);
         }
         let before = self.running.clone();
+        let old_time = self.time_text();
         let reply = if self.lies.contains(path) {
             Self::ok(json!({}))
         } else {
@@ -1090,10 +1189,12 @@ impl State {
             self.set(&path, &port, &name, value);
         }
         if self.stale_reads > 0 {
-            for (path, old) in &before {
-                if self.running[path] != *old {
-                    self.stale
-                        .insert(path.clone(), (old.clone(), self.stale_reads));
+            for (path, mut old) in before {
+                if self.running[&path] != old {
+                    if path == "/system/settings/time" {
+                        old["manualTime"] = old_time.clone().into();
+                    }
+                    self.stale.insert(path, (old, self.stale_reads));
                 }
             }
         }
@@ -1177,6 +1278,7 @@ impl State {
                 Self::ok(json!({}))
             }
             ("PATCH", "/system/settings/mgmtinterface") => self.change_address(body),
+            ("PATCH", "/system/settings/time") => self.change_time(body),
             ("PATCH", path) if self.running.contains_key(path) => {
                 let Some(object) = body.as_object() else {
                     return Self::ok(json!({}));
@@ -1240,6 +1342,40 @@ impl State {
             .flat_map(|trunk| trunk["memberPorts"].as_str().unwrap().split(','))
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Takes what the web page sends: always a zone, and a time unless there are time servers.
+    fn change_time(&mut self, body: &Value) -> Reply {
+        let zone = body["sntpTimeZone"].as_str().unwrap_or_default();
+        if parse_time(&format!("2000-01-01T00:00:00{zone}")).is_none() || zone.len() != 6 {
+            return self.refuse(1839);
+        }
+        if !body["timezone_state"].is_u64() || !body["timezone_idx"].is_u64() {
+            return self.refuse(1839);
+        }
+        let Some(sntp) = body["sntpEnable"].as_bool() else {
+            return self.refuse(1838);
+        };
+        if !sntp {
+            let time = body["manualTime"]
+                .as_str()
+                .filter(|time| time.ends_with(zone))
+                .and_then(parse_time);
+            let Some(time) = time else {
+                return self.refuse(1842);
+            };
+            if !self.ignores_time {
+                self.set_clock(time);
+            }
+        }
+        let mut changes = body.as_object().unwrap().clone();
+        changes.remove("manualTime");
+        if self.ignores_zone {
+            changes.remove("sntpTimeZone");
+        }
+        let contents = self.running.get_mut("/system/settings/time").unwrap();
+        merge(contents, &changes);
+        Self::ok(json!({}))
     }
 
     fn change_address(&mut self, body: &Value) -> Reply {

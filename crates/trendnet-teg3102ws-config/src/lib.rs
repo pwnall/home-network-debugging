@@ -11,6 +11,7 @@
 //!   old settings back if something goes wrong. [`Switch::apply_guarded`] also undoes changes that do harm.
 //!   [`settings`] explains how the switch takes changes.
 //! * [`flash`] saves to the switch's flash, which is a step of its own.
+//! * [`clock`] reads and sets the clock.
 //! * [`actions`] restarts the switch, runs tests, and changes its password and address.
 //!
 //! ```no_run
@@ -37,6 +38,7 @@ mod api;
 mod archive;
 pub mod area;
 pub mod client;
+pub mod clock;
 pub mod config;
 pub mod error;
 pub mod flash;
