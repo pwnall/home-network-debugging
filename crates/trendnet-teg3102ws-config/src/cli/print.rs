@@ -742,7 +742,9 @@ pub fn clock_set(set: &ClockSet, as_json: bool) -> Result<()> {
     if !set.diffs.is_empty() {
         out!("These settings are not saved to flash. `flash save --yes` saves them.");
     }
-    out!("It is not known whether the clock survives a restart of the switch.");
+    out!(
+        "The clock falls behind when the switch restarts, as it stands still then. Set it again after that."
+    );
     Ok(())
 }
 

@@ -6,7 +6,7 @@
 //!   (SNTP) need a router and name servers, which the switches of this project do not have.
 //! * It is in the area `time`, as `manualTime`. The web page sets it together with the zone, with the request that
 //!   this library sends as well. It leaves out the values for time servers and daylight saving time.
-//! * It is not known whether a clock that was set survives a restart.
+//! * A clock that was set survives a restart, but stands still in the meantime.
 //! * Tokens of sessions are JSON Web Tokens, which expire at a time. So a clock that jumps may end all sessions at
 //!   once. Reading back logs in again then. A login that is not taken at that moment is tried again later, and is not
 //!   taken for a wrong password.

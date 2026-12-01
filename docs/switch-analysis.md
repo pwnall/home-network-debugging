@@ -103,7 +103,7 @@ How long jobs can take is not known.
   change.
 - **The cable test crashed a switch** *(measured, v1.00.16)*: `GET /ports/cablediag_extended/1`, which is what the web
   page sends, for a port without a cable. The links of that switch went down 32 seconds later, and the log says `System
-  Warm Start`. It was tried once, on the second switch. Do not use it on the web page either.
+  Warm Start`. It was back 100 seconds after the request, with all its settings. It was tried once, on the second switch. Do not use it on the web page either.
 - **Some `GET`s act:** the cable test, the backup, and probably `/diagnostic/connection_diag` and `/immortal`. Never try
   out all `GET`s of the list.
 - **`POST /api/system/reboot` with `{"factoryReset": true}` ERASES THE SWITCH.** A restart is the same request with
@@ -126,8 +126,10 @@ How long jobs can take is not known.
 - The page does not save the first change to flash. A power cycle may bring the default password back.
 
 ### Clock
-- A clock that nobody set counts from 1 January 2000 since the switch started *(measured)*. The time servers (SNTP) need
-  a router and name servers, which the switches do not have. `clock set` of the tool sets the clock.
+- A clock that nobody set began at 1 January 2000, some time ago *(measured)*. It is stored now and then, and goes on from
+  there after a restart: it fell 76 s behind in a restart that was asked for, which is how long that took, and about 45
+  hours when a switch crashed. So the uptime can be less than the clock has counted. The time servers (SNTP) need a router
+  and name servers, which the switches do not have. `clock set` of the tool sets the clock.
 - `GET /api/system/settings/time` has it in `manualTime`, as in `2026-11-30T12:00:00+00:00`, and it runs *(measured)*.
   The end is the zone, `sntpTimeZone`. The rest is settings: time servers, daylight saving time, and how the page shows
   the zone.
@@ -139,8 +141,9 @@ How long jobs can take is not known.
 - With `sntpEnable` true, the page sends servers, ports and daylight saving time instead of `manualTime` *(page)*. A
   port that reads as 0 is shown as 123.
 - The log has seconds since 1970, and the page adds the zone to them *(page)*. So they are in UTC.
-- Whether the clock survives a restart is not known. Neither is what a jump does to sessions, whose tokens expire at a
-  time, and to `upTime`.
+- A jump by 26 years did nothing to the session, nor to `upTime` *(measured, both switches)*. `timezone_state` went from 0
+  to 1. Nothing else changed.
+- Power cycles were not tried.
 - Code 1823 to 1828 and 1842 are about the time, and 1818 to 1822 and 1839 about the zone *(page)*.
 
 ### Address

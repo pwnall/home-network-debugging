@@ -209,8 +209,8 @@ of time servers and daylight saving time are left alone. The log has its times i
 *   Sessions may end when the clock jumps, as their tokens expire at a time. The tool logs in again. If the switch does
     not take that login, whatever it says, it is tried once more after a while, and then left to later. By itself, that
     never makes the tool call the password wrong.
-*   Restarts are noticed by the uptime and by this computer's clock, and never by the switch's. It is not known whether
-    the uptime goes along with the clock. If it does, the tool says so, does not take that for a restart, and remembers
+*   Restarts are noticed by the uptime and by this computer's clock, and never by the switch's. The uptime did not
+    go along with the clock on the real switches. If it does, the tool says so, does not take that for a restart, and remembers
     by how much. From then on, it shows and uses the real one. `show status` has what the switch shows.
 *   If the clock goes back by more than the switch was up, the uptime is 0 for a while. The clock tells that from a
     restart. If it does not get lost in restarts, the tool only notices a restart at that very moment a minute later.
@@ -259,7 +259,7 @@ to risky:
     nothing else. Once more, it has to say that the clock is right. Read `clock` again after a minute, and after the
     power cycle and the restart below.
 2.  EEE on and off on an unused port without a link, on the second switch. This tests jobs.
-3.  `cable-test` of an unused port, then of a used one.
+3.  Not `cable-test`. It crashed the switch, see below.
 4.  A forced speed of this computer's own port on the second switch, with `--force-own-port`.
 5.  `address set` and `password change` on the second switch, then a power cycle by the user instead of
     `flash save`.
@@ -298,9 +298,20 @@ session. The backup and the seven-minute test of a session pass, too.
 *   Two backups of the same flash differ in the header and in the time of `passwd_j`, and their files are the same. So
     `flash save --compare` compares the files.
 
-**Not tested:** links that are reset (EEE, speeds, frame size), spanning tree, cable tests, clearing counters, restarts,
-saving to flash, setting the clock, and changes of the password and the address. Neither was anything changed on the
-first switch.
+**Tier 5**, on the second switch unless it says something else (30 November 2026):
+
+*   EEE on and off at a port without a link. The jobs took a few seconds. 18 looks in three minutes found nothing wrong.
+*   This computer's own port to 1 Gbps and back to `Auto`. The link was down for 3 seconds each time.
+*   The counters of a port were cleared.
+*   **`cable-test` of a port without a cable crashed the switch.** Its links went down 32 seconds later, and it restarted.
+    The tool did not notice at that time. It does now, and wants `--i-know`. Do not try it on a switch that is in use.
+*   `clock set`, on both switches: the session went on, and the uptime did not go along. `settings diff` showed
+    `time.timezone_state`.
+*   `flash save --compare`, on both switches: the contents changed, as they should. Nothing else happened.
+*   `restart`: the switch answered again after 82 seconds, with the same settings. The clock was 76 s behind.
+
+**Not tested:** links that are reset where devices are, frame sizes, spanning tree, power cycles, and changes of the
+password and the address. On the first switch, only the clock was set and the settings were saved.
 
 | Request | What is known |
 | :--- | :--- |
@@ -334,12 +345,8 @@ After new firmware, run tiers 2 and 3 first. They answer these questions again, 
 *   Does the switch use the Ethernet address that it calls its own as its spanning tree address? `health` does not
     rely on it.
 
-Not known until tier 5: how long jobs take, how long old settings
-are shown, whether a change of one port's speed also changes its flow control, how much a cable test disturbs, whether
-sessions survive a change of the address, and whether a password can be changed like the web page does it. Of the clock,
-it is not known whether the switch takes the request, whether it takes `timezone_state` from 0 to 1 (the tool does not
-insist on that one), whether sessions end, whether the uptime goes along, and whether the clock survives a restart or a
-power cycle. How a wrong
+Not known yet: how long old settings are shown, whether
+sessions survive a change of the address, and whether a password can be changed like the web page does it. How a wrong
 password is answered should not be tried out. The tool treats an error code of 2600 to 2605 as certain, and everything
 else as worth two more tries.
 
@@ -398,6 +405,6 @@ else as worth two more tries.
 *   **Never run a command that can change a switch just to see whether its arguments parse.** A test in `src/cli/mod.rs`
     has all documented commands.
 
-Ideas: a time server (SNTP) in the local network, as the clock may not survive a restart; mirroring, for captures of any
+Ideas: a time server (SNTP) in the local network, as the clock falls behind in restarts; mirroring, for captures of any
 port; RMON counters, which count CRC errors and fragments; DHCP snooping's trusted ports; restoring settings onto a
 replacement.
