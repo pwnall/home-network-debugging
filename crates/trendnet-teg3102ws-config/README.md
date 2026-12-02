@@ -237,9 +237,9 @@ of time servers and daylight saving time are left alone. The log has its times i
 
 ## Firmware
 
-**Tried on the second switch only**, on 30 November and 1 December 2026: the version that both switches run, v1.00.16,
-and the one before, v1.00.14, were written to partition 2, started from there, and left again, see [Firmware
-Trials](#firmware-trials). **Not tried:** a newer version, writing partition 1, a write that fails, a power cut.
+**Tried on the second switch only**, from 30 November to 2 December 2026: the version that both switches run, v1.00.16,
+and the one before, v1.00.14, were written to partition 2, started from there, and left again. Then v1.00.16 was written
+over v1.00.14, and not started, see [Firmware Trials](#firmware-trials). **Not tried:** a newer version, writing partition 1, a write that fails, a power cut.
 v1.00.16 is the newest there is (November 2026), and TRENDnet advises against installing anything that does not help
 with a problem that one has. So this is for the next version.
 
@@ -480,8 +480,8 @@ at the end, and save to flash only after it has held for a day.
 
 ### Firmware Trials
 
-On the second switch, from harmless to risky. Both switches had v1.00.16 in both partitions. Steps 1 to 6 were made
-on 30 November and 1 December 2026, and step 1 on both switches.
+On the second switch, from harmless to risky. Both switches had v1.00.16 in both partitions. Steps 1 to 7 were made
+from 30 November to 2 December 2026, and step 1 on both switches.
 
 1.  **`firmware status`.** Idle, the switch says "None, not finished" about upgrades, and code 0, 0%, without a
     message, about uploads.
@@ -527,10 +527,17 @@ on 30 November and 1 December 2026, and step 1 on both switches.
         in build paths and dates, five helpers of the built-in SSH, and certificates). So this shows that an image of
         another file is written, started, and left again. It shows nothing about settings that cross a change of the
         program.
-    *   **Left as it is:** partition 2 has 1.00.14, and the boot loader may start it if partition 1 does not start.
-        Three days after the start of 1.00.16, `firmware install --same-version` can put 1.00.16 back. For two days,
-        the first switch gets no firmware.
-7.  **The new version,** when there is one. Its start from partition 2 shows itself.
+    *   **Left as it was:** partition 2 had 1.00.14 until step 7, and the boot loader may have started it if partition 1
+        did not start.
+7.  **`firmware install --same-version` of 1.00.16 over 1.00.14** in partition 2, 13 hours after the start of step 6. The
+    tool wants three days. The owner of the switch said not to wait, as 1.00.16 had run for months before. The tool has
+    no option for that: a build with only `TRIED` changed was used once, and is not in the repository. 5 seconds for the
+    backup, 81 for the upload, 5 for the check, and the texts and times of steps 4 and 6 (2, 35 and 37 seconds).
+    Partition 2 was shown as expected, IMG-1.00.16, 20754097 bytes, made 2026/4/8_11:36. Partition 1, the choice, the
+    settings and the health were the same, nothing was saved, and nothing restarted. `firmware status` then said that it
+    cannot be told which partition runs until a restart, as it should. The new copy was **not started**, so only the
+    switch says that it is good.
+8.  **The new version,** when there is one. Its start from partition 2 shows itself.
 
 **Not measured:** what the switch says about a write after a restart without `firmware activate` in between (if it
 still says that it is finished, the tool takes that for somebody else's write), a newer version, settings that another
@@ -578,7 +585,7 @@ session. The backup and the seven-minute test of a session pass, too.
 *   `restart`, six times: the switch answered again after 82 seconds (once 86, which was the polling), up for 25 to 29
     seconds, with the same settings. Its uptime begins 57 seconds after the request. Traffic through it stopped for 75
     seconds. The clock goes back to when the settings were last saved to flash, each time.
-*   A write of firmware, and two starts from other partitions, see [Firmware Trials](#firmware-trials).
+*   Three writes of firmware, and four starts after a choice of another partition, see [Firmware Trials](#firmware-trials).
 
 **Not tested:** links that are reset where devices are, frame sizes, spanning tree, power cycles, changes of the
 password and the address, and firmware other than that. On the first switch, only the clock was set and the settings

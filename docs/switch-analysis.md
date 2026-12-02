@@ -162,11 +162,11 @@ How long jobs can take is not known.
 
 ## Firmware
 
-`firmware` of the tool has what follows from this. What is measured here is from the second switch, on 30 November and 1
-December 2026, with version 1.00.16 in both partitions: an upload that was not written, a write of the same version to
+`firmware` of the tool has what follows from this. What is measured here is from the second switch, from 30 November to 2
+December 2026, first with version 1.00.16 in both partitions: an upload that was not written, a write of the same version to
 partition 2, and starts from there and back. The tool's README has the
 [steps and results](../crates/trendnet-teg3102ws-config/README.md#firmware-trials). Then 1.00.14 was written to partition 2,
-started, and left again. Not tried: a newer version, writing partition 1, a write that fails, a power cut.
+started, and left again, and 1.00.16 was written over it, and not started. Not tried: a newer version, writing partition 1, a write that fails, a power cut.
 
 ### Versions and Partitions
 
