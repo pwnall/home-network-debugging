@@ -190,8 +190,8 @@ The numbers of the last two rows are without the WiFi scans of the recording hos
 - **The 3.000 s cycle:** the MacBook's slowest 2% of probes (450 and 529 events) were spread evenly over the
   cycle. The laptop on the same leaf had it before, after and in the second call (p below 1e-7), and weaker in
   the first. Bands were not known, so the MacBook may have used another radio of the leaf.
-- **Nothing is known about the calls themselves.** Meet's statistics and the MacBook's signal, rate and band
-  were not recorded.
+- **Of the calls themselves,** only one thing is known: the person in them noticed no problem, the 11 s included.
+  Meet's statistics and the MacBook's signal, rate and band were not recorded.
 
 How to do it again:
 
