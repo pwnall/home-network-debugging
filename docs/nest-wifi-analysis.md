@@ -117,7 +117,9 @@ backhaul. To check the wiring, look at the switch's ports and its table of addre
 
 WiFi clients of two leaves stop receiving or sending for tens of milliseconds, sometimes 100-200 ms, on
 a 3.000 s cycle. Almost nothing is lost: the packets arrive late. **The cause is not known.** No effect
-on a real Google Meet call has been shown.
+on a real Google Meet call has been shown. The MacBook that made two calls on 2 December 2026 did not have
+the cycle, while the Linux laptop on the same leaf did: see
+[below](#two-real-calls-from-the-wired-side-december-2026).
 
 Found with `meet-workload` from a Linux laptop on a leaf's 5 GHz radio (channel 149), and then with pings
 and ARP probes sent from a wired host to devices on every unit:
@@ -128,6 +130,7 @@ and ARP probes sent from a wired host to devices on every unit:
 | Three Google devices, first leaf | Yes, in the same slot as the laptop |
 | Three devices, second leaf | Yes, in the same slot as the first leaf |
 | MacBook, first leaf, awake and idle | No, in 217 s. One gap over 40 ms in the slot in 72 cycles, when the laptop had one in most cycles. Its band was not known |
+| MacBook, first leaf, in two Meet calls (December 2026) | No, in 58 minutes. Its band was not known |
 | A fourth device, second leaf | No, but it sleeps, so this says little |
 | Two devices, third leaf | No. Their bands are not known |
 | Linux host, router, 6 GHz | No |
@@ -158,6 +161,55 @@ precautions:
 - Some Google devices answer such a probe with a broadcast, which every radio then has to send. Probe
   those with ICMP instead.
 - A sleeping laptop answers every 100-200 ms or not at all. Only its awake time can be judged.
+- ARP replies carry no number. A reply that comes late looks like a lost one plus an extra one, so compare
+  the counts of probes and replies first. If they are equal, nothing was lost.
+- A constant delay of a multiple of the probe interval cannot be told from a normal one by its time alone.
+
+### Two Real Calls, from the Wired Side (December 2026)
+
+Two Meet calls in a row (32 and 27 minutes, from a MacBook on the first leaf, most probably) were recorded
+with the probes above, 20 minutes before to 20 minutes after. Nothing ran on the MacBook.
+
+| Part of the path | What was seen in the calls |
+| :--- | :--- |
+| MacBook, 20 probes per second | 69,980 of 69,980 answered, median 4 ms, p99 10-12 ms. One episode of 11 s, see below |
+| Its leaf and the router, over the wire | Nothing lost. Median 0.3 ms, p99 under 2 ms |
+| Switches | No error, drop, link change or topology change. The MacBook stayed on its leaf |
+| Gateway | Nothing lost, maximum 6 ms. No new drops, fiber levels steady |
+| AT&T's first hop | None of 17,430 pings lost, median 5.8 ms, p99 12 ms |
+| Internet, IPv4 and IPv6 | 7 of 69,612 pings lost, each alone. Median 11.5-12.4 ms, p99 17-18 ms |
+
+The numbers of the last two rows are without the WiFi scans of the recording host (see below).
+
+- **The episode:** for 11 s, the MacBook's replies came in bursts after gaps of 125-385 ms, 42 times. Nothing
+  was lost. The laptop on the same leaf, the leaf itself and the rest of the path were normal in these
+  seconds. The MacBook sent no DHCP or ARP announcement, and its delay was the same before and after, so it
+  did not roam. Such a pattern fits a WiFi scan by the MacBook, which leaves the channel again and again for
+  about 100 ms. That was not shown. It happened once in the calls and once more right after the MacBook had
+  been asleep.
+- **The 3.000 s cycle:** the MacBook's slowest 2% of probes (450 and 529 events) were spread evenly over the
+  cycle. The laptop on the same leaf had it before, after and in the second call (p below 1e-7), and weaker in
+  the first. Bands were not known, so the MacBook may have used another radio of the leaf.
+- **Nothing is known about the calls themselves.** Meet's statistics and the MacBook's signal, rate and band
+  were not recorded.
+
+How to do it again:
+
+- The gateway's connection table (`att-bgw320-config nat --all --json`, every 30 s) shows when a call begins
+  and ends, as Meet's media addresses are known: UDP port 3478 for nearly all of it, over IPv6 and IPv4 at the
+  same time. Two calls in a row differ by new source ports. IPv6 entries last up to 180 s after a call, and
+  their lifetimes fall and start again while they are in use. So a falling lifetime does not mean that the
+  call has ended. Confirm the end with the rates of the switch port.
+- A wired host sees the device's leaf only. Pings to the Internet from a host with its own WiFi measure that
+  WiFi too: its scans, 10 s long every 5 minutes, caused nearly all pings over 100 ms. Report the numbers with
+  and without the scans.
+- Keep the recording host idle. Builds on it stopped the probers for up to 0.2 s, which looks like a stall of
+  every device at once. If the wired units "stall" together with the WiFi ones, look at the host first.
+- A single "gone" of `nest-check monitor` can be one slow answer of the unit's web server. The router answered
+  every ping and ARP probe at the time.
+- Judge only what was measured. The first version of the analysis called periods without data good, hid
+  lasting delays as a few lost probes, and placed random loss in the wrong part of the path. Put known faults
+  into a copy of a recording to test an analysis before trusting it.
 
 ## Detection Guide for AI Agents
 
